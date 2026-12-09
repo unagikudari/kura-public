@@ -6,7 +6,24 @@ import pytest
 
 from scripts import merge_duplicate_posts as M
 
-DATA = b"same bytes"
+def _png():
+    import io
+    from PIL import Image
+    out = io.BytesIO()
+    Image.new("RGB", (8, 8), (200, 40, 40)).save(out, "PNG")
+    return out.getvalue()
+
+
+# A real picture: the merge opens the duplicate's original to compare it with its served view (2026-11-22).
+DATA = _png()
+
+
+@pytest.fixture(autouse=True)
+def _view_shows_the_original(request, monkeypatch):
+    """The duplicate's served view shows its own picture (the case where its machine tags may move). The test of
+    served_view_sha256 itself reads the real lookup."""
+    if not any(k in request.node.name for k in ("served_view", "rendition", "view_digest")):
+        monkeypatch.setattr(M, "current_rendition", lambda db, pid, kind: ("v" * 64, DATA))
 
 
 class _Cur:

@@ -7,6 +7,8 @@ Wants=network-online.target
 Type=simple
 Restart=always
 RestartSec=30
+# 78: the node is not what nodes.json declares (wrong device) — stay stopped, visibly
+RestartPreventExitStatus=78
 WorkingDirectory=__KURA_REPO__
 EnvironmentFile=__KURA_REPO__/tagger/env
 Environment=PYTHONUNBUFFERED=1

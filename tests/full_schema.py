@@ -40,8 +40,11 @@ def cluster():
         shutil.rmtree(home)
 
 
-def load(home: Path, port: int, baseline: Path | None = None) -> str:
-    """A new database with `baseline` (default: the newest) loaded; its asyncpg URL."""
+def load(home: Path, port: int, baseline: Path | None = None, *, head: bool = False) -> str:
+    """A new database with `baseline` (default: the newest) loaded; its asyncpg URL. head=True also migrates it to
+    the current head — what a fresh install does (baseline, then every migration). kuralead 2026-12-04: a test of
+    today's code paths looks at today's schema; against the bare 0186 baseline the ORM fails on every column added
+    since (pool.hidden...). Tests that apply chosen migrations themselves keep the bare baseline (the default)."""
     baseline = baseline or sorted((ROOT / "api/alembic/baseline").glob("*.sql"))[-1]
     name = "k_" + uuid.uuid4().hex[:12]
     psql = [str(BIN / "psql"), "-h", str(home), "-p", str(port), "-U", "postgres", "-q", "-v", "ON_ERROR_STOP=1"]
@@ -51,4 +54,33 @@ def load(home: Path, port: int, baseline: Path | None = None) -> str:
                    check=True, capture_output=True)
     subprocess.run([*psql, "-d", name, "-c", "CREATE EXTENSION vector; CREATE EXTENSION pg_trgm; "
                     "CREATE EXTENSION fuzzystrmatch;", "-f", str(baseline)], check=True, capture_output=True)
-    return f"postgresql+asyncpg://postgres@/{name}?host={home}&port={port}"
+    url = f"postgresql+asyncpg://postgres@/{name}?host={home}&port={port}"
+    if head:
+        import os
+        import sys
+        run = subprocess.run([sys.executable, "-m", "alembic", "-c", "alembic.ini", "upgrade", "head"], cwd=ROOT,
+                             env={**os.environ, "DATABASE_URL": url}, capture_output=True, text=True, timeout=600)
+        if run.returncode:
+            raise RuntimeError("alembic upgrade head failed on the test database:\n" + (run.stdout + run.stderr)[-4000:])
+    return url
+
+
+def migrate(url: str, revision: str) -> None:
+    """Apply a migration newer than the baseline by its ``UPGRADE`` statements (the baseline is
+    regenerated rarely and never has to equal head; a test that needs a later shape says so)."""
+    import importlib.util
+    from urllib.parse import parse_qs, urlsplit
+    path = next((ROOT / "api/alembic/versions").glob(f"{revision}_*.py"))
+    spec = importlib.util.spec_from_file_location(f"m{revision}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    u = urlsplit(url); q = parse_qs(u.query)
+    base = [str(BIN / "psql"), "-h", q["host"][0], "-p", q["port"][0], "-U", "postgres", "-d", u.path.lstrip("/")]
+    at = subprocess.run([*base, "-Atc", "SELECT version_num FROM kura_alembic_version"],
+                        capture_output=True, text=True).stdout.strip()
+    if at and at >= revision:
+        return            # load() already migrated to head: this revision is in place
+    psql = [*base, "-q", "-v", "ON_ERROR_STOP=1", "-1"]
+    for statement in module.UPGRADE:
+        psql += ["-c", statement]
+    subprocess.run(psql, check=True, capture_output=True)

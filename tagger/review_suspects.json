@@ -1,0 +1,18 @@
+{
+  "_doc": "Tags a measurement or a report says may be over-assigned (kuralead 2026-12-04, owner 「疑いがあるシチュエーションがあるという報告を受けていた気がするのだが、画像判定の仕組みと連動していないのか？」). The refill (api/tagger_core/review_refill.py declared_suspects) gives each one uniform set of its current, unjudged assignments, one image per author, as a needed set; a tag is done once a set for it exists on or after its `since`. Add a tag with its reason and where the suspicion came from; remove it when the owner's answers have settled it.",
+  "suspects": {
+    "golden_shower": {"since": "2026-12-04", "reason": "candidate stopped by the production precision pre-estimate (reg 2022)", "source": "kura-cc-tagger 1.427.0 pre-estimate"},
+    "food": {"since": "2026-12-04", "reason": "candidate stopped by the production precision pre-estimate (reg 2027)", "source": "kura-cc-tagger 1.427.0 pre-estimate"},
+    "scat": {"since": "2026-12-04", "reason": "candidate stopped by the production precision pre-estimate (reg 2011)", "source": "kura-cc-tagger 1.427.0 pre-estimate"},
+    "scat_in_mouth": {"since": "2026-12-04", "reason": "candidate stopped by the production precision pre-estimate (reg 2010)", "source": "kura-cc-tagger 1.427.0 pre-estimate"},
+    "sex_toy": {"since": "2026-12-04", "reason": "candidate stopped by the production precision pre-estimate (reg 2012)", "source": "kura-cc-tagger 1.427.0 pre-estimate"},
+    "face_in_ass": {"since": "2026-12-04", "reason": "candidate stopped by the production precision pre-estimate (reg 1996)", "source": "kura-cc-tagger 1.427.0 pre-estimate"},
+    "testicle_sucking": {"since": "2026-12-04", "reason": "candidate stopped by the pre-estimate and then 24 deploy_precision rejections on one label set", "source": "kura-cc-tagger 1.429.1"},
+    "dildo": {"since": "2026-12-04", "reason": "candidate stopped by the production precision pre-estimate (reg 2026)", "source": "kura-cc-tagger 1.427.0 pre-estimate"},
+    "pig": {"since": "2026-12-04", "reason": "candidate stopped by the production precision pre-estimate (reg 2093)", "source": "kura-cc-tagger 1.427.0 pre-estimate"},
+    "hetero": {"since": "2026-12-04", "reason": "26,782 machine assignments in 30 days, current precision never measured", "source": "top-30 unmeasured list 2026-12-03"},
+    "sex": {"since": "2026-12-04", "reason": "13,833 machine assignments in 30 days, current precision never measured", "source": "top-30 unmeasured list 2026-12-03"},
+    "vaginal": {"since": "2026-12-04", "reason": "8,439 machine assignments in 30 days, current precision never measured", "source": "top-30 unmeasured list 2026-12-03"},
+    "cum": {"since": "2026-12-04", "reason": "11,532 machine assignments in 30 days, current precision never measured", "source": "top-30 unmeasured list 2026-12-03"}
+  }
+}

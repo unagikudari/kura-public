@@ -59,8 +59,30 @@ class ExecutedContentHead(BaseModel):
     apply_mode: Literal["replace", "add_only"]
 
 
+class CharacterScore(BaseModel):
+    """One character's score from the worker (#238): the score behind a character tag it outputs."""
+
+    tag: str = Field(max_length=200)
+    score: float
+
+
+class AgeScore(BaseModel):
+    """One age tag's score from the worker (#342 step 3): the final score it compared with `threshold`."""
+
+    tag: str = Field(max_length=200)
+    score: float
+    threshold: float
+
+
 class CompleteRequest(BaseModel):
     executed_content_heads: list[ExecutedContentHead] = Field(default_factory=list, max_length=256)
+    character_scores: list[CharacterScore] = Field(
+        default_factory=list, max_length=256,
+        description="auto_tag ok only: the score of each character tag in `tags` (#238). Older workers omit it.")
+    age_scores: list[AgeScore] = Field(
+        default_factory=list, max_length=64,
+        description="auto_tag ok only: the age tags' scores above and below the threshold (#342 step 3). "
+                    "Older workers omit it.")
     worker_id: Optional[str] = Field(default=None, max_length=256)
     execution_receipt_sha256: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     id: int

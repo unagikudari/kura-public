@@ -119,8 +119,8 @@ def execution_providers(ort):
     return [primary] if primary == 'CPUExecutionProvider' else [primary, 'CPUExecutionProvider']
 
 
-def create_session(ort, path, options):
-    providers = execution_providers(ort)
+def create_session(ort, path, options, *, cpu=False):
+    providers = ['CPUExecutionProvider'] if cpu else execution_providers(ort)
     provider_options = [{} for _ in providers]
     if providers[0] != 'CPUExecutionProvider':
         raw = os.environ.get('KURA_CL2_GPU_MEM_LIMIT_BYTES', '')
@@ -160,6 +160,7 @@ def load(*, threshold, intra_op_threads=None, local_files_only=True, model_dir=N
         for name, expected in FILES.items():
             require(digest(root / name) == expected, 'cl2_artifact_digest_mismatch')
         chars, count = vocabulary(json.loads((root / 'model_vocabulary.json').read_text(), object_pairs_hook=_unique))
+        torch_backend = _torch_backend()
         import onnxruntime as ort
         options = ort.SessionOptions()
         options.intra_op_num_threads = intra_op_threads
@@ -168,25 +169,119 @@ def load(*, threshold, intra_op_threads=None, local_files_only=True, model_dir=N
         if bounded_cpu_memory and execution_providers(ort) == ['CPUExecutionProvider']:
             from .onnx_memory import bounded_cpu_options
             options = bounded_cpu_options(ort, options, intra_op_threads=intra_op_threads)
-        session = create_session(ort, root / 'model.onnx', options)
+
+        def cpu_options():
+            o = ort.SessionOptions()
+            o.intra_op_num_threads, o.inter_op_num_threads = intra_op_threads, 1
+            o.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            return o
+        # kuralead 2026-11-30 (nodec): a GPU ONNX Runtime session with KURA_CL2_SHADOW_EVERY set keeps a CPU session
+        # as shadow and fallback, under the torch trial's rules (tagger/cl2_torch.py): one real decision flip, a large
+        # difference, or running out of GPU memory sends the node back to CPU for good, recorded in FALLBACK_FILE.
+        shadow_every = os.environ.get('KURA_CL2_SHADOW_EVERY', '')
+        gpu_shadowed = (not torch_backend and shadow_every != ''
+                        and execution_providers(ort)[0] != 'CPUExecutionProvider')
+        fallen_back = False
+        if gpu_shadowed:
+            from . import cl2_torch
+            if cl2_torch.FALLBACK_FILE.exists():
+                gpu_shadowed, fallen_back = False, True
+        if fallen_back:
+            session = create_session(ort, root / 'model.onnx', cpu_options(), cpu=True)
+        else:
+            try:
+                session = create_session(ort, root / 'model.onnx', options)
+            except Exception as exc:
+                if not (gpu_shadowed and out_of_memory(exc)):
+                    raise
+                cl2_torch.Shadow(None, 1).fall_back(f'out of GPU memory loading the model: {str(exc)[:160]}')
+                gpu_shadowed = False
+                session = create_session(ort, root / 'model.onnx', cpu_options(), cpu=True)
         require(len(session.get_inputs()) == 1 and session.get_inputs()[0].shape == ['batch_size', 3, 384, 384],
                 'cl2_input_contract_invalid')
         require([o.name for o in session.get_outputs()] == ['logits'], 'cl2_output_contract_invalid')
         identity = json.dumps(dict(repository=REPO, revision=REVISION, files=FILES,
             threshold=threshold, deriver_sha256=DERIVER_CONTRACT, preprocess='rgb-bicubic384-mean0.5-std0.5-sigmoid-v1'), sort_keys=True)
-        return dict(sess=session, chars=chars, tag_count=count, threshold=threshold,
-                    source=PRODUCER + '=' + hashlib.sha256(identity.encode()).hexdigest(),
-                    execution=session_facts(ort, session, options))
+        state = dict(sess=session, chars=chars, tag_count=count, threshold=threshold,
+                     source=PRODUCER + '=' + hashlib.sha256(identity.encode()).hexdigest(),
+                     execution=session_facts(ort, session, options))
+        if gpu_shadowed:
+            require(shadow_every.isascii() and shadow_every.isdecimal() and 1 <= int(shadow_every) <= 1000,
+                    'cl2_shadow_invalid')
+            cpu_session = create_session(ort, root / 'model.onnx', cpu_options(), cpu=True)
+            state.update(cpu_execution=session_facts(ort, cpu_session, cpu_options()),
+                         shadow=cl2_torch.Shadow(cpu_session, int(shadow_every)))
+        if torch_backend:
+            # The CPU ORT session stays loaded as the shadow and the fallback (tagger/cl2_torch.py).
+            from . import cl2_torch
+            torch_root = Path(torch_backend)
+            for name, expected in FILES.items():
+                require(digest(torch_root / name) == expected, 'cl2_torch_artifact_digest_mismatch')
+            try:
+                torch_session, facts = cl2_torch.session(torch_root / 'model.onnx', 'cuda')
+            except Exception as exc:
+                raise RequiredCharacterComponentError('cl2_torch_refused') from exc
+            every = os.environ.get('KURA_CL2_SHADOW_EVERY', '10')
+            require(every.isascii() and every.isdecimal() and 1 <= int(every) <= 1000, 'cl2_shadow_invalid')
+            state.update(sess=torch_session, cpu_execution=state['execution'], execution=facts,
+                         shadow=cl2_torch.Shadow(session, int(every)))
+        return state
     except RequiredCharacterComponentError:
         raise
     except Exception as exc:
         raise RequiredCharacterComponentError('cl2_load_failed') from exc
 
 
+def _torch_backend():
+    """KURA_CL2_BACKEND=torch (nodes.json): the converted model's directory, unless a shadow
+    comparison has already sent this node back to ONNX Runtime (tagger/cl2_torch.py)."""
+    backend = os.environ.get('KURA_CL2_BACKEND', 'onnxruntime')
+    require(backend in ('onnxruntime', 'torch'), 'cl2_backend_invalid')
+    if backend != 'torch':
+        return None
+    from .cl2_torch import FALLBACK_FILE
+    if FALLBACK_FILE.exists():
+        return None
+    directory = os.environ.get('KURA_CL2_TORCH_MODEL_DIR', '')
+    require(directory.startswith('/'), 'cl2_torch_model_dir_required')
+    return directory
+
+
+def out_of_memory(exc):
+    """Out of GPU memory, here or in the error it wraps (prediction_vector raises cl2_inference_failed from it)."""
+    while exc is not None:
+        text = str(exc).lower()
+        if 'out of memory' in text or 'failed to allocate' in text or 'outofmemory' in type(exc).__name__.lower():
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
 def char_tags(state, image):
     threshold = state['threshold']
     validate_threshold(threshold)
-    scores = prediction_vector(state['sess'], preprocess(image), state['tag_count'])
+    inputs = preprocess(image)
+    shadow = state.get('shadow')
+    try:
+        scores = prediction_vector(state['sess'], inputs, state['tag_count'])
+    except Exception as exc:
+        if shadow is None or not out_of_memory(exc):
+            raise
+        # The GPU ran out of memory (4 GB cards): this image and every later one are scored by CPU, recorded.
+        shadow.fall_back(f'out of GPU memory: {str(exc)[:160]}')
+        state.update(sess=shadow.cpu, execution=state['cpu_execution'])
+        state.pop('shadow')
+        return char_tags(state, image)
+    if shadow is not None and shadow.due():
+        cpu_scores = prediction_vector(shadow.cpu, inputs, state['tag_count'])
+        reason = shadow.compare(scores, cpu_scores, threshold)
+        if reason:
+            # Back to ONNX Runtime for good: this image is scored by CPU, and the receipt changes,
+            # which the worker treats as a component change (it restarts on the CPU backend).
+            shadow.fall_back(reason)
+            state.update(sess=shadow.cpu, execution=state['cpu_execution'])
+            state.pop('shadow')
+            scores = cpu_scores
     hits = [(name, float(scores[i])) for i, name in state['chars'].items() if scores[i] >= threshold]
     floor = TOP_RATIO * max((score for _, score in hits), default=0.0)
     return sorted((pair for pair in hits if pair[1] >= floor), key=lambda pair: (-pair[1], pair[0]))
@@ -223,3 +318,32 @@ def session_facts(ort, session, options):
         facts.update(device_id=int(actual['device_id']), gpu_mem_limit=int(actual['gpu_mem_limit']),
                      arena_extend_strategy=actual['arena_extend_strategy'])
     return facts
+
+
+def ensure():
+    """Make sure this node holds the pinned files (tagger_deploy.py apply, every pull tick).
+
+    The worker loads with local_files_only=True, so a node without them claims nothing and
+    only says "character component unavailable" (Steam Deck, 2026-12-05: 3 hours idle).
+    Present: returns None without hashing. Missing: downloads the pinned revision once, checks
+    the digests and returns the directory.
+    """
+    from huggingface_hub import snapshot_download
+    patterns = ['v2_00/' + n for n in FILES]
+    try:
+        have = Path(snapshot_download(REPO, revision=REVISION, allow_patterns=patterns,
+                                      local_files_only=True)) / 'v2_00'
+        if all((have / name).is_file() for name in FILES):
+            return None
+    except Exception:
+        pass
+    root = Path(snapshot_download(REPO, revision=REVISION, allow_patterns=patterns)) / 'v2_00'
+    for name, expected in FILES.items():
+        require(digest(root / name) == expected, 'cl2_artifact_digest_mismatch')
+    return root
+
+
+if __name__ == '__main__':
+    fetched = ensure()
+    if fetched is not None:
+        print(f'cl2: fetched {REPO}@{REVISION[:12]} into {fetched}')

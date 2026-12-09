@@ -84,6 +84,13 @@ DEFAULTS: dict[str, float] = {
     # 既定値は観測 3 件の間 (358 と 43,658) に置いた。**これは policy なので
     # config 行で調整する** — コードを書き換えずに owner が動かせる。
     "min_net_fp_removed": 10000.0,
+    # **現行タガーとの比較** (owner 2026-11-28「そもそも間違った対象にタグがつくほうが問題」「しきい値に問題がある」)。
+    # 専用 head の held-out は人が直した画像 = 現行タガーが間違えた画像が中心なので、絶対 precision は母集団より
+    # ずっと低く出る (no_humans: 現行 precision 0.11 の同じ held-out で候補 0.78 → min_precision 0.85 で却下)。
+    # precision だけが floor 未満のとき、同じ held-out で現行タガーより誤検出が多くなく (この割合だけ減らすことを
+    # 求める; 0 = 増やさない)、正しく付く数を減らさず、どちらかで良くなる候補は通す。recall と support はそのまま。
+    # 0.8 では「現行は付け漏れが主で誤検出は少ない」タグ (fellatio: 誤 11→7, 正 4→24) を落とした。
+    "min_incumbent_fp_reduction": 0.0,
     "min_val_pos_support": 100,
     "min_pred_pos_support": 100,
     "min_gt_labels": 10,

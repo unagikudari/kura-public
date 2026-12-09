@@ -17,6 +17,13 @@ KEYS = {'schema', 'host', 'profile', 'release_id', 'component_source', 'provider
         'arena_extend_strategy', 'qualification_ref'}
 
 
+#: /2: the character model run by another backend than ONNX Runtime (tagger/cl2_torch.py: the
+#: converted cl_tagger_v2 on torch, admitted by its recorded weights sha256).
+KEYS_V2 = {'schema', 'host', 'profile', 'release_id', 'component_source', 'backend', 'device',
+           'providers', 'torch_version', 'onnx2torch_version', 'pillow_version', 'numpy_version',
+           'weights_sha256', 'qualification_ref'}
+
+
 class ReceiptRefused(ValueError):
     pass
 
@@ -30,8 +37,32 @@ def _text(value, pattern):
     return isinstance(value, str) and re.fullmatch(pattern, value, re.ASCII) is not None
 
 
+def _canonical_v2(body):
+    require(set(body) == KEYS_V2, 'execution_receipt_shape')
+    require(body['backend'] == 'torch' and body['device'] in ('cuda', 'cpu'), 'execution_receipt_backend')
+    providers = body['providers']
+    require(type(providers) is list and len(providers) == 1 and providers[0] in PROVIDERS
+            and (providers[0] == 'CPUExecutionProvider') == (body['device'] == 'cpu'),
+            'execution_receipt_providers')
+    for name in ('torch_version', 'onnx2torch_version', 'pillow_version', 'numpy_version'):
+        require(_text(body[name], r'[0-9][A-Za-z0-9.+_-]{0,63}'), 'execution_receipt_version')
+    require(_text(body['weights_sha256'], r'[0-9a-f]{64}'), 'execution_receipt_weights')
+
+
 def canonical(body):
-    require(type(body) is dict and set(body) == KEYS, 'execution_receipt_shape')
+    require(type(body) is dict, 'execution_receipt_shape')
+    if body.get('schema') == 'kura.character-execution/2':
+        _canonical_v2(body)
+        require(_text(body['host'], r'[A-Za-z0-9][A-Za-z0-9_.-]{0,62}'), 'execution_receipt_host')
+        require(body['profile'] in ('full', 'wd14'), 'execution_receipt_profile')
+        require(type(body['release_id']) is int and body['release_id'] > 0, 'execution_receipt_release')
+        require(_text(body['component_source'], r'cl_tagger_v2=[0-9a-f]{64}'), 'execution_receipt_source')
+        require(body['qualification_ref'] is None or _text(body['qualification_ref'], r'[0-9a-f]{64}'),
+                'execution_receipt_qualification_ref')
+        wire = json.dumps(body, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False).encode('ascii')
+        require(len(wire) <= MAX_BYTES, 'execution_receipt_size')
+        return wire
+    require(set(body) == KEYS, 'execution_receipt_shape')
     require(body['schema'] == 'kura.character-execution/1', 'execution_receipt_schema')
     require(_text(body['host'], r'[A-Za-z0-9][A-Za-z0-9_.-]{0,62}'), 'execution_receipt_host')
     require(body['profile'] in ('full', 'wd14'), 'execution_receipt_profile')
@@ -87,7 +118,7 @@ def bind_completion(packet, *, host, profile, release_id, heartbeat_receipt):
 def from_loaded(state, *, host, profile, release_id):
     """Only facts captured from the actual initialized CL session; no ambient env."""
     body = dict(state['execution'])
-    body.update(schema='kura.character-execution/1', host=host, profile=profile,
+    body.update(schema=body.get('schema', 'kura.character-execution/1'), host=host, profile=profile,
                 release_id=release_id, component_source=state['source'], qualification_ref=None)
     return make(body)
 

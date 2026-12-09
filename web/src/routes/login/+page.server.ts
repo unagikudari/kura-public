@@ -58,6 +58,8 @@ export const actions: Actions = {
       sameSite: 'lax',
       maxAge: 60 * 60 * 24 * 30,
     });
-    throw redirect(303, '/');
+    // back to the page that sent here (a same-site path only), e.g. the age check's sign-in button
+    const next = url.searchParams.get('next') ?? '';
+    throw redirect(303, /^\/(?![\/\\])/.test(next) ? next : '/');
   },
 };

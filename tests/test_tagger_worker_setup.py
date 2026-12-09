@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from full_schema import ROOT, cluster, load
+from full_schema import ROOT, cluster, load, migrate
 
 
 @pytest.fixture(scope="module")
@@ -35,7 +35,7 @@ def _run(tmp_path, url, *extra):
 
 
 def test_the_worker_gets_a_token_and_its_host_is_expected(pg, tmp_path):
-    url = load(*pg)
+    url = load(*pg); migrate(url, "0221")
     _psql(url, "INSERT INTO \"user\" (id, name, rank, creation_time, avatar_style, version, password_revision) "
                "VALUES (1, 'admin', 'administrator', now(), 'gravatar', 1, 0)")
     out = tmp_path / "tagger.env"
@@ -52,7 +52,7 @@ def test_the_worker_gets_a_token_and_its_host_is_expected(pg, tmp_path):
 
 
 def test_an_unknown_user_writes_no_file(pg, tmp_path):
-    url = load(*pg)
+    url = load(*pg); migrate(url, "0221")
     out = tmp_path / "tagger.env"
     r = _run(tmp_path, url, "--user", "nobody", "--output", str(out), "--host", "box2")
     assert r.returncode == 2 and "no_such_user" in r.stderr
@@ -61,7 +61,7 @@ def test_an_unknown_user_writes_no_file(pg, tmp_path):
 
 
 def test_an_existing_file_is_never_overwritten(pg, tmp_path):
-    url = load(*pg)
+    url = load(*pg); migrate(url, "0221")
     _psql(url, "INSERT INTO \"user\" (id, name, rank, creation_time, avatar_style, version, password_revision) "
                "VALUES (1, 'admin', 'administrator', now(), 'gravatar', 1, 0)")
     out = tmp_path / "tagger.env"; out.write_text("keep\n")
@@ -70,24 +70,19 @@ def test_an_existing_file_is_never_overwritten(pg, tmp_path):
     assert _psql(url, "SELECT count(*) FROM user_token") == "0"
 
 
-def test_a_host_listed_under_another_profile_is_refused_before_anything_is_written(pg, tmp_path):
-    url = load(*pg)
+def test_a_host_listed_under_another_profile_gets_this_profile_beside_it(pg, tmp_path):
+    """0221: a host may run one worker per profile (primary: full and wd14)."""
+    url = load(*pg); migrate(url, "0221")
     _psql(url, "INSERT INTO \"user\" (id, name, rank, creation_time, avatar_style, version, password_revision) "
                "VALUES (1, 'admin', 'administrator', now(), 'gravatar', 1, 0)")
     _psql(url, "INSERT INTO tagger_expected_worker (host, description, profile) VALUES ('box4', 'x', 'full')")
     out = tmp_path / "tagger.env"
     r = _run(tmp_path, url, "--user", "admin", "--output", str(out), "--host", "box4")
-    assert r.returncode == 2 and "host_has_profile_full" in r.stderr
-    assert not out.exists()
-    assert _psql(url, "SELECT count(*) FROM user_token") == "0"
+    assert r.returncode == 0, r.stderr
+    assert _psql(url, "SELECT string_agg(profile, ',' ORDER BY profile) FROM tagger_expected_worker WHERE host='box4'") == "full,wd14"
 
 
-def test_a_host_listed_without_a_profile_is_refused_too(pg, tmp_path):
-    url = load(*pg)
-    _psql(url, "INSERT INTO \"user\" (id, name, rank, creation_time, avatar_style, version, password_revision) "
-               "VALUES (1, 'admin', 'administrator', now(), 'gravatar', 1, 0)")
-    _psql(url, "INSERT INTO tagger_expected_worker (host, description) VALUES ('box5', 'x')")
-    out = tmp_path / "tagger.env"
-    r = _run(tmp_path, url, "--user", "admin", "--output", str(out), "--host", "box5")
-    assert r.returncode == 2 and "host_has_profile_None" in r.stderr
-    assert not out.exists() and _psql(url, "SELECT count(*) FROM user_token") == "0"
+def test_a_profile_is_required_after_0221(pg, tmp_path):
+    url = load(*pg); migrate(url, "0221")
+    with pytest.raises(subprocess.CalledProcessError):
+        _psql(url, "INSERT INTO tagger_expected_worker (host, description) VALUES ('box5', 'x')")

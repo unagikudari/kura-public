@@ -77,7 +77,7 @@
 
 <style>
   .editor { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 14px; border: 1px solid #475362; border-radius: 8px; background: #17212b; }
-  input { flex: 1; min-width: 220px; } input, button { padding: 9px; border: 1px solid #58616c; border-radius: 6px; background: #222; color: #eee; }
+  input { flex: 1; min-width: 13.75rem; } input, button { padding: 9px; border: 1px solid #58616c; border-radius: 6px; background: #222; color: #eee; }
   button { cursor: pointer; } button:disabled { opacity: .5; cursor: default; }
   p { flex-basis: 100%; margin: 0; } .error { color: #ffbaba; }
   details { flex-basis: 100%; } table { width: 100%; font-size: .85rem; } td { padding: 5px; overflow-wrap: anywhere; }

@@ -24,23 +24,22 @@ ASSIGNED = {
     "scripts/library_recovery_backup.py": "originals.classify: archived links recorded, not copied, off the archive node",
     "scripts/fs_salt_migrate.py": "renames names (links are moved as links)",
     "scripts/backfill_fingerprints.py": "one-off backfill run on the archive node",
+    "api/routers/pool_png.py": "tries the few names, then originals.classify: an archived link goes to the archive reader, else the viewing copy",
+    "scripts/video_view_backfill.py": "WebM originals (videos are local); the sha256 check refuses a link it cannot read",
+    "scripts/still_view_backfill.py": "image originals for a missing view; an archived link it cannot read is skipped (original_unreadable), the alarm stays",
     "scripts/repair_posts.py": "oneshot repair run on the archive node: reads every name (an archived link resolves there only)",
+    "api/routers/original_problems.py": "resolve hashes every name to prove a restore; a name it cannot read (an archived link off the archive node) fails the proof (409), it never resolves",
     # collector-next has its own content store (not DATA_DIR/posts):
     "api/collector/export.py": "collector store",
     "api/collector/router.py": "collector store",
     "api/collector/storage.py": "collector store",
     "scripts/collector_next_backup.py": "collector store",
-    # kura1 (database/) is an experiment that stays on primary and reads primary's copy:
-    "database/annotate_server.py": "kura1 on primary",
-    "database/import_probe_skeleton.py": "kura1 on primary",
-    "database/model_runner.py": "kura1 on primary",
-    "database/select_probe_corpus.py": "kura1 on primary",
 }
 
 
 def test_every_posts_reader_is_assigned():
     out = subprocess.run(["git", "-C", str(REPO), "grep", "-lE", PATTERN, "--", "*.py",
-                          ":!tests/**", ":!scripts/legacy/**", ":!api/alembic/**"],
+                          ":!tests/**", ":!scripts/legacy/**", ":!scripts/archive/**", ":!api/alembic/**"],
                          capture_output=True, text=True, check=True)
     found = set(out.stdout.split())
     assert found - set(ASSIGNED) == set(), (

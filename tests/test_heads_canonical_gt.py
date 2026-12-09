@@ -58,6 +58,7 @@ def test_evaluation_audits_are_excluded_in_both_readers(cluster):
     CREATE TEMP TABLE pool_post(post_id int,pool_id int);
     CREATE TEMP TABLE tagger_auto_exclude_pool(pool_id int,excluded boolean);
     CREATE TEMP TABLE pool(id int,verify_status text);
+    CREATE TEMP TABLE post_learning_exclusion(post_id int PRIMARY KEY);
 
     INSERT INTO tag_name VALUES (4,'fixture',0);
     INSERT INTO post SELECT i,'ok','image','pg','bytes'::bytea FROM generate_series(1,6) i;

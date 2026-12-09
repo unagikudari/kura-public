@@ -64,6 +64,7 @@ def test_full_startup_binds_the_actual_loaded_release(monkeypatch,loaded_id):
 
 @pytest.mark.parametrize('threshold', [None,.45])
 def test_resident_release_change_exits_instead_of_reloading_forever(monkeypatch,threshold):
+    pytest.importorskip("numpy")  # the tagger venv's inference runtime, absent from the API venv
     from tests.test_character_component_completion import setup_main
     setup_main(monkeypatch,['worker'])
     monkeypatch.setattr(character_policy,'fetch',lambda *a:dict(release_id=14,threshold=threshold))
@@ -77,5 +78,6 @@ def test_resident_release_change_exits_instead_of_reloading_forever(monkeypatch,
 
 
 def test_both_worker_profiles_advertise_cl_generation():
+    pytest.importorskip("numpy")  # the tagger venv's inference runtime, absent from the API venv
     from tagger import loop
     assert worker.WORKER_GENERATION==loop.WORKER_GENERATION==6

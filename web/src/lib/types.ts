@@ -23,6 +23,8 @@ export interface MicroPool {
 
 export interface Post {
   id: number;
+  /** the owner's age check (#194): pending / child / not_child / unknown, absent when nobody asked */
+  age?: 'pending' | 'child' | 'not_child' | 'unknown' | null;
   version: number;
   creationTime: string | null;
   lastEditTime: string | null;
@@ -38,16 +40,17 @@ export interface Post {
   canvasWidth: number | null;
   canvasHeight: number | null;
   contentUrl: string;
+  /** the original as uploaded (open / download); contentUrl is the viewing copy (#309) */
+  originalUrl?: string;
+  originalProblem?: string;
+  candidateMatch?: { tag: string; score: number | null; release_id?: number | null }[];
   thumbnailUrl: string;
   flags: string[];
   tags: MicroTag[];
   user: MicroUser | null;
-  score: number;
   ownFavorite: boolean;
   tagCount: number;
   favoriteCount: number;
-  commentCount: number;
-  noteCount: number;
   pools: MicroPool[];
 }
 
@@ -57,6 +60,7 @@ export interface PagedResult<T> {
   limit: number;
   total: number;
   totalBytes?: number;
+  totalApprox?: boolean;
   results: T[];
 }
 

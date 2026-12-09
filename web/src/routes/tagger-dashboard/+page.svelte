@@ -3,13 +3,21 @@
   import { page } from '$app/state';
   import { pushState } from '$app/navigation';
   import Header from '#lib/components/Header.svelte';
+  import Screen from '#lib/layout/Screen.svelte';
+  import Sidebar from '#lib/layout/Sidebar.svelte';
   import DashboardFocus from '#lib/components/DashboardFocus.svelte';
   import DashboardReviewHistory from '#lib/components/DashboardReviewHistory.svelte';
   import EvaluationPane from '#lib/components/EvaluationPane.svelte';
   import RuntimeSummary from '#lib/components/RuntimeSummary.svelte';
+  import NodeActivity from '#lib/components/NodeActivity.svelte';
   import MeasurementArchive from '#lib/components/MeasurementArchive.svelte';
   import ReviewActions from '#lib/components/ReviewActions.svelte';
   import ReviewQueues from '#lib/components/ReviewQueues.svelte';
+  import DashboardNav from '#lib/components/DashboardNav.svelte';
+  import TaggerTags from '#lib/components/TaggerTags.svelte';
+  import TaggerOps from '#lib/components/TaggerOps.svelte';
+  import TaggerOverviewDetails from '#lib/components/TaggerOverviewDetails.svelte';
+  import DataTable, { type Column } from '#lib/components/DataTable.svelte';
 
   type Worker = {
     host: string; description?: string; release_id: number | null;
@@ -24,10 +32,6 @@
   let disposed = false;
   let mounted = $state(false);
   let overviewDetails = $state(false);
-  let detailStarted = $state(false);
-  let detailLoaded = $state(false);
-  let detailError = $state('');
-  let frame = $state<HTMLIFrameElement>();
   const categories = [
     { id: 'overview', label: '概要', description: '本番の選択・改善処理・あなたへの確認依頼' },
     { id: 'review', label: '画像の確認', description: '確認依頼から画像を見て、あり・なし・判別できないを回答する' },
@@ -42,12 +46,8 @@
   const primaryMenu = new Set(['overview','review','tags','evaluation']);
   let categoryId = $state('overview');
   const selected = $derived(categories.find(c => c.id === categoryId) ?? categories[0]);
-  const showDetails = $derived(!['nodes', 'evaluation', 'review'].includes(selected.id) && (selected.id !== 'overview' || overviewDetails));
-  $effect(() => {
-    // The browser hash is only available after mounting. Retain the document
-    // after the first visit so its filters and unsaved form values stay intact.
-    if (mounted && showDetails) detailStarted = true;
-  });
+  // every category renders itself on the dashboards' build (#94); the server-HTML frame is gone
+  const showDetails = $derived(selected.id === 'overview' && overviewDetails);
   function selectCategory(event: MouseEvent, id: string) {
     if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
@@ -55,89 +55,41 @@
     categoryId = id;
   }
 
-  function filterDetails() {
-    const document = frame?.contentDocument;
-    if (!document || !frame) return;
-    const theme = getComputedStyle(frame);
-    for (const token of ['background', 'text', 'surface', 'line', 'accent']) {
-      document.documentElement.style.setProperty(`--embed-${token}`, theme.getPropertyValue(`--${token}`));
-    }
-    document.body.classList.add('embedded');
-    document.querySelectorAll<HTMLElement>('[data-tagger-category]').forEach(panel => {
-      panel.hidden = panel.dataset.taggerCategory !== selected.id;
-    });
-    document.querySelectorAll<HTMLElement>('[data-tagger-chrome], [data-tagger-nodes]').forEach(panel => { panel.hidden = true; });
-  }
-  function detailsLoaded() {
-    overviewNote = '';
-    if (!frame?.contentDocument?.querySelector('[data-tagger-category=overview]')) {
-      detailLoaded = false;
-      detailError = '集計を取得できませんでした。再読み込みしてください。';
-      return;
-    }
-    filterDetails();
-    detailError = '';
-    detailLoaded = true;
-    void refreshExperiment();
-  }
-  $effect(() => {
-    // Keep one document: category changes preserve filters and unsaved form values.
-    selected.id;
-    if (detailLoaded) {
-      filterDetails();
-      frame?.contentWindow?.scrollTo(0, 0);
-    }
-  });
-  let detailAttempt = $state(0);
   let reviewActions: { refresh: () => Promise<void> } | undefined = $state();
   let runtimeSummary: { refresh: () => Promise<void> } | undefined = $state();
   let measurements: { refresh: () => Promise<void> } | undefined = $state();
   let overviewBusy = $state(false);
-  let overviewNote = $state('');
-  let overviewRequest: AbortController | null = null;
-  async function refreshOverviewDetails() {
-    if (disposed || selected.id !== 'overview') return;
-    if (!detailLoaded) {
-      if (detailError) { detailError = ''; detailAttempt += 1; }
-      return;
-    }
-    const doc = frame?.contentDocument;
-    if (!doc) return;
-    const request = new AbortController(); overviewRequest = request;
-    // The legacy aggregate is a full DB-backed page (~15s measured), not the
-    // lightweight summary. Keep this manual-only request bounded independently.
-    const timeout = setTimeout(() => request.abort(), 30000);
-    try {
-      const response = await fetch('/api/tagger-dashboard?raw=1&include_nodes=false', {cache:'no-store', signal:request.signal});
-      if (!response.ok) throw new Error('overview unavailable');
-      const parsed = new DOMParser().parseFromString(await response.text(), 'text/html');
-      if (disposed || selected.id !== 'overview' || frame?.contentDocument !== doc) return;
-      const old = [...doc.querySelectorAll<HTMLElement>('[data-tagger-category=overview]:not(#experiment-observation)')];
-      const fresh = [...parsed.querySelectorAll<HTMLElement>('[data-tagger-category=overview]:not(#experiment-observation)')];
-      if (!old.length || fresh.length !== old.length || fresh.some((node, index) =>
-          node.tagName !== old[index].tagName || node.id !== old[index].id || node.getAttribute('aria-label') !== old[index].getAttribute('aria-label'))) throw new Error('overview shape changed');
-      if (disposed || selected.id !== 'overview' || frame?.contentDocument !== doc) return;
-      // Replace only read-only overview panels. Other categories retain their
-      // native controls, filter state, event handlers and unsaved form values.
-      old.forEach((node, index) => {
-        if (node.tagName === 'DETAILS') (fresh[index] as HTMLDetailsElement).open = (node as HTMLDetailsElement).open;
-        node.querySelectorAll('details').forEach((detail, i) => { const next = fresh[index].querySelectorAll('details')[i]; if (next) next.open = detail.open; });
-        localizeTimes(fresh[index]);
-        node.replaceWith(fresh[index]);
-      });
-      overviewNote = ''; filterDetails();
-    } catch {
-      if (!disposed && selected.id === 'overview' && frame?.contentDocument === doc) overviewNote = '概要の詳細集計を更新できません。詳細集計は前回の記録です。';
-    } finally { clearTimeout(timeout); if (overviewRequest === request) overviewRequest = null; }
-  }
+  let overviewPanels: { refresh: () => Promise<void> } | undefined = $state();
   async function refreshOverview() {
     if (overviewBusy) return;
     overviewBusy = true;
     try {
-      await Promise.all([reviewActions?.refresh(), runtimeSummary?.refresh(), measurements?.refresh(), refresh(), refreshOverviewDetails(), refreshExperiment()]);
+      await Promise.all([reviewActions?.refresh(), runtimeSummary?.refresh(), measurements?.refresh(), refresh(), overviewPanels?.refresh()]);
     } finally { if (!disposed) overviewBusy = false; }
   }
   const labels = { active: '稼働中', stale: '報告が古い', dead: '1時間以上報告なし', missing: '未報告' };
+  // The node table on the dashboards' build (#94): one DataTable, the state as colour and word; a node that reports but
+  // is not registered is its own state, not a footnote row.
+  type NodeRow = Worker & { st: string; i: number };  // i: a host can have one expected worker per profile
+  const nodeRows = $derived<NodeRow[]>(snapshot ? [
+    ...snapshot.nodes.map(n => ({ ...n, st: n.liveness ?? 'missing' })),
+    ...snapshot.unexpected.map(n => ({ ...n, st: 'unexpected', description: '役割未登録' })),
+  ].map((n, i) => ({ ...n, i })) : []);
+  const NODE_STATES = {
+    of: (n: NodeRow) => n.st,
+    label: { ...labels, unexpected: '未登録ノードからの報告' } as Record<string, string>,
+    color: { active: '#2ea043', stale: '#d29922', dead: '#da3633', missing: '#da3633', unexpected: '#a371f7' } as Record<string, string>,
+    order: ['dead', 'missing', 'unexpected', 'stale', 'active'],
+  };
+  const NODE_COLS: Column<NodeRow>[] = [
+    { key: '__state', title: '状態', value: n => n.st },
+    { key: 'host', title: 'ノード', value: n => n.host, cell: nodeHostCell },
+    { key: 'role', title: '役割', value: n => n.description ?? '', cell: nodeRoleCell },
+    { key: 'release', title: 'Release', value: n => n.release_id ?? -1, num: true, cell: nodeReleaseCell },
+    { key: 'verified', title: '検証', value: n => (n.reported_at ? (n.verified ? '確認済み' : '未確認') : '—') },
+    { key: 'reported', title: '最終報告', value: n => n.reported_at ?? '', cell: nodeReportedCell },
+    { key: 'detail', title: '詳細', value: n => n.detail ?? '', cell: nodeDetailCell },
+  ];
 
   let nodesInFlight: Promise<void> | null = null;
   function refresh(): Promise<void> {
@@ -169,42 +121,6 @@
       controller = null;
     }
   }
-  function localizeTimes(root: HTMLElement) {
-    root.querySelectorAll<HTMLTimeElement>('time[datetime]').forEach(time => {
-      const date = new Date(time.dateTime);
-      if (Number.isFinite(date.getTime())) time.textContent = date.toLocaleString();
-    });
-  }
-  let experimentRequest: AbortController | null = null;
-  async function refreshExperiment() {
-    if (disposed || !showDetails || !detailLoaded || experimentRequest) return;
-    const target = frame?.contentDocument?.getElementById('experiment-observation');
-    if (!target) return;
-    const request = new AbortController();
-    experimentRequest = request;
-    const timeout = setTimeout(() => request.abort(), 10000);
-    try {
-      const response = await fetch('/api/tagger-dashboard/experiment', { signal: request.signal, cache: 'no-store' });
-      if (!response.ok) throw new Error('observation unavailable');
-      const parsed = new DOMParser().parseFromString(await response.text(), 'text/html');
-      const replacement = parsed.getElementById('experiment-observation');
-      if (!replacement) throw new Error('invalid observation');
-      if (disposed || !target.isConnected) return;
-      localizeTimes(replacement);
-      target.querySelectorAll('details').forEach((detail, index) => { const next= replacement.querySelectorAll('details')[index]; if(next) next.open=detail.open; });
-      target.replaceWith(replacement);
-      filterDetails();
-    } catch {
-      if (!disposed && target.isConnected) {
-        const state = target.querySelector('[data-experiment-freshness]');
-        if (state) state.textContent = '最新の観測を取得できません。表示は前回の記録です。';
-        target.querySelector('progress')?.remove();
-      }
-    } finally {
-      clearTimeout(timeout);
-      if (experimentRequest === request) experimentRequest = null;
-    }
-  }
   onMount(() => {
     const syncCategory = () => { categoryId = window.location.hash.slice(1); };
     syncCategory();
@@ -214,19 +130,24 @@
     const timer = setInterval(() => {
       if (document.hidden) return;
       if (selected.id === 'nodes') void refresh();
-      if (showDetails) void refreshExperiment();
-    }, 30000);
-    return () => { disposed = true; clearInterval(timer); overviewRequest?.abort(); controller?.abort(); experimentRequest?.abort(); window.removeEventListener('popstate', syncCategory); window.removeEventListener('hashchange', syncCategory); };
+    }, 60000);
+    return () => { disposed = true; clearInterval(timer); controller?.abort(); window.removeEventListener('popstate', syncCategory); window.removeEventListener('hashchange', syncCategory); };
   });
   $effect(() => { if (mounted && selected.id === 'nodes') void refresh(); });
 </script>
 
 <svelte:head><title>tagger — kura</title></svelte:head>
 
-<div class="page">
-  <Header />
-  <div class="workspace" class:focused={selected.id === "overview"}>
-    <aside class="sidebar" hidden={selected.id === "overview"}>
+{#snippet nodeHostCell(n: NodeRow)}<b>{n.host}</b>{/snippet}
+{#snippet nodeRoleCell(n: NodeRow)}<span class="role">{n.description || '—'}</span>{/snippet}
+{#snippet nodeReleaseCell(n: NodeRow)}{n.release_id ?? '—'}{/snippet}
+{#snippet nodeReportedCell(n: NodeRow)}{n.reported_at ? new Date(n.reported_at).toLocaleString() : '—'}{/snippet}
+{#snippet nodeDetailCell(n: NodeRow)}<span class="role">{n.detail || '—'}</span>{/snippet}
+<Screen>
+  {#snippet head()}<Header />
+  <DashboardNav />{/snippet}
+  <Sidebar side="11.5rem" contentMin="60%" gap="0" sideFirst>
+    {#snippet aside()}<aside class="sidebar">
       <div class="sidebar-title">tagger</div>
       <nav aria-label="tagger カテゴリ">
         {#snippet menuLink(category: typeof categories[number])}
@@ -245,8 +166,8 @@
           {/each}
         </details>
       </nav>
-    </aside>
-    <main class="content" aria-labelledby={selected.id === 'overview' ? 'review-focus-title' : 'category-title'}>
+    </aside>{/snippet}
+    <main class="content" class:focused={selected.id === "overview"} aria-labelledby={selected.id === 'overview' ? 'review-focus-title' : 'category-title'}>
       {#if selected.id === 'overview'}
         <DashboardFocus />
         <details class="focus-details" bind:open={overviewDetails}>
@@ -264,12 +185,9 @@
       {:else}
       <div class="category-heading">
         <div><h1 id="category-title">{selected.label}</h1><p>{selected.description}</p></div>
-        {#if selected.id !== 'nodes' && selected.id !== 'evaluation' && selected.id !== 'review'}
-          <button onclick={() => { detailLoaded = false; detailError = ''; detailAttempt += 1; }}>詳細集計を再読み込み</button>
-        {/if}
       </div>
       {/if}
-  {#if selected.id === 'overview' && overviewNote}<p class="overview-note" role="status">{overviewNote}</p>{/if}
+  <div hidden={selected.id !== 'nodes'}><NodeActivity active={selected.id === 'nodes'} /></div>
   <section hidden={selected.id !== 'nodes'} class="workers" aria-labelledby="workers-title">
     <div class="heading">
       <h2 id="workers-title">稼働ノード</h2>
@@ -280,54 +198,36 @@
     {#if !snapshot}
       {#if !error}<p role="status">各ノードの状態を取得しています…</p>{/if}
     {:else}
-      <div class="table-wrap" aria-busy={loading}>
-        <table>
-          <thead><tr><th>ノード</th><th>役割</th><th>状態</th><th>Release</th><th>検証</th><th>最終報告</th><th>詳細</th></tr></thead>
-          <tbody>
-            {#each snapshot.nodes as node}
-              <tr>
-                <th scope="row">{node.host}</th><td>{node.description || '—'}</td>
-                <td class:warning={node.liveness !== 'active'}>{node.liveness ? labels[node.liveness] : '不明'}</td>
-                <td>{node.release_id ?? '—'}</td><td>{node.reported_at ? (node.verified ? '確認済み' : '未確認') : '—'}</td>
-                <td>{node.reported_at ? new Date(node.reported_at).toLocaleString() : '—'}</td><td class="detail">{node.detail || '—'}</td>
-              </tr>
-            {/each}
-            {#each snapshot.unexpected as node}
-              <tr><th scope="row">{node.host}</th><td>役割未登録</td><td class="warning">未登録ノードからの報告</td><td>{node.release_id ?? '—'}</td><td>—</td><td>{node.reported_at ? new Date(node.reported_at).toLocaleString() : '—'}</td><td>—</td></tr>
-            {/each}
-            {#if !snapshot.nodes.length}<tr><td colspan="7">稼働予定ノードが登録されていません。</td></tr>{/if}
-          </tbody>
-        </table>
+      <div aria-busy={loading}>
+        <DataTable rows={nodeRows} columns={NODE_COLS} key={n => n.i} label="タガーのノード" states={NODE_STATES}
+                   initialSort="__state" search={n => `${n.host} ${n.description ?? ''} ${n.detail ?? ''}`}
+                   empty="稼働予定ノードが登録されていません。" />
       </div>
     {/if}
   </section>
+      <div hidden={selected.id !== 'tags'}><TaggerTags active={selected.id === 'tags'} /></div>
+      {#each ['automation', 'held', 'activity', 'settings'] as const as sec (sec)}
+        <div hidden={selected.id !== sec}><TaggerOps section={sec} active={selected.id === sec} /></div>
+      {/each}
       <EvaluationPane active={selected.id === "evaluation"} />
       <ReviewQueues active={selected.id === "review"} />
       <div class="details" class:overview={selected.id === "overview"} hidden={!showDetails}>
         <ReviewActions bind:this={reviewActions} active={selected.id === "overview" && overviewDetails}>
           {#snippet runtime()}<RuntimeSummary bind:this={runtimeSummary} active={selected.id === "overview" && overviewDetails} /><details><summary>過去の測定記録</summary><MeasurementArchive bind:this={measurements} active={selected.id === "overview" && overviewDetails} /></details>{/snippet}
         </ReviewActions>
-        {#if detailError}<p class="load-message" role="alert">{detailError}</p>
-        {:else if !detailLoaded}<p class="load-message" role="status">{selected.label}を読み込んでいます…</p>{/if}
-        {#if detailStarted}
-          {#key detailAttempt}
-            <iframe bind:this={frame} class="dash-frame" class:ready={detailLoaded} src="/api/tagger-dashboard?raw=1&include_nodes=false" title="tagger 集計" onload={detailsLoaded}></iframe>
-          {/key}
-        {/if}
+        <TaggerOverviewDetails bind:this={overviewPanels} active={showDetails} />
       </div>
     </main>
-  </div>
-</div>
+  </Sidebar>
+</Screen>
 
 <style>
-  .workspace.focused { display: block; overflow-y: auto; padding-block: 14px; }
-  .focus-details { width: min(100%, 52rem); box-sizing: border-box; margin: 1rem auto 0; padding-inline: 14px; }
+  .content.focused { padding-block: 18px; }
+  .focus-details { box-sizing: border-box; margin: 1.25rem 0 0; padding-inline: 20px; }
   .focus-details summary { cursor: pointer; }
   .focus-details nav { display: flex; flex-flow: row wrap; gap: .3rem; }
 
-  .page { display: flex; flex-direction: column; height: 100dvh; min-height: 0; background: var(--background); }
-  .workspace { display: flex; flex: 1; min-height: 0; }
-  .sidebar { width: 184px; flex-shrink: 0; overflow-y: auto; border-right: 1px solid var(--line); background: var(--surface); padding: 20px 12px; box-sizing: border-box; }
+  .sidebar { block-size: 100%; border-right: 1px solid var(--line); background: var(--surface); padding: 20px 12px; box-sizing: border-box; }
   .sidebar-title { padding: 0 12px 16px; font-size: 18px; font-weight: 650; }
   nav { display: flex; flex-direction: column; gap: 4px; }
   nav a { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; color: var(--text); text-decoration: none; border-radius: 6px; font-size: 14px; white-space: nowrap; }
@@ -336,32 +236,20 @@
   nav a:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
   nav summary { cursor: pointer; padding: 8px 12px; font-size: 13px; }
   .count { font-size: 12px; opacity: .65; }
-  .content { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
   .category-heading { display: flex; gap: 16px; align-items: center; padding: 20px 24px 14px; border-bottom: 1px solid var(--line); }
   h1 { margin: 0; font-size: 22px; font-weight: 650; }
   h2 { margin: 0; font-size: 15px; }
-  .overview-note { padding: 0 24px; }
   .category-heading p { margin: 6px 0 0; font-size: 13px; opacity: .65; }
   .workers { overflow: auto; padding: 20px 24px; }
   .heading { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
   .note { font-size: 12px; opacity: .7; }
   button { min-height: 44px; margin-left: auto; flex-shrink: 0; padding: 4px 10px; border: 1px solid var(--line); border-radius: 5px; background: var(--background); color: var(--text); cursor: pointer; }
   p { font-size: 13px; }
-  [role=alert], .warning { color: #c57b22; }
-  .table-wrap { overflow-x: auto; margin-top: 12px; }
-  table { width: 100%; border-collapse: collapse; font-size: 12px; text-align: left; }
-  th, td { padding: 9px 10px; border-bottom: 1px solid #8884; white-space: nowrap; }
-  .detail { max-width: 320px; white-space: normal; overflow-wrap: anywhere; }
-  .details { display: flex; flex-direction: column; flex: 1; min-height: 0; }
-  .details.overview { overflow-y: auto; }
-  .details.overview .dash-frame { flex: 0 0 65dvh; min-height: 65dvh; }
-  .load-message { margin: 24px; }
-  .dash-frame { flex: 1; width: 100%; min-height: 0; border: 0; display: block; visibility: hidden; background: var(--background); }
-  .dash-frame.ready { visibility: visible; }
+  [role=alert] { color: #c57b22; }
+  .role { color: var(--muted); font-size: .82rem; white-space: normal; }
   [hidden] { display: none !important; }
-  @media (max-width: 600px) {
-    .workspace { flex-direction: column; }
-    .sidebar { width: 100%; padding: 8px; overflow: visible; border-right: 0; border-bottom: 1px solid var(--line); }
+  @media (max-width: 37.5em) {
+    .sidebar { padding: 8px; border-right: 0; border-bottom: 1px solid var(--line); }
     .sidebar-title { display: none; }
     nav { flex-direction: row; flex-wrap: wrap; overflow-x: visible; gap: 2px; }
     nav a { padding: 6px 9px; font-size: 13px; }

@@ -24,6 +24,7 @@ post
 post_censor_review
 post_favorite
 post_feature
+post_learning_exclusion
 post_listing
 post_note
 post_score
@@ -37,6 +38,8 @@ tag_implication
 tag_link
 tag_localization
 tag_name
+tag_policy
+tag_policy_name_rule
 tag_relation
 tag_suggestion
 tagger_artifact

@@ -37,9 +37,20 @@ def mig(monkeypatch, tmp_path):
     monkeypatch.setenv("KURA_FS_NAME_SALT_NEXT", "")
     monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
     (tmp_path / "data" / "posts").mkdir(parents=True, exist_ok=True)
+    # #394: through monkeypatch, so the modules come back after the test. A bare sys.modules.pop left a second
+    # api.config behind: a later test on the same worker patched the first one while api.services.files read the
+    # second (tests/test_original_reader.py, red only in parallel).
+    # #553: and the package attributes too — `import api.config` binds api.config, the attribute the script's import
+    # replaces; restored modules with a new attribute made a later importlib.reload(api.config) fail
+    # ("module api.config not in sys.modules", test_the_node_declares_its_media.py, red only in parallel).
+    import importlib
     for m in ("api.config", "api.services.hashing", "api.services.files"):
-        sys.modules.pop(m, None)
-    sys.path.insert(0, str(REPO))
+        parent, _, child = m.rpartition(".")
+        pkg = importlib.import_module(parent)
+        if hasattr(pkg, child):
+            monkeypatch.setattr(pkg, child, getattr(pkg, child))
+        monkeypatch.delitem(sys.modules, m, raising=False)
+    monkeypatch.syspath_prepend(str(REPO))
     spec = importlib.util.spec_from_file_location("fs_salt_migrate_t", SCRIPT)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

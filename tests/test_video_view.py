@@ -226,3 +226,37 @@ def test_video_to_image_does_not_delete_new_image_view(db, monkeypatch, tmp_path
         c.execute(renditions.psycopg(renditions.ATTACH), ref)
         c.execute('UPDATE post SET "mime-type"=%s,sha256=%s WHERE id=1', ('image/webp', b'z'*32))
     assert bytes(rows(db.conn, 'SELECT sha256 FROM post_rendition')[0][0]) == stored.sha256
+
+
+def setup_all_missing(db, monkeypatch, tmp_path):
+    job, src = setup_backfill(db, monkeypatch, tmp_path)
+    with db.conn, db.conn.cursor() as c:
+        c.execute("ALTER TABLE post ADD COLUMN type text NOT NULL DEFAULT 'video', ADD COLUMN status text DEFAULT 'ok'")
+    return job, src
+
+
+def test_all_missing_attaches_every_shown_video_once_and_replaces_a_still(db, monkeypatch, tmp_path):
+    """#309: --all-missing finds shown videos without a moving view; a WebP still is replaced by the mp4."""
+    import io
+    from PIL import Image
+    job, src = setup_all_missing(db, monkeypatch, tmp_path)
+    buf = io.BytesIO(); Image.new('RGB', (8, 8)).save(buf, 'WEBP')
+    still = renditions.store(buf.getvalue())
+    obj, ref = renditions.attach_params(1, 'view', still, 'webp-cap1600-q82')
+    with db.conn, db.conn.cursor() as c:
+        c.execute(renditions.psycopg(renditions.UPSERT_OBJECT), obj)
+        c.execute(renditions.psycopg(renditions.ATTACH), ref)
+    assert [r['action'] for r in job.run(db.conn, None, False, 10)] == ['would_attach']
+    assert [r['action'] for r in job.run(db.conn, None, True, 10, 2)] == ['attached']
+    assert rows(db.conn, "SELECT recipe FROM post_rendition WHERE kind='view'") == [(video_view.RECIPE,)]
+    assert list(job.run(db.conn, None, True, 10)) == []
+
+
+def test_all_missing_skips_an_unreadable_original_and_stops_when_the_api_slows(db, monkeypatch, tmp_path):
+    job, src = setup_all_missing(db, monkeypatch, tmp_path)
+    monkeypatch.setattr(job.files, 'content_path', lambda *_: tmp_path / 'detached' / 'x.webm')
+    assert [(r['action'], r['reason'][:19]) for r in job.run(db.conn, None, True, 10)] == \
+        [('skipped', 'original_unreadable')]
+    out = list(job.run(db.conn, None, True, 10, 1, guard=lambda: 'kura-api answered in 90 ms (over 40)'))
+    assert out == [{'action': 'stopped', 'reason': 'kura-api answered in 90 ms (over 40)'}]
+    assert rows(db.conn, 'SELECT count(*) FROM post_rendition') == [(0,)]

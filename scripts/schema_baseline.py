@@ -47,7 +47,13 @@ OWNERS = {"kura", "kura_reconciler"}
 REFERENCE_TABLES = ("tag_category", "tagger_config", "tagger_stage", "tagger_stage_transition",
                     "tagger_tag_condition", "tagger_allowed_executor", "tagger_producer_threshold",
                     "collector_next.schema_version", "collector_next.label_producer_kind",
-                    "collector_next.label_policy")
+                    "collector_next.label_policy",
+                    # post-0186 migration-seeded product vocabulary and singleton pass rows a fresh
+                    # install at the new head needs (link_kind/kura_task_cause are FK targets;
+                    # the *_pass rows are the id=1 progress singletons their passes read first)
+                    "link_kind", "kura_task_cause", "kura_switch",
+                    "grab_file_stage_pass", "post_category_count_pass", "similar_cluster_pass",
+                    "tag_representative_pass", "work_pass")
 #: Rows a fresh install starts with that are NOT copied, because the owner's copy is the owner's
 #: state: the default pool category (categories are the owner's to rename and add), and three
 #: singletons whose current values describe the owner's history (the active tagger release, the
@@ -59,7 +65,7 @@ REFERENCE_TABLES = ("tag_category", "tagger_config", "tagger_stage", "tagger_sta
 INITIAL_ROWS = """\
 INSERT INTO public.pool_category (id, version, name, color, "default") VALUES (1, 1, 'default', 'default', true);
 SELECT pg_catalog.setval(pg_catalog.pg_get_serial_sequence('public.pool_category', 'id'), 1, true);
-INSERT INTO public.tagger_release_active (id, release_id) VALUES (1, NULL);
+INSERT INTO public.tagger_release_active (id, release_id, required_worker_generation) VALUES (1, NULL, 1);
 INSERT INTO public.tagger_reconciler_state (id, paused) VALUES (true, false);
 INSERT INTO claim_storage.migration (singleton, phase) VALUES (true, 'active');
 INSERT INTO collector_next.library (id) VALUES (gen_random_uuid());
@@ -121,6 +127,9 @@ def reference_rows(dsn: str) -> str:
     parts = ["SET session_replication_role = replica;\n"]   # governed-table triggers: a load, not a write
     for name in REFERENCE_TABLES:
         table = name if "." in name else f"public.{name}"
+        found = psql(dsn, f"SELECT to_regclass('{table}')")
+        if not found or not found[0][0]:
+            continue  # absent in this dump's schema (core generation runs after uninstall.sql)
         cols = [r[0] for r in psql(dsn, f"SELECT attname FROM pg_attribute WHERE attrelid = '{table}'::regclass "
                                         "AND attnum > 0 AND NOT attisdropped ORDER BY attnum")]
         key = psql(dsn, f"SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = '{table}'::regclass "
@@ -145,7 +154,20 @@ def removed(uninstall: str) -> tuple[set[str], set[tuple[str, str]]]:
     """What release/core_schema/uninstall.sql drops: object names, and (table, column) pairs."""
     objects = set()
     for stmt in re.findall(r"DROP (?:TRIGGER|VIEW|TABLE|FUNCTION|INDEX)\s+(.*?)(?: ON |;| CASCADE)", uninstall, re.S):
-        objects |= {n.strip().split("(")[0].removeprefix("public.") for n in stmt.split(",")}
+        # split on top-level commas only: a multi-argument FUNCTION drop
+        # (a multi-argument FUNCTION drop must stay one name)
+        parts, depth, current = [], 0, ""
+        for ch in stmt:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            if ch == "," and depth == 0:
+                parts.append(current); current = ""
+            else:
+                current += ch
+        parts.append(current)
+        objects |= {n.strip().split("(")[0].removeprefix("public.") for n in parts}
     columns = {(table, col) for table, body in re.findall(r"ALTER TABLE public\.(\w+)(.*?);", uninstall, re.S)
                for col in re.findall(r"DROP COLUMN (\w+)", body)}
     return objects - {"post_displayable", ""}, columns   # post_displayable is re-created
@@ -183,8 +205,14 @@ def main() -> int:
         out = CORE_OUT
     out.mkdir(parents=True, exist_ok=True)
     (out / f"{revision}.sql").write_text(body)
+    present_tables = []
+    for name in REFERENCE_TABLES:
+        tbl = name if "." in name else f"public.{name}"
+        found = psql(a.dsn, f"SELECT to_regclass('{tbl}')")
+        if found and found[0][0]:
+            present_tables.append(name)  # metadata names only the tables this dump actually carries
     meta = {"revision": revision, "generator": GENERATOR, "sha256": hashlib.sha256(body.encode()).hexdigest(),
-            "extensions": sorted(EXTENSIONS), "roles": sorted(PRODUCT_ROLES), "reference_tables": list(REFERENCE_TABLES)}
+            "extensions": sorted(EXTENSIONS), "roles": sorted(PRODUCT_ROLES), "reference_tables": present_tables}
     (out / f"{revision}.json").write_text(json.dumps(meta, indent=1) + "\n")
     print(json.dumps(meta))
     return 0

@@ -64,6 +64,12 @@ async def get_current_user(
     if user_token.user.name != username:
         raise HTTPException(status_code=401, detail="Token/username mismatch")
 
+    # The command boundary classifies agent tokens by their note (api/access.py);
+    # the row is already fetched here, so no second lookup is needed.
+    try:
+        request.state.kura_authenticated_token_note = user_token.note
+    except Exception:
+        pass
     return user_token.user
 
 

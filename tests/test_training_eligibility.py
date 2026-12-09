@@ -179,8 +179,19 @@ def test_actual_dedicated_prepare_keeps_historical_gt_excludes_new_labels(url,mo
         try:
             await submit(ss,queue(),101,'uncertain')
             monkeypatch.setattr(arms,'connect_primary',lambda:connect(url))
-            # Group source expansion is configuration unrelated to this fixture.
-            monkeypatch.setattr(d,'work_edge_sql',lambda:{})
+            # the groups come from post_work (0260, #281); this fixture's posts join nothing, so each is its own group
+            c=connect(url)
+            try:
+                with c.cursor() as cur:
+                    # post_tag.origin (0240): the production frame leaves out a source's declaration (#584)
+                    cur.execute("ALTER TABLE post_tag ADD COLUMN IF NOT EXISTS origin text")
+                    cur.execute("CREATE TABLE IF NOT EXISTS post_work (post_id integer PRIMARY KEY, work_id integer NOT NULL, "
+                                "group_id integer NOT NULL); CREATE TABLE IF NOT EXISTS work_pass (id smallint PRIMARY KEY, "
+                                "completed_at timestamptz, works integer, groups integer, drift integer); "
+                                "CREATE TABLE IF NOT EXISTS post_work_dirty (post_id integer PRIMARY KEY)")
+                c.commit()
+            finally:
+                c.close()
             seen=[]; original=d.fixed_split
             def split(labels,groups,**kw):
                 seen.append(dict(labels));return original(labels,groups,**kw)

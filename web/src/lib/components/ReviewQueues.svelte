@@ -29,11 +29,21 @@
     {key: 'lifecycle', name: '恒常の審査'},
     {key: 'lora_findings', name: 'LoRA 学習のための洗い出し'},
   ] as const;
+  let history = $state<Array<{tag:string;purpose:string;total:number;created_at:string;href:string|null}>>([]);
+  let historyTotal = $state<number|null>(null), historyLoading = $state(false);
+  async function more() {
+    if (historyLoading) return;
+    historyLoading = true;
+    try {
+      const r = await fetch(`/api/tagger-dashboard/review-queues/history?offset=${history.length}&limit=30`, { cache: 'no-store', signal: AbortSignal.timeout(10000) });
+      if (r.ok) { const page = await r.json(); history = [...history, ...page.results]; historyTotal = page.total; }
+    } finally { historyLoading = false; }
+  }
   async function load() {
     if (loading) return;
     loading = true; error = '';
     try {
-      const response = await fetch('/api/tagger-dashboard/review-queues', { cache: 'no-store', signal: AbortSignal.timeout(10000) });
+      const response = await fetch('/api/tagger-dashboard/review-queues?state=open', { cache: 'no-store', signal: AbortSignal.timeout(10000) });
       if (!response.ok) throw new Error(response.status === 401 || response.status === 403 ? 'ログイン状態・閲覧権限を確認してください。' : response.status === 503 ? '固定セットを確認できません。管理側で配置・タグ・digestを確認する必要があります。' : `サーバーから取得できませんでした（HTTP ${response.status}）。`);
       const snapshot = await response.json();
       if (snapshot.state==='not_configured' && Array.isArray(snapshot.queues) && snapshot.queues.length===0) validateSnapshot({...snapshot,state:'available'});
@@ -132,11 +142,11 @@
   <!-- finished sets leave the board (owner 2026-11-22: 「終わったカードをいつまでも表示させておく意味はあるのか」):
        one closed line keeps them reachable for a re-look -->
   {#if data && data.queues.length>0 && !open.length && visible.length}<p class="all-done">✓ 確認待ちはありません</p>{/if}
-  {#if done.length}
-    <details class="done"><summary>✓ 完了 {done.length}セット・{done.reduce((n,q)=>n+q.total,0)}枚</summary>
-      <ul class="done-list">{#each done as queue (queue.queue_sha256)}<li><a href={queue.browse_url}>{queue.tag}</a> <span>{queue.total}枚</span></li>{/each}</ul>
+  <!-- finished sets are paged from the review catalog (incident #151: the open list no longer carries them) -->
+  <details class="done" ontoggle={(e) => { if ((e.currentTarget as HTMLDetailsElement).open && !history.length) void more(); }}><summary>✓ 完了したセット{historyTotal !== null ? ` ${historyTotal}セット` : ''}</summary>
+      <ul class="done-list">{#each history as item (item.href ?? item.tag + item.created_at)}<li>{#if item.href}<a href={item.href}>{item.tag}</a>{:else}{item.tag}{/if} <span>{item.total}枚</span></li>{/each}</ul>
+      {#if historyTotal !== null && history.length < historyTotal}<button onclick={more} disabled={historyLoading}>{historyLoading ? '取得中…' : 'さらに表示'}</button>{/if}
     </details>
-  {/if}
 </section>
 <style>
   .queues { overflow-y:auto; min-height:0; padding:0 4px 24px; }
@@ -171,7 +181,7 @@
   .review-lanes {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
   .review-lanes small,.lane-empty {color:var(--muted,#aaa);font-size:.875rem}
   .cards {display:grid;gap:16px}
-  @media (max-width:720px) {.review-lanes {grid-template-columns:minmax(0,1fr)}}
+  @media (max-width: 45em) {.review-lanes {grid-template-columns:minmax(0,1fr)}}
   article {border:1px solid var(--line);border-radius:10px;padding:20px;background:var(--surface);min-width:0}
   h2 {font-size:20px;margin:0 0 6px;overflow-wrap:anywhere}.counts strong {font-size:32px}progress {width:100%;height:12px;accent-color:var(--accent)}
   .actions {display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin:20px 0}a {color:var(--accent)}.primary {padding:10px 12px;border:1px solid var(--accent);border-radius:6px;text-decoration:none}

@@ -177,3 +177,53 @@ def test_the_backup_refuses_content_that_is_not_its_address():
         B.media_entry(Path('rendition/aa/x.webp'), len(DAMAGED), hashlib.sha256(DAMAGED).hexdigest(), h)
     assert B.media_entry(Path('rendition/aa/x.webp'), len(SOUND), h, h)['address_sha256'] == h
     assert 'address_sha256' not in B.media_entry(Path('legacy/a.png'), 3, 'x', None)
+
+
+def test_backup_holds_no_table_lock_and_no_snapshot_while_copying_media(search_database):
+    """#273 (12-06 01:48): the counts ran in the snapshot's own transaction and kept AccessShareLock on every table
+    for the hours of the media copy; a migration's ALTER timed out behind them. Now the exporter reads nothing, the
+    reads end with the dump, and only the writer lock (a session lock) is held while media is copied."""
+    from api.claim_storage.service import WRITER_LOCK_KEY
+    src=(Path(__file__).resolve().parents[1]/'scripts/library_recovery_backup.py').read_text()
+    assert 'pg_advisory_xact_lock_shared' not in src
+    assert src.index("emit('snapshot database dump')")<src.index('side.commit();db.commit()')<src.index("emit('copy required filesystem media'")
+    env=pg_environment(search_database)
+    connect=lambda:psycopg2.connect(host=env['PGHOST'],port=env['PGPORT'],user=env['PGUSER'],password=env['PGPASSWORD'],dbname=env['PGDATABASE'])
+    with connect() as c,c.cursor() as q:q.execute('CREATE TABLE IF NOT EXISTS lock_probe(id int)')
+    db,side,other=connect(),connect(),connect()
+    try:
+        db.set_session(isolation_level='REPEATABLE READ',readonly=True);side.set_session(isolation_level='REPEATABLE READ',readonly=True)
+        holder,q,o=db.cursor(),side.cursor(),other.cursor()
+        holder.execute('SELECT pg_advisory_lock_shared(%s)',(WRITER_LOCK_KEY,))
+        holder.execute('SELECT pg_export_snapshot()');snapshot=holder.fetchone()[0]
+        q.execute('SET TRANSACTION SNAPSHOT %s',(snapshot,));q.execute('SELECT count(*) FROM lock_probe')
+        held=lambda pid:o.execute("SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE l.pid=%s AND c.relname='lock_probe'",(pid,)) or o.fetchone()[0]
+        assert held(side.get_backend_pid())==1 and held(db.get_backend_pid())==0     # the reads lock, the exporter does not
+        side.commit();db.commit()
+        assert held(side.get_backend_pid())==0
+        o.execute("SELECT count(*) FROM pg_stat_activity WHERE pid IN (%s,%s) AND backend_xmin IS NOT NULL",(db.get_backend_pid(),side.get_backend_pid()))
+        assert o.fetchone()[0]==0                                                       # no snapshot holds vacuum back
+        o.execute('SET lock_timeout=200');other.commit()
+        with pytest.raises(psycopg2.errors.LockNotAvailable):                          # a writer still waits for the copy
+            o.execute('SELECT pg_advisory_xact_lock(%s)',(WRITER_LOCK_KEY,))
+        other.rollback()
+        holder.execute('SELECT pg_advisory_unlock_shared(%s)',(WRITER_LOCK_KEY,));db.commit()
+        o.execute('SET lock_timeout=200');o.execute('SELECT pg_advisory_xact_lock(%s)',(WRITER_LOCK_KEY,))
+    finally:
+        for c in (db,side,other):c.close()
+
+
+def test_a_failed_stage_keeps_its_own_message_masked(tmp_path, monkeypatch):
+    """12-06 02:38: pg_dump failed and nothing said why. The stage's stderr is kept (0600) and named in the status."""
+    import json as _json
+    import os as _os
+    B = sys.modules['scripts.library_recovery_backup']   # imported at the top (WRITER)
+    monkeypatch.setattr(B, "STATUS", tmp_path / "s.json")
+    monkeypatch.setattr(B, "LAST_ERROR", tmp_path / "e.txt")
+    B.failed_detail("pg_dump", b"pg_dump: connecting with password=hunter2 to postgresql://kura:hunter2@h/db\n"
+                               b"pg_dump: error: could not obtain lock on relation \"task_queue\"\n")
+    kept = (tmp_path / "e.txt").read_text()
+    assert "hunter2" not in kept and "could not obtain lock" in kept
+    assert oct(_os.stat(tmp_path / "e.txt").st_mode & 0o777) == "0o600"
+    row = _json.loads((tmp_path / "s.json").read_text())["rows"][0]
+    assert row["state"] == "error" and row["detail"].startswith("pg_dump: pg_dump: error: could not obtain lock")

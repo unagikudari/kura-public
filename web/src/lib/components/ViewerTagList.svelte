@@ -98,7 +98,7 @@
   .viewer-tag-panel a { background: rgba(0, 0, 0, .18); border-color: rgba(255, 255, 255, .22); text-shadow: 0 0 4px rgba(0, 0, 0, .95), 0 1px 2px rgba(0, 0, 0, .9); }
   .viewer-tag-panel h3, .panel-heading { text-shadow: 0 0 4px rgba(0, 0, 0, .95); }
   button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  @media (max-width: 600px), (pointer: coarse) {
+  @media (max-width: 37.5em), (pointer: coarse) {
     .viewer-tag-panel { top: auto; bottom: 0; left: 0; right: 0; max-height: 60dvh; padding-bottom: env(safe-area-inset-bottom); border-radius: 12px 12px 0 0; }
   }
 </style>

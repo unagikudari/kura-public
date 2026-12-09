@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 from fastapi import Response
 
 sys.path.insert(0, str(Path(__file__).parent))
-from full_schema import cluster, load
+from full_schema import cluster, load, migrate
 from test_qualification_evidence import report, A
 from api.tagger_core import qualification_evidence as q
 from api.services import qualification_evidence as service
@@ -36,6 +36,7 @@ def pg():
 @pytest.fixture
 def db_url(pg):
     url = load(*pg)
+    migrate(url, "0221")   # tagger_expected_worker is (host, profile) since 0221
     u = urlsplit(url); query = parse_qs(u.query)
     subprocess.run(['/usr/lib/postgresql/18/bin/psql', '-h', query['host'][0],
         '-p', query['port'][0], '-U', 'postgres', '-d', u.path.lstrip('/'), '-XAtq',
@@ -446,6 +447,51 @@ def test_runtime_coverage_keeps_failure_and_missing_distinct(db_url):
                 # A newer failure under the same pins is still the newest match.
                 coverage = await service.runtime_report_coverage(db, registration_id, runtime_plan=plan)
                 assert coverage["workers"][0]["state"] == "reported_failure"
+        finally:
+            await engine.dispose()
+    asyncio.run(go())
+
+
+def test_runtime_coverage_judges_each_worker_of_a_host_by_its_own_profile(db_url):
+    """0221 (kuralead 2026-11-29): primary runs full and a second wd14 worker. Each needs its own
+    runtime receipt; primary/full passing says nothing about primary/wd14."""
+    async def go():
+        engine, sessions, registration_id = await setup(db_url)
+        try:
+            async with sessions() as db:
+                await db.execute(sa.text("DELETE FROM tagger_expected_worker"))
+                await db.execute(sa.text("""
+                    INSERT INTO tagger_expected_worker(host, description, profile, expected_provider)
+                    VALUES ('primary','required','full','CPUExecutionProvider'),
+                           ('primary','required','wd14','CPUExecutionProvider'),
+                           ('nodeb','required','wd14',NULL)
+                """))
+                context = await service.registration_context(db, registration_id)
+                base = report("runtime") | {
+                    "host": "primary", "profile": "full", "provider": "CPUExecutionProvider",
+                    "parity_passed": True, "memory_limit_bytes": 1024, "peak_bytes": 512,
+                    "total": 2, "completed": 2, "oom_events": 0, "elapsed_s": 1, "deadline_s": 10,
+                }
+                await service.attach(db, registration_id, expected_context_sha256=q.digest(context),
+                                     kind="runtime", report=base, user_id=42)
+                await db.commit()
+                coverage = await service.runtime_report_coverage(db, registration_id)
+                assert [(w["host"], w["profile"], w["state"]) for w in coverage["workers"]] == [
+                    ("primary", "full", "reported_pass"), ("primary", "wd14", "missing"), ("nodeb", "wd14", "missing")]
+                await service.attach(db, registration_id, expected_context_sha256=q.digest(context),
+                                     kind="runtime", report=base | {"profile": "wd14"}, user_id=42)
+                await db.commit()
+                coverage = await service.runtime_report_coverage(db, registration_id)
+                assert [w["state"] for w in coverage["workers"]] == ["reported_pass", "reported_pass", "missing"]
+                fields = {"source_sha256", "inventory_sha256", "inputs_sha256", "device",
+                          "provider", "memory_limit_bytes", "threads", "deadline_s", "total"}
+                pinned = {field: base[field] for field in fields}
+                plan = {("primary", "full"): pinned, ("primary", "wd14"): pinned, ("nodeb", "wd14"): pinned}
+                assert [w["state"] for w in (await service.runtime_report_coverage(
+                    db, registration_id, runtime_plan=plan))["workers"]][:2] == ["reported_pass", "reported_pass"]
+                with pytest.raises(ValueError, match="runtime_plan_inventory_mismatch"):
+                    await service.runtime_report_coverage(db, registration_id, runtime_plan={
+                        ("primary", "full"): pinned, ("nodeb", "wd14"): pinned})
         finally:
             await engine.dispose()
     asyncio.run(go())

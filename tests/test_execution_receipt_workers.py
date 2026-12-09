@@ -38,6 +38,7 @@ def test_wd14_claim_and_completion_share_snapshot_without_actor_change(monkeypat
 
 
 def test_full_worker_sends_matching_receipt_and_keeps_source(monkeypatch):
+    pytest.importorskip("av")  # the tagger venv's inference runtime, absent from the API venv
     from tagger import loop
     b=body();b['profile']='full'
     packet=receipt.make(b)
@@ -87,6 +88,7 @@ def test_failed_completion_uses_bound_snapshot_without_release_argument(monkeypa
 
 
 def test_full_worker_detects_head_policy_change_without_new_release(monkeypatch):
+    pytest.importorskip("av")  # the tagger venv's inference runtime, absent from the API venv
     from tagger import loop
 
     initial = {"tag": "fixture", "content_sha256": "a" * 64, "threshold": .5,

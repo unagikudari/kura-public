@@ -13,14 +13,40 @@ from .human_evaluation_action import assess
 from .stratified_evaluation import require
 
 
+# The owner's production check (2026-11-28, owner 「それでいい」): what matters most is how many wrong tags a new
+# version ships, so the sample is mostly the images it tags. 50 tagged + 10 untagged instead of 250 + 250 —
+# missed tags are measured on the held-out already. Estimates stay stratified (stratified_evaluation weights).
+PRODUCTION_SAMPLE = {"predicted_present": 50, "predicted_absent": 10}
+
+
+def decided_subsample(sample, judgments, sizes=None):
+    """owner 2026-11-28 「300や500件を確認するのはとても疲れる。10%でいい」: a production check frozen before the
+    60-image sample (250 + 250) is decided on its answered images once every stratum has at least
+    PRODUCTION_SAMPLE[stratum] decisive answers (or all of a smaller stratum). The frame was a uniform sample, so
+    its answered part stands as the sample; unanswered images are left out instead of counted as unknown.
+    Returns the reduced sample, or None while answers are still too few."""
+    sizes = sizes or PRODUCTION_SAMPLE
+    decided = {i for i, v in judgments.items() if v in ("present", "absent")}
+    reduced = {}
+    for name, ids in sample.items():
+        have = sorted(i for i in ids if i in decided)
+        if len(have) < min(len(ids), sizes.get(name, len(ids))):
+            return None
+        reduced[name] = have
+    return reduced
+
+
 def freeze_scored_frame(model_sha256, scores, *, threshold, per_stratum, seed):
-    """Select reproducible uniform samples from both prediction strata."""
+    """Select reproducible uniform samples from both prediction strata (per_stratum: one size, or one per stratum)."""
     require(isinstance(model_sha256, str) and len(model_sha256) == 64
             and all(c in "0123456789abcdef" for c in model_sha256),
             "frame_model_invalid")
     require(type(threshold) in (int, float) and 0 < threshold < 1,
             "threshold_invalid")
-    require(type(per_stratum) is int and 1 <= per_stratum <= 250,
+    sizes = per_stratum if isinstance(per_stratum, dict) else {
+        "predicted_present": per_stratum, "predicted_absent": per_stratum}
+    require(set(sizes) == {"predicted_present", "predicted_absent"}
+            and all(type(n) is int and 1 <= n <= 250 for n in sizes.values()),
             "review_sample_budget_invalid")
     require(isinstance(scores, dict) and scores
             and all(type(i) is int and i > 0 and type(v) in (int, float)
@@ -31,7 +57,7 @@ def freeze_scored_frame(model_sha256, scores, *, threshold, per_stratum, seed):
     sample = {}
     for name, positive in (("predicted_present", True), ("predicted_absent", False)):
         members = [i for i, score in ordered if (score >= threshold) == positive]
-        sample[name] = sorted(rng.sample(members, min(len(members), per_stratum)))
+        sample[name] = sorted(rng.sample(members, min(len(members), sizes[name])))
     return {
         "schema": "tagger-scored-review-frame/1",
         "model_sha256": model_sha256,
@@ -88,8 +114,12 @@ async def evaluate_queue(db, queue_sha256, frame, *, policy):
     requested = [post_id for ids in frame["sample"].values() for post_id in ids]
     judgments = {row["post_id"]: row["decision"] for row in answers["answers"]}
     require(sorted(requested) == sorted(judgments), "evaluation_membership_mismatch")
-    report = assess([{"scores": dict(frame["scores"]), "sample": frame["sample"]}],
-                    judgments, threshold=frame["threshold"], policy=policy)
+    sample = frame["sample"]
+    if any(v not in ("present", "absent") for v in judgments.values()):
+        sample = decided_subsample(sample, judgments) or sample
+    report = assess([{"scores": dict(frame["scores"]), "sample": sample}],
+                    {i: judgments[i] for ids in sample.values() for i in ids},
+                    threshold=frame["threshold"], policy=policy)
     receipt = {
         "schema": "tagger-canonical-evaluation/1",
         "queue_sha256": queue_sha256,
@@ -116,7 +146,10 @@ async def _review_evidence(db, row, config):
         if answers is None:
             return "production_evaluation_queue_unavailable", None, None
         if any(item["decision"] not in ("present", "absent") for item in answers["answers"]):
-            return "awaiting_production_checker_answers", None, None
+            frame = row["metrics"]["production_review"].get("frame") or {}
+            if decided_subsample(frame.get("sample") or {},
+                                 {item["post_id"]: item["decision"] for item in answers["answers"]}) is None:
+                return "awaiting_production_checker_answers", None, None
         rows = (await db.execute(text("""
             SELECT receipt_sha256, document FROM tagger_candidate_evaluation
             WHERE registration_id = :id AND queue_sha256 = :queue AND answers_sha256 = :answers
@@ -134,11 +167,22 @@ async def _review_evidence(db, row, config):
                     "production_evaluation_binding_invalid")
             if report["policy"] != {key: config[key] for key in POLICY_KEYS}:
                 continue
-            return {
+            state = {
                 "measured_floor_not_met": "production_evaluation_floor_not_met",
                 "insufficient_observed_support": "production_evaluation_insufficient_support",
                 "point_floors_met_review_required": "awaiting_production_scope_and_fleet_qualification",
-            }.get(report["state"], "production_evaluation_unresolved"), report, answers["sha256"]
+            }.get(report["state"], "production_evaluation_unresolved")
+            if state in ("production_evaluation_floor_not_met", "production_evaluation_insufficient_support"):
+                # owner 2026-11-28/29: a tag on the wrong image is the problem — a candidate that puts fewer wrong
+                # tags than the current tagger on the same frame, without losing right ones, is not held to the
+                # absolute floor (incumbent_comparison).
+                frame = row["metrics"]["production_review"].get("frame")
+                if frame is not None:
+                    compared, comparison = await _incumbent_state(db, row, frame, answers)
+                    if compared is not None:
+                        state = compared
+                        report = dict(report, incumbent_comparison=comparison)
+            return state, report, answers["sha256"]
         return "awaiting_current_production_evaluation", None, None
     except (ValueError, KeyError, TypeError):
         return "production_evaluation_binding_invalid", None, None
@@ -153,6 +197,7 @@ async def publication_evaluation_summary(db, row, config):
             estimates=(report.get("measurement") or {}).get("weighted_estimate"),
             responses=report["responses"],
             checks=report["point_floor_checks"],
+            incumbent_comparison=report.get("incumbent_comparison"),
             answers_sha256=review_answers_sha256,
         )
     return summary
@@ -193,20 +238,116 @@ async def require_publication_review(db, row, config, *, answers_sha256):
             "measured_fpr": counts["fp"] / negatives if negatives else None}
 
 
+def _jobs_root(root=None):
+    return Path(root) if root is not None else (
+        Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+        / "kura-tagger" / "learning-jobs"
+    )
+
+
+def _received(row, root=None):
+    key = hashlib.sha256(f'{row["tag"]}@{row["lifecycle_event_id"]}'.encode()).hexdigest()[:24]
+    return _jobs_root(root) / key / "received"
+
+
+COMPARISON_FILE = "incumbent-comparison.json"
+COMPARISON_REQUEST_FILE = "incumbent-comparison-request.json"
+
+
+async def _display_hashes(db, post_ids):
+    from sqlalchemy import text
+
+    rows = (await db.execute(text("""
+        SELECT p.id, encode(CASE WHEN p.data IS NOT NULL THEN sha256(p.data) ELSE r.sha256 END, 'hex')
+        FROM post p LEFT JOIN post_rendition r ON r.post_id = p.id AND r.kind = 'view'
+        WHERE p.id = ANY(:ids)
+    """), {"ids": list(post_ids)})).all()
+    return {int(i): sha for i, sha in rows if sha}
+
+
+async def ensure_incumbent_comparison(db, row, frame, *, root=None):
+    """After a production check misses the absolute floor, fix the current tagger's part of the same frame and
+    register its 30-image sample (incumbent_comparison)."""
+    from api.services.review_set_registry import register_candidate_set
+    from . import incumbent_comparison as ic
+
+    received = _received(row, root)
+    path = received / COMPARISON_FILE
+    if path.exists():
+        comparison = read_verified(path, ic.SCHEMA)
+        comparison.pop("sha256")
+    else:
+        incumbent = await ic.incumbent_tagged(db, row["tag"], [i for i, _ in frame["scores"]])
+        comparison = ic.freeze_comparison(frame, incumbent, seed=int(digest(frame)[:8], 16))
+        write_once(path, comparison)
+    if not comparison["incumbent_only_sample"]:
+        return None
+    request_path = received / COMPARISON_REQUEST_FILE
+    if request_path.exists():
+        request = read_verified(request_path, "human-review-set/3")
+        request.pop("sha256")
+    else:
+        request = ic.comparison_review_document(
+            tag=row["tag"], comparison=comparison,
+            display_hashes=await _display_hashes(db, comparison["incumbent_only_sample"]),
+            provenance=row["metrics"]["production_review"]["request"]["source_provenance"])
+        write_once(request_path, request)
+    return await register_candidate_set(db, request)
+
+
+async def _incumbent_state(db, row, frame, main_answers):
+    """The production check's state once the absolute floor is missed: better than the current tagger on the same
+    frame → awaiting_production_scope_and_fleet_qualification; not better → floor not met; else still waiting."""
+    from api.services.review_set_registry import evaluation_answers
+    from . import incumbent_comparison as ic
+
+    if row.get("lifecycle_event_id") is None:
+        return None, None
+    received = _received(row)
+    path = received / COMPARISON_FILE
+    if not path.exists():
+        # refresh_registered_evaluations freezes it on the next qualification pass. Until then the candidate waits:
+        # a registration measured in the learning pass is reviewed before that pass runs, and keeping the floor
+        # verdict here rejected it before the comparison existed (no_humans 1816, 2026-11-29 09:13).
+        return "awaiting_incumbent_comparison", None
+    comparison = read_verified(path, ic.SCHEMA)
+    comparison.pop("sha256")
+    if not comparison["incumbent"]:
+        return "production_evaluation_floor_not_met", None
+    judgments = {item["post_id"]: item["decision"] for item in main_answers["answers"]}
+    if comparison["incumbent_only_sample"]:
+        request_path = received / COMPARISON_REQUEST_FILE
+        if not request_path.exists():
+            return "awaiting_incumbent_comparison", None
+        request = read_verified(request_path, "human-review-set/3")
+        request.pop("sha256")
+        answers = await evaluation_answers(db, digest(request))
+        if answers is None:
+            return "awaiting_incumbent_comparison", None
+        require(answers["frame_sha256"] == digest(comparison)
+                and answers["model_sha256"] == row["artifact_sha256"], "comparison_binding_mismatch")
+        judgments.update({item["post_id"]: item["decision"] for item in answers["answers"]})
+    result = ic.compare(frame, comparison, judgments)
+    if result is None:
+        return "awaiting_incumbent_comparison", None
+    from .config import load_config
+
+    config = await load_config(db)
+    if ic.beats(result, float(config.get("min_incumbent_fp_reduction", 0.0))):
+        return "awaiting_production_scope_and_fleet_qualification", result
+    return "production_evaluation_floor_not_met", result
+
+
 async def refresh_registered_evaluations(db, *, root=None):
     """Recompute descriptive quality whenever canonical answers change."""
     from sqlalchemy import text
 
     from api.tagger_core.config import load_config
 
-    root = Path(root) if root is not None else (
-        Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-        / "kura-tagger" / "learning-jobs"
-    )
     candidates = (await db.execute(text("""
         SELECT * FROM (
             SELECT DISTINCT ON (tag_id) id, tag, lifecycle_event_id,
-                   artifact_sha256, metrics
+                   artifact_sha256, metrics, status, rejected_reason
             FROM tagger_registration_request
             ORDER BY tag_id, requested_at DESC, id DESC
         ) latest
@@ -219,10 +360,16 @@ async def refresh_registered_evaluations(db, *, root=None):
     policy = {key: config[key] for key in POLICY_KEYS}
     evaluated = 0
     unavailable = []
+    withheld = []
     for row in candidates:
-        event = row["lifecycle_event_id"]
-        key = hashlib.sha256(f'{row["tag"]}@{event}'.encode()).hexdigest()[:24]
-        received = root / key / "received"
+        # A candidate the production pre-estimate rejected never had its review set registered (1.427.0: the owner
+        # is not asked about a head that cannot reach the floor), so there is nothing to evaluate. Asking for it
+        # anyway failed every learning tick from 2026-12-02 18:23 (golden_shower, food, pig: EvaluationRefused).
+        if row["status"] == "rejected" and (row["rejected_reason"] or "").startswith(
+                "production_precision_estimate_below_floor"):
+            withheld.append(row["id"])
+            continue
+        received = _received(row, root)
         try:
             review = row["metrics"]["production_review"]
             request = review["request"]
@@ -251,6 +398,8 @@ async def refresh_registered_evaluations(db, *, root=None):
                    "document": raw})
             write_once(path, body)
             evaluated += 1
+            if receipt["report"].get("state") in ("measured_floor_not_met", "insufficient_observed_support"):
+                await ensure_incumbent_comparison(db, row, frame, root=root)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             unavailable.append({"registration_id": row["id"], "reason": type(exc).__name__})
-    return {"evaluated": evaluated, "unavailable": unavailable}
+    return {"evaluated": evaluated, "unavailable": unavailable, "withheld": withheld}

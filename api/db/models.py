@@ -24,13 +24,13 @@ class PostTag(Base):
     post_id = sa.Column("post_id", sa.Integer, sa.ForeignKey("post.id"), primary_key=True)
     tag_id = sa.Column("tag_id", sa.Integer, sa.ForeignKey("tag.id"), primary_key=True)
     locked = sa.Column("locked", sa.Boolean, nullable=False, server_default=sa.text("false"))
+    # where the tag came from (0240, owner 12-05 #173 (A)): human / tagger / source_author / unknown. The DB trigger
+    # fills it from kura.tag_actor when a writer leaves it unset.
+    origin = sa.Column("origin", sa.Text, nullable=False, server_default=sa.text("'unknown'"))
+    origin_ref = sa.Column("origin_ref", sa.Text)
+    origin_unit = sa.Column("origin_unit", sa.Text)
 
 
-class TagSuggestion(Base):
-    __tablename__ = "tag_suggestion"
-
-    parent_id = sa.Column("parent_id", sa.Integer, sa.ForeignKey("tag.id"), primary_key=True)
-    child_id = sa.Column("child_id", sa.Integer, sa.ForeignKey("tag.id"), primary_key=True)
 
 
 class TagImplication(Base):
@@ -86,13 +86,6 @@ class Tag(Base):
     category = relationship("TagCategory", lazy="joined")
     localizations = relationship("TagLocalization", cascade="all,delete-orphan", lazy="selectin")
     names = relationship("TagName", cascade="all,delete-orphan", lazy="joined", order_by="TagName.order")
-    suggestions = relationship(
-        "Tag",
-        secondary="tag_suggestion",
-        primaryjoin=lambda: Tag.tag_id == TagSuggestion.parent_id,
-        secondaryjoin=lambda: Tag.tag_id == TagSuggestion.child_id,
-        lazy="select",
-    )
     implications = relationship(
         "Tag",
         secondary="tag_implication",
@@ -186,6 +179,8 @@ class PoolPost(Base):
     pool_id = sa.Column("pool_id", sa.Integer, sa.ForeignKey("pool.id"), primary_key=True)
     post_id = sa.Column("post_id", sa.Integer, sa.ForeignKey("post.id"), primary_key=True)
     order = sa.Column("ord", sa.Integer, nullable=False, index=True)
+    # migration 0298: who put this row in ('owner', a system actor, NULL pre-migration)
+    added_by = sa.Column("added_by", sa.Text, nullable=True)
 
     pool = relationship("Pool", back_populates="_posts")
     post = relationship("Post", back_populates="_pools", lazy="joined")
@@ -207,6 +202,8 @@ class Pool(Base):
     # tagger_source = 生成した head 世代 (trainer 自動更新ループの provenance、UI 表示用)。
     verify_status = sa.Column("verify_status", sa.Text, nullable=True)
     tagger_source = sa.Column("tagger_source", sa.Text, nullable=True)
+    # migration 0298: declared membership rule as data (NULL = no criteria declared)
+    membership_criteria = sa.Column("membership_criteria", postgresql.JSONB, nullable=True)
 
     meta_tagging_status = sa.Column("meta_tagging_status", sa.Text, nullable=False, default="pending")
     meta_tagging_locked_until = sa.Column("meta_tagging_locked_until", sa.DateTime(timezone=True))
@@ -305,9 +302,8 @@ class User(Base):
     last_login_time = sa.Column("last_login_time", sa.DateTime)
     version = sa.Column("version", sa.Integer, default=1, nullable=False)
     name = sa.Column("name", sa.Unicode(50), nullable=False, unique=True)
-    # Nullable since 0024: broker-federated users never set a local password.
-    password_hash = sa.Column("password_hash", sa.Unicode(128), nullable=True)
-    password_salt = sa.Column("password_salt", sa.Unicode(32))
+    # szurubooru's password_hash / password_salt are not mapped (no login reads them; owner 2026-12-04 retires them and
+    # the owner's 0230 drops them — unmapped first, so no worker selects a column that is about to go)
     password_revision = sa.Column("password_revision", sa.SmallInteger, default=0, nullable=False)
     email = sa.Column("email", sa.Unicode(64), nullable=True)
     rank = sa.Column("rank", sa.Unicode(32), nullable=False)
@@ -327,7 +323,7 @@ class UserToken(Base):
     expiration_time = sa.Column("expiration_time", sa.DateTime, nullable=True)
     creation_time = sa.Column("creation_time", sa.DateTime, nullable=False)
     last_edit_time = sa.Column("last_edit_time", sa.DateTime)
-    last_usage_time = sa.Column("last_usage_time", sa.DateTime)
+    # last_usage_time (szurubooru's, never written) is not mapped; 0230 drops it
     version = sa.Column("version", sa.Integer, default=1, nullable=False)
 
     user = relationship("User", lazy="joined")
@@ -335,22 +331,8 @@ class UserToken(Base):
 
 # ── Post ───────────────────────────────────────────────────────────────
 
-class PostFeature(Base):
-    __tablename__ = "post_feature"
-
-    id = sa.Column("id", sa.Integer, primary_key=True)
-    post_id = sa.Column("post_id", sa.Integer, sa.ForeignKey("post.id"), nullable=False, index=True)
-    user_id = sa.Column("user_id", sa.Integer, sa.ForeignKey("user.id", ondelete="SET NULL"), nullable=True)
-    time = sa.Column("time", sa.DateTime, nullable=False)
 
 
-class PostScore(Base):
-    __tablename__ = "post_score"
-
-    post_id = sa.Column("post_id", sa.Integer, sa.ForeignKey("post.id"), primary_key=True)
-    user_id = sa.Column("user_id", sa.Integer, sa.ForeignKey("user.id"), primary_key=True)
-    time = sa.Column("time", sa.DateTime, nullable=False)
-    score = sa.Column("score", sa.Integer, nullable=False)
 
 
 class PostFavorite(Base):
@@ -361,13 +343,6 @@ class PostFavorite(Base):
     time = sa.Column("time", sa.DateTime, nullable=False)
 
 
-class PostNote(Base):
-    __tablename__ = "post_note"
-
-    id = sa.Column("id", sa.Integer, primary_key=True)
-    post_id = sa.Column("post_id", sa.Integer, sa.ForeignKey("post.id"), nullable=False, index=True)
-    polygon = sa.Column("polygon", sa.PickleType, nullable=False)
-    text = sa.Column("text", sa.UnicodeText, nullable=False)
 
 
 # PostSignature (legacy szurubooru perceptual signature) dropped in migration
@@ -455,11 +430,7 @@ class Post(Base):
 
     user = relationship("User", lazy="joined")
     tags = relationship("Tag", backref="posts", secondary="post_tag", lazy="select")
-    scores = relationship("PostScore", cascade="all, delete-orphan", lazy="select")
     favorited_by = relationship("PostFavorite", cascade="all, delete-orphan", lazy="select")
-    features = relationship("PostFeature", cascade="all, delete-orphan", lazy="select")
-    notes = relationship("PostNote", cascade="all, delete-orphan", lazy="select")
-    comments = relationship("Comment", cascade="all, delete-orphan", lazy="select")
     _pools = relationship("PoolPost", cascade="all,delete-orphan", lazy="select", order_by="PoolPost.order", back_populates="post")
 
     @property
@@ -499,6 +470,32 @@ class PostCensorReview(Base):
     reviewed_by = sa.Column("reviewed_by", sa.Integer,
                            sa.ForeignKey("user.id", ondelete="SET NULL"), nullable=True)
     reviewed_at = sa.Column("reviewed_at", sa.DateTime(timezone=True))
+
+
+class PostArchive(Base):
+    """An archived original (migration 0223): a censored twin kept and not listed while the
+    archive is in force (an owner's own row, or the switch is on); post_listing.archived."""
+    __tablename__ = "post_archive"
+
+    post_id = sa.Column("post_id", sa.Integer, sa.ForeignKey("post.id", ondelete="CASCADE"), primary_key=True)
+    archived_as = sa.Column("archived_as", sa.Text, nullable=False)
+    twin_post_id = sa.Column("twin_post_id", sa.Integer, sa.ForeignKey("post.id", ondelete="CASCADE"),
+                             nullable=False, index=True)
+    pair_id = sa.Column("pair_id", sa.Integer, nullable=True)
+    batch = sa.Column("batch", sa.Text, nullable=True)
+    decided_by = sa.Column("decided_by", sa.Text, nullable=False)
+    always = sa.Column("always", sa.Boolean, nullable=False, server_default=sa.false())
+    decided_at = sa.Column("decided_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now())
+
+
+class KuraSwitch(Base):
+    """Safeguard-like operator switches (migration 0223)."""
+    __tablename__ = "kura_switch"
+
+    name = sa.Column("name", sa.Text, primary_key=True)
+    enabled = sa.Column("enabled", sa.Boolean, nullable=False)
+    updated_at = sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now())
+    updated_by = sa.Column("updated_by", sa.Text, nullable=False)
 
 
 class CensorAnnotation(Base):
@@ -587,31 +584,9 @@ class PostVariant(Base):
     updated_at = sa.Column("updated_at", sa.DateTime(timezone=True), nullable=True)
 
 
-# ── Comment ────────────────────────────────────────────────────────────
-
-class CommentScore(Base):
-    __tablename__ = "comment_score"
-
-    comment_id = sa.Column("comment_id", sa.Integer, sa.ForeignKey("comment.id"), primary_key=True)
-    user_id = sa.Column("user_id", sa.Integer, sa.ForeignKey("user.id"), primary_key=True)
-    time = sa.Column("time", sa.DateTime, nullable=False)
-    score = sa.Column("score", sa.Integer, nullable=False)
 
 
-class Comment(Base):
-    __tablename__ = "comment"
 
-    comment_id = sa.Column("id", sa.Integer, primary_key=True)
-    post_id = sa.Column("post_id", sa.Integer, sa.ForeignKey("post.id"), nullable=False, index=True)
-    user_id = sa.Column("user_id", sa.Integer, sa.ForeignKey("user.id", ondelete="SET NULL"), nullable=True, index=True)
-    version = sa.Column("version", sa.Integer, default=1, nullable=False)
-    creation_time = sa.Column("creation_time", sa.DateTime, nullable=False)
-    last_edit_time = sa.Column("last_edit_time", sa.DateTime)
-    text = sa.Column("text", sa.UnicodeText, default=None)
-
-    user = relationship("User", lazy="joined")
-    post = relationship("Post", lazy="select", overlaps="comments")
-    scores = relationship("CommentScore", cascade="all, delete-orphan", lazy="joined")
 
 
 # ── LoRA asset/run registry (migrations 0048 → 0061 split) ───────────────────
@@ -721,6 +696,44 @@ class LoraPost(Base):
     lora_id = sa.Column("lora_id", sa.Integer, sa.ForeignKey("lora_asset.id", ondelete="CASCADE"), nullable=False)
     concept_id = sa.Column("concept_id", sa.Integer, sa.ForeignKey("lora_concept.id", ondelete="SET NULL"), nullable=True)
     post_id = sa.Column("post_id", sa.Integer, nullable=False)
+
+
+class LoraGeneration(Base):
+    """One pool -> model -> verification transaction (migration 0300).
+
+    request_id is the caller-supplied idempotency key; params_sha256 pins
+    the payload so a reused key with different params conflicts instead of
+    silently starting a second transaction. State machine:
+    building_dataset -> awaiting_training -> training -> checking -> ready
+    (+ failed/cancelled). Phase facts (dataset_dir, dataset_sha256,
+    policy_version, check_pool_id, check_facts) land as columns when the
+    training host's generation runner establishes them via the phase API.
+    """
+
+    __tablename__ = "lora_generation"
+
+    id = sa.Column("id", sa.BigInteger, primary_key=True)
+    request_id = sa.Column("request_id", sa.Text, nullable=False, unique=True)
+    params_sha256 = sa.Column("params_sha256", sa.Text, nullable=False)
+    pool_id = sa.Column("pool_id", sa.Integer, sa.ForeignKey("pool.id"), nullable=False)
+    asset_id = sa.Column("asset_id", sa.Integer, sa.ForeignKey("lora_asset.id"), nullable=True)
+    run_id = sa.Column("run_id", sa.Integer, sa.ForeignKey("lora_training_run.id"), nullable=True)
+    name = sa.Column("name", sa.Text, nullable=False)
+    base_model = sa.Column("base_model", sa.Text, nullable=False, server_default=sa.text("'anima'"))
+    host = sa.Column("host", sa.Text, nullable=False)
+    state = sa.Column("state", sa.Text, nullable=False, server_default=sa.text("'building_dataset'"))
+    params = sa.Column("params", postgresql.JSONB, nullable=False, server_default=sa.text("'{}'::jsonb"))
+    teachers_count = sa.Column("teachers_count", sa.Integer, nullable=True)
+    excluded_counts = sa.Column("excluded_counts", postgresql.JSONB, nullable=True)
+    dataset_dir = sa.Column("dataset_dir", sa.Text, nullable=True)
+    dataset_sha256 = sa.Column("dataset_sha256", sa.Text, nullable=True)
+    policy_version = sa.Column("policy_version", sa.Text, nullable=True)
+    check_pool_id = sa.Column("check_pool_id", sa.Integer, sa.ForeignKey("pool.id"), nullable=True)
+    check_facts = sa.Column("check_facts", postgresql.JSONB, nullable=True)
+    error = sa.Column("error", sa.Text, nullable=True)
+    created_by = sa.Column("created_by", sa.Text, nullable=False)
+    created_at = sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()"))
+    updated_at = sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()"))
 
 
 # ── wd14 tagger patch registry + atomic release distribution (migration 0052) ──

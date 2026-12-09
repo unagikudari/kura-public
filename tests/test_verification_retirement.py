@@ -41,12 +41,13 @@ def test_scheduled_sync_only_collects_ordinary_human_feedback(monkeypatch):
     monkeypatch.setattr(gt_sync,'load_config',AsyncMock(return_value={'min_gt_labels':3}))
     monkeypatch.setattr(gt_sync,'_sync_global_negatives',AsyncMock(return_value=11))
     monkeypatch.setattr(gt_sync,'_sync_global_positives',AsyncMock(return_value=7))
+    monkeypatch.setattr(gt_sync,'_sync_age_answers',AsyncMock(return_value=None))
     monkeypatch.setattr(gt_sync,'_sync_reviewed_locked_positives',AsyncMock(return_value=2))
     monkeypatch.setattr(gt_sync,'_detect_global_candidates',AsyncMock(return_value=['example']))
     for name in ('_open_candidate_pools','_sync_human_corrections','_sync_implicit_review'):
         monkeypatch.setattr(gt_sync,name,AsyncMock(side_effect=AssertionError('must not rederive historical pool labels')))
     result = asyncio.run(gt_sync.run_sync())
-    assert result == {'_global':{'negatives_synced':11,'positives_synced':9,'candidates_flagged':['example']}}
+    assert result == {'_global':{'negatives_synced':11,'positives_synced':9,'candidates_flagged':['example'],'age_answers':None}}
     Session.commit.assert_awaited_once()
     gt_sync._open_candidate_pools.assert_not_called()
 

@@ -33,7 +33,7 @@ def pg():
 @pytest.mark.parametrize("baseline", BASELINES, ids=lambda p: str(p.relative_to(ROOT)))
 def test_core_pool_paths_work_on_the_baseline(pg, baseline, monkeypatch):
     monkeypatch.setattr(extension_hooks, "installed", lambda: {})  # core alone
-    url = load(*pg, baseline)
+    url = load(*pg, baseline, head=True)   # a fresh install: the baseline, then every migration
 
     async def scenario():
         engine = create_async_engine(url)
@@ -72,7 +72,7 @@ def test_a_fresh_install_starts_with_the_rows_core_needs(pg, baseline):
     pool (no default pool_category), complete an auto-tag (no claim_storage.migration row) or
     activate a tagger release (no tagger_release_active row) — 2026-10-29, on a clean VM.
     The pool test above used to insert the category itself, which is how that went unseen."""
-    url = load(*pg, baseline)
+    url = load(*pg, baseline, head=True)   # a fresh install: the baseline, then every migration
 
     async def scenario():
         engine = create_async_engine(url)
@@ -82,7 +82,8 @@ def test_a_fresh_install_starts_with_the_rows_core_needs(pg, baseline):
                 assert (await one('SELECT name FROM pool_category WHERE "default"')).scalars().all() == ["default"]
                 assert (await one("SELECT id, release_id FROM tagger_release_active")).all() == [(1, None)]
                 assert (await one("SELECT paused FROM tagger_reconciler_state")).scalars().all() == [False]
-                assert (await one("SELECT version FROM collector_next.schema_version")).scalars().all() == [5]
+                # 5 in the baseline; later migrations raise it (0187: 6) — a fresh install ends at head
+                assert (await one("SELECT version FROM collector_next.schema_version")).scalar_one() >= 5
                 assert (await one("SELECT count(*) FROM tagger_producer_threshold")).scalar() > 0
                 backend = await claim_storage.backend(c, "a-fresh-actor")
                 assert backend.normalized

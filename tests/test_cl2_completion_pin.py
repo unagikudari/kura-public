@@ -26,12 +26,16 @@ def test_new_producer_cannot_reclaim_human_absent_pin(monkeypatch, producer):
             inserted.extend(v for k,v in compiled.items() if k.startswith('tag_id'))
             return SimpleNamespace(fetchall=lambda: [(42,)])
         if 'FROM tag_name' in sql:
-            return SimpleNamespace(all=lambda: [(42,'other_character')])
+            # .all() for the name lookup; .scalars() for the quality holds' tag ids (none held here)
+            return SimpleNamespace(all=lambda: [(42,'other_character')], scalars=lambda: [])
         if 'INSERT INTO post_tag_audit' in sql:
             assert "'script'" in sql
             audits.append(params)
         return SimpleNamespace()
     db = SimpleNamespace(execute=execute, commit=AsyncMock())
+    monkeypatch.setattr(s, 'held_names', AsyncMock(return_value=frozenset()))  # quality holds (1.429.0) read the DB
+    from api.tagger_core import count_policy
+    monkeypatch.setattr(count_policy, 'machine_drops', AsyncMock(return_value=set()))  # count policy (1.429.0)
     monkeypatch.setattr(s.tagging_queue, 'attempts', AsyncMock(return_value=0))
     monkeypatch.setattr(s.claim_storage, 'backend', AsyncMock(return_value='normalized'))
     replace = AsyncMock()

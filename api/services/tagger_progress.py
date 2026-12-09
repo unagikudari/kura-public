@@ -1,27 +1,68 @@
-"""Read-only reconciler observations shared by the dashboard and agent API.
+"""The reconciler's per-tag decisions (tagger_candidate_state, 0266 — formerly tagger/reconciler_disposition.json),
+written once per tick and read by the dashboard and the agent API.
 
 A dispatch/lifecycle transition is not evidence that a trainer is running.
-The live control row takes precedence over the last completed tick's snapshot.
+The live control row takes precedence over the last completed tick's decisions.
 """
 from datetime import datetime, timezone
 import json
-from pathlib import Path
 
 from sqlalchemy import text
 
-SNAPSHOT_PATH = Path(__file__).resolve().parents[2] / "tagger/reconciler_disposition.json"
 # Two 15-minute auto-cycle periods, plus timer accuracy. This is observation
 # freshness, never a deadline that authorizes lifting a training restriction.
 MAX_AGE_SECONDS = 32 * 60
 
 
-def read_snapshot(path=SNAPSHOT_PATH, *, now=None):
+# The tick's write: every decided tag in one statement; the table's trigger appends an event only where the
+# disposition or reason changed (the lead 12-06: last_checked_at is overwritten, not an event).
+WRITE_STATE = """
+INSERT INTO tagger_candidate_state AS s (tag, tag_id, disposition, reason, detail, decided_at, last_checked_at)
+SELECT d.key, n.tag_id, d.value->>'disposition', d.value->>'reason', d.value, now(), now()
+FROM jsonb_each(CAST(:disp AS jsonb)) d LEFT JOIN tag_name n ON n.name = d.key AND n.ord = 0
+ORDER BY d.key
+ON CONFLICT (tag) DO UPDATE SET
+    tag_id = EXCLUDED.tag_id, detail = EXCLUDED.detail, last_checked_at = EXCLUDED.last_checked_at,
+    decided_at = CASE WHEN (s.disposition, s.reason) IS DISTINCT FROM (EXCLUDED.disposition, EXCLUDED.reason)
+                      THEN EXCLUDED.decided_at ELSE s.decided_at END,
+    disposition = EXCLUDED.disposition, reason = EXCLUDED.reason
+"""
+WRITE_PASS = """
+INSERT INTO tagger_candidate_state_pass (id, checked_at, min_gt_positive, min_gt_negative, min_gt_labels)
+VALUES (true, now(), :pos, :neg, :labels)
+ON CONFLICT (id) DO UPDATE SET checked_at = EXCLUDED.checked_at, min_gt_positive = EXCLUDED.min_gt_positive,
+    min_gt_negative = EXCLUDED.min_gt_negative, min_gt_labels = EXCLUDED.min_gt_labels
+"""
+READ_PASS = "SELECT checked_at, min_gt_negative FROM tagger_candidate_state_pass WHERE id"
+READ_TAGS = "SELECT tag, detail FROM tagger_candidate_state WHERE last_checked_at >= :checked_at"
+
+
+async def write_state(db, disp, *, min_gt_positive, min_gt_negative, min_gt_labels):
+    """One tick's decisions (the reconciler's per-tag dict) and the floors it used; the caller commits."""
+    await db.execute(text(WRITE_STATE), {"disp": json.dumps(disp, ensure_ascii=False, default=str)})
+    await db.execute(text(WRITE_PASS), {"pos": int(min_gt_positive), "neg": int(min_gt_negative),
+                                        "labels": int(min_gt_labels)})
+
+
+async def read_state(db, *, now=None):
+    """The last tick's decisions as the document observe() checks (None when no tick has written yet)."""
+    row = (await db.execute(text(READ_PASS))).mappings().one_or_none()
+    if row is None:
+        return observe(None, now=now)
+    tags = {r["tag"]: (json.loads(r["detail"]) if isinstance(r["detail"], str) else r["detail"])
+            for r in (await db.execute(text(READ_TAGS), {"checked_at": row["checked_at"]})).mappings()}
+    return observe({"generated_at": row["checked_at"].isoformat(), "tags": tags,
+                    "min_gt_negative": row["min_gt_negative"]}, now=now)
+
+
+def observe(doc, *, now=None):
     result = {"scope": "automatic_reconciler", "includes_dedicated_jobs": False,
               "observation_state": "missing", "generated_at": None,
               "age_seconds": None, "max_age_seconds": MAX_AGE_SECONDS,
               "tags": {}, "min_gt_negative": None}
+    if doc is None:
+        return result
     try:
-        doc = json.loads(Path(path).read_text())
         stamp = datetime.fromisoformat(doc["generated_at"])
         if stamp.tzinfo is None:
             raise ValueError("timestamp must include timezone")
@@ -41,15 +82,13 @@ def read_snapshot(path=SNAPSHOT_PATH, *, now=None):
         result.update(observation_state="current" if age <= MAX_AGE_SECONDS else "stale",
                       generated_at=stamp.isoformat(), age_seconds=max(0, age),
                       tags=tags, min_gt_negative=minimum)
-    except FileNotFoundError:
-        pass
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         result["observation_state"] = "invalid"
     return result
 
 
-async def progress(db, *, path=SNAPSHOT_PATH, now=None):
-    result = read_snapshot(path, now=now)
+async def progress(db, *, now=None):
+    result = await read_state(db, now=now)
     control = (await db.execute(text(
         "SELECT paused, halt_reason FROM tagger_reconciler_state WHERE id"
     ))).mappings().one_or_none()

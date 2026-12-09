@@ -5,7 +5,7 @@ import hashlib
 import mmap
 from contextlib import asynccontextmanager
 
-from fastapi import HTTPException
+from api.errors import KuraError
 from starlette.formparsers import MultiPartException
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -36,7 +36,7 @@ async def mapped_upload(file):
         mime = _detect_mime(header, file.filename or '')
         limit = MAX_IMAGE_BYTES if mime.startswith('image/') else MAX_FILE_BYTES
         if size > limit:
-            raise HTTPException(413, '画像は64MiB、その他のファイルは2GiBまでです。')
+            raise KuraError(413, "upload_too_large", fix="画像は64MiB、その他のファイルは2GiBまでです。")
         if not size:
             yield b''
             return

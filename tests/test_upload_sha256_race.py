@@ -108,7 +108,7 @@ def test_the_commit_is_guarded():
 def test_the_loser_resolves_to_the_winner_and_says_duplicate():
     """負けた側は勝者の行を返す。勝者が書いた行こそ、この呼び出し元が
     欲しかったものだから。"""
-    assert 'winner = await ingest(db, data, existing_only=True, **fields)' in SRC
+    assert 'winner = await ingest(db, data, existing_only=True, prepared=prepared, **fields)' in SRC
     assert 'return Ingested(existing, md5, sha256, True, dup_materialized)' in SRC
     assert '"duplicate": result.duplicate' in SRC
 

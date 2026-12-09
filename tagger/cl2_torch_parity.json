@@ -1,0 +1,14 @@
+{
+ "schema": "kura.cl2-torch-parity/1",
+ "_doc": "The converted cl_tagger_v2 admitted for the torch backend (tagger/cl2_torch.py). Measured on primary 2026-11-29 (plan C, kuralead/kawalead): onnx2torch conversion of the digest-verified ONNX snapshot, one nn.LayerNorm normalized_shape set from its weights, all 49516 outputs on 200 catalog images compared with CPU onnxruntime 1.27.0 (the production backend).",
+ "onnx_files": {"model.onnx": "see tagger/cl2_chars.py FILES", "model.onnx.data": "see tagger/cl2_chars.py FILES"},
+ "converter": {"onnx2torch": "1.5.15", "onnx": "1.23.2", "torch_measured": "2.13.0+rocm7.2"},
+ "layer_norms_fixed": 1,
+ "weights_sha256": "7054a6ef5d80de8fda87890ba942ae118a83c0596c024671deca62b2faf23f2b",
+ "state_dict_tensors": 1166,
+ "comparison": {"images": 200, "outputs_per_image": 49516, "reference": "onnxruntime 1.27.0 CPUExecutionProvider",
+                "device": "cuda (gfx1151, Radeon 8060S)", "max_abs_diff": 2.6316683024663057e-05,
+                "median_abs_diff": 4.048157652758455e-06, "decision_flips": {"0.35": 0, "0.5": 0, "0.75": 0},
+                "seconds_per_image": 0.383},
+ "deterministic": "the same weights_sha256 from two independent conversions (python 3.12 and 3.14 venvs)"
+}

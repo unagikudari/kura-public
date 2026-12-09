@@ -31,9 +31,10 @@ def test_image_limit_checked_before_mapping(monkeypatch):
     monkeypatch.setattr(limits,'MAX_IMAGE_BYTES',8)
     async def check():
         file=UploadFile(io.BytesIO(b'\x89PNG\r\n\x1a\nxxxx'),filename='image.png')
-        with pytest.raises(HTTPException) as exc:
+        from api.errors import KuraError
+        with pytest.raises(KuraError) as exc:
             async with limits.mapped_upload(file):pytest.fail('oversize accepted')
-        assert exc.value.status_code==413
+        assert exc.value.status==413 and exc.value.error=='upload_too_large'
     asyncio.run(check())
 
 
@@ -128,6 +129,9 @@ def test_upload_hashing_yields_before_any_identity_query(monkeypatch):
     class StopBeforeDB(Exception): pass
     async def duplicate(db, md5, sha256): raise StopBeforeDB
     monkeypatch.setattr(upload, '_find_upload_duplicate', duplicate)
+    # The "stored already?" hint before the transaction is an identity query too.
+    async def stored_already(db, sha256): raise StopBeforeDB
+    monkeypatch.setattr(upload, '_stored_already', stored_already)
     async def scenario():
         task = asyncio.create_task(upload._upload_post(
             file=SimpleNamespace(filename='video.webm'), data=memoryview(raw),
@@ -154,7 +158,7 @@ def test_a_field_upload_does_not_take_is_refused_before_the_file_is_read(monkeyp
     app.dependency_overrides[get_db] = lambda: None
     app.dependency_overrides[get_current_user] = lambda: None
     received = []
-    async def receive(file, handle):
+    async def receive(file, handle, db=None):
         received.append(file.filename); return {'ok': True}
     monkeypatch.setattr(upload, 'receive', receive)
     with TestClient(app) as client:

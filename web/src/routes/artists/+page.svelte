@@ -1,5 +1,8 @@
 <script lang="ts">
   import Icon from '#lib/components/Icon.svelte';
+  import Screen from '#lib/layout/Screen.svelte';
+  import Stack from '#lib/layout/Stack.svelte';
+  import Row from '#lib/layout/Row.svelte';
   import { poolDisplayName } from '#lib/site.ts';
   import Header from '#lib/components/Header.svelte';
   import SectionTabs from '#lib/components/SectionTabs.svelte';
@@ -59,14 +62,15 @@
 </script>
 
 <svelte:head><title>{a.title}</title></svelte:head>
-<div class="page">
+<Screen bodyClass="artist-scroll">
+  {#snippet head()}
 <Header showSearch={false} />
 <SectionTabs label={a.sectionLabel} tabs={[
   {label:a.tabArtists,href:'/artists',active:data.view === 'artists'},
   {label:a.tabUnassigned(unassigned.length + data.unclassified.length),href:'/artists?view=unassigned',active:data.view === 'unassigned'},
   ...(artistIntegration?.advancedHref ? [{label:a.tabAdvanced,href:artistIntegration.advancedHref}] : [])
 ]} />
-<div class="artist-scroll">
+  {/snippet}
 <main>
   <div class="toolbar">
     <div><h1>{a.heading}</h1>{#if data.tags}<span class="muted">{a.artistCount(data.tags.total?.toLocaleString() ?? '')}</span>{/if}</div>
@@ -96,7 +100,7 @@
     {#each data.unclassified as link (link.id)}
       <article class="unassigned"><div class="grow"><strong>{link.tagName}</strong><small>{link.platform} · {link.tagCategory || a.noCategory}</small><small>{location(link.url)}</small></div><a class="button" href={'/tags/edit?' + new URLSearchParams({ tagId:String(link.tagId), q:link.tagName, from:'/artists?view=unassigned' })}>{a.reviewArtistTag}</a></article>
     {/each}
-    <section class="source-list">
+    <Stack as="section" class="source-list" gap=".5rem">
       {#each unassigned as source (source.key)}
         <article class="unassigned">
           {#if source.cover}<img src={mediaUrl(source.cover)} alt="" loading="lazy" />{/if}
@@ -105,7 +109,7 @@
           {#if artistIntegration}<button disabled={busy !== null} onclick={() => act(source.key, () => artistIntegration!.setActive(source, !source.active))} aria-label={source.active ? a.stop : a.resume} title={source.active ? a.stop : a.resume}>{source.active ? '⏸' : '▶'}</button>{/if}
         </article>
       {:else}<p class="empty">{a.noUnassigned}</p>{/each}
-    </section>
+    </Stack>
   {:else}
     <section class="artists" aria-label={a.tabArtists}>
       {#each artists as artist (artist.id)}
@@ -174,16 +178,15 @@
         </article>
       {:else}<p class="empty">{a.noArtists}</p>{/each}
     </section>
-    <nav class="pagination" aria-label={a.pagination}>{#if data.current > 1}<a class="button" href={href(data.current - 1)} aria-label={a.prev} title={a.prev}>‹</a>{/if}<span>{data.current}</span>{#if data.current * 60 < (data.tags?.total ?? 0)}<a class="button" href={href(data.current + 1)} aria-label={a.next} title={a.next}>›</a>{/if}</nav>
+    <Row as="nav" class="pagination" justify="center" gap="1rem" style="margin-top:1.3rem" aria-label={a.pagination}>{#if data.current > 1}<a class="button" href={href(data.current - 1)} aria-label={a.prev} title={a.prev}>‹</a>{/if}<span>{data.current}</span>{#if data.current * 60 < (data.tags?.total ?? 0)}<a class="button" href={href(data.current + 1)} aria-label={a.next} title={a.next}>›</a>{/if}</Row>
   {/if}
 </main>
-</div>
-</div>
+</Screen>
 
 <style>
-.page{height:100dvh;display:flex;flex-direction:column;min-height:0;overflow:hidden}
-.artist-scroll{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain}
-  main{max-width:1500px;margin:auto;padding:1.1rem 1.4rem 3rem;color:var(--text,#ddd)}
+
+
+  main{max-width:93.75rem;margin:auto;padding:1.1rem 1.4rem 3rem;color:var(--text,#ddd)}
 h1{font-size:1.35rem;margin:0}
 h2{font-size:1rem;margin:0;overflow-wrap:anywhere}
 a{color:inherit;text-decoration:none}
@@ -192,13 +195,13 @@ button,.button{border:1px solid var(--line);background:var(--surface-raised);col
 button:disabled{opacity:.5;cursor:wait}
 .toolbar{display:flex;gap:.8rem;align-items:center;flex-wrap:wrap;margin-bottom:1rem}
 .toolbar>div{display:flex;align-items:baseline;gap:.65rem}
-.search{display:flex;flex:1;gap:.4rem;min-width:180px;max-width:430px;margin-left:auto}
+.search{display:flex;flex:1;gap:.4rem;min-width:11.25rem;max-width:26.875rem;margin-left:auto}
 input{min-width:0;background:var(--input);color:inherit;border:1px solid var(--line);border-radius:6px;padding:.5rem;font:inherit}
 .search input{flex:1}
-.artists{display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:.9rem}
+.artists{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,22.5rem),1fr));gap:.9rem}
 .artist{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:.85rem;min-width:0;position:relative}
 .artist-head{display:flex;gap:.75rem;align-items:center}
-.portrait{width:66px;height:78px;flex:none;background:var(--surface-raised);border-radius:6px;overflow:hidden;display:grid;place-items:center}
+.portrait{width:4.125rem;height:78px;flex:none;background:var(--surface-raised);border-radius:6px;overflow:hidden;display:grid;place-items:center}
 .portrait img,.cover img{width:100%;height:100%;object-fit:cover}
 .portrait span{opacity:.4;font-size:1.5rem}
 .grow{flex:1;min-width:0}
@@ -208,9 +211,9 @@ small{display:block}
 .edit{font-size:.8rem;color:var(--accent);flex:none}
 .artist-actions{display:flex;align-items:center;gap:.8rem;padding:.7rem 0;font-size:.8rem}
 .artist-actions button{margin-left:auto}
-.accounts{display:grid;gap:.3rem}
+.accounts{display:grid;grid-template-columns:minmax(0,1fr);gap:.3rem}   /* #289: a long account URL ellipsizes instead of widening the card */
 .account{display:flex;gap:.55rem;align-items:center;background:var(--surface-raised);border-radius:6px;padding:.45rem}
-.cover{height:46px;width:38px;flex:none;overflow:hidden;border-radius:4px}
+.cover{height:46px;width:2.375rem;flex:none;overflow:hidden;border-radius:4px}
 .platform{font-size:.7rem;color:var(--accent);display:block}
 .account-url{font-size:.78rem;overflow:hidden;text-overflow:ellipsis;display:block;white-space:nowrap}
 .pool-link{font-size:.7rem;color:#aaa;display:block}
@@ -222,20 +225,20 @@ small{display:block}
 .quiet{font-size:.75rem;color:#717786;margin:.3rem 0}
 .add-link{display:flex;flex-wrap:wrap;gap:.4rem;margin-bottom:.7rem}
 .add-link input:first-child{flex:1 1 100%;font-size:.8rem}
-.add-link input{flex:1;width:100px;font-size:.8rem}
+.add-link input{flex:1;width:6.25rem;font-size:.8rem}
 .assignment{display:flex;align-items:center;gap:1rem;padding:.8rem;background:var(--accent-soft);border-radius:7px;margin-bottom:1rem;font-size:.85rem}
 .assignment span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
 .assignment a{flex:none}
-.source-list{display:grid;gap:.5rem}
+
 .unassigned{display:flex;align-items:center;gap:.7rem;padding:.8rem;background:var(--surface);border:1px solid var(--line);border-radius:8px}
-.unassigned img{width:48px;height:55px;object-fit:cover;border-radius:4px}
+.unassigned img{width:3rem;height:55px;object-fit:cover;border-radius:4px}
 .unassigned strong,.unassigned small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pagination{display:flex;justify-content:center;align-items:center;gap:1rem;margin-top:1.3rem}
+
 .empty{padding:2rem;text-align:center;color:#999}
-.spinner{position:absolute;right:.65rem;bottom:.65rem;width:12px;height:12px;border:2px solid #50576c;border-top-color:#d6deff;border-radius:50%;animation:spin .7s linear infinite}
+.spinner{position:absolute;right:.65rem;bottom:.65rem;width:.75rem;height:12px;border:2px solid #50576c;border-top-color:#d6deff;border-radius:50%;animation:spin .7s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}
 }
-@media(max-width:600px){main{padding:.8rem}
+@media(max-width: 37.5em){main{padding:.8rem}
 .artists{grid-template-columns:1fr}
 .search{order:2;max-width:none;flex-basis:100%;margin:0}
 .toolbar{gap:.6rem}
@@ -247,14 +250,14 @@ small{display:block}
 }
 
 .verified{display:flex;align-items:center;gap:.2rem;font-size:.7rem;color:var(--muted)}
-.verified input{width:12px;height:12px;margin:0}
-.account select{max-width:68px;background:var(--surface);color:var(--muted);border:1px solid var(--line);border-radius:4px;font-size:.7rem;padding:.2rem}
+.verified input{width:.75rem;height:12px;margin:0}
+.account select{max-width:4.25rem;background:var(--surface);color:var(--muted);border:1px solid var(--line);border-radius:4px;font-size:.7rem;padding:.2rem}
 .advanced{font-size:.75rem;color:var(--muted)}
-.patrol-add{display:flex;gap:.5rem;max-width:650px;margin-bottom:1rem}
+.patrol-add{display:flex;gap:.5rem;max-width:40.625rem;margin-bottom:1rem}
 .patrol-add input{flex:1}
 .artist h2{display:-webkit-box;-webkit-line-clamp:2;line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .accounts .account{flex-wrap:wrap}
-.accounts .account>.grow{min-width:90px}
+.accounts .account>.grow{min-width:5.6rem}
 
 .source-history{border-top:1px solid var(--line);margin-top:.6rem;padding-top:.5rem;font-size:.75rem;color:var(--muted)}
 .source-history summary{cursor:pointer}.source-history summary span{margin-left:.4rem}.source-history ul{list-style:none;margin:.5rem 0;padding-left:.6rem}.source-history li{margin:.5rem 0;overflow-wrap:anywhere}.history-pool{color:var(--accent);margin-left:.6rem}.source-aliases{font-size:.7rem;margin-top:.25rem}

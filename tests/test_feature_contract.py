@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 import pytest
+import pytest  # noqa: E402
+pytest.importorskip("torch")  # the tagger venv's inference runtime, absent from the API venv
 import torch
 from PIL import Image
 from tagger import feature_contract as fc, vnext_arms as arms

@@ -199,6 +199,56 @@ def secret_gate(staged):
     return 1
 
 
+# --- ノードの宣言は kura-ops が正本 (kuralead/kawalead 2026-12-05) ---------------------------
+# 移す間 (製品が ~/.config/kura/nodes.json を既定で読むまで) kura の tagger/deploy/nodes.json は kura-ops の
+# nodes/nodes.json と同じ中身でなければならない: 直すのは kura-ops が先、kura にはその写しを入れるだけ。
+NODES_DECL = "tagger/deploy/nodes.json"
+
+
+def composed_extension_files():
+    """kura-ops #232 (twice: `git add -N .`, then `git add -A` put 89 composed files on a branch): a file
+    scripts/extension_sync.py placed from a pin (listed in .kura-extensions.json) is never committed to kura — it comes
+    from the pin. merge_local refuses it at the merge; this refuses it at the commit, before any push."""
+    root = (git("rev-parse", "--show-toplevel") or "").strip()
+    manifest = os.path.join(root, ".kura-extensions.json")
+    if not os.path.isfile(manifest):
+        return 0
+    import json
+    try:
+        placed = {f for e in json.load(open(manifest)).get("extensions", []) for f in (e.get("files") or {})}
+    except (OSError, ValueError):
+        return 0
+    added = set((git("diff", "--cached", "--name-only", "--diff-filter=ACMR") or "").split())
+    bad = sorted(added & placed)
+    if not bad:
+        return 0
+    print(f"[composed-extension] BLOCK: {len(bad)} file(s) come from an extension pin, not from kura "
+          f"(.kura-extensions.json): {', '.join(bad[:8])}{' …' if len(bad) > 8 else ''}\n"
+          "  FIX: git reset -- <those files> (stage only what you changed: git add <path>, never -A / -N . after "
+          "extension_sync); a change to them belongs in the extension's repository and a new pin.", file=sys.stderr)
+    return 1
+
+
+def nodes_declaration_not_from_ops(staged):
+    if NODES_DECL not in staged:
+        return 0
+    mine = subprocess.run(["git", "show", f":{NODES_DECL}"], capture_output=True).stdout
+    bare = os.path.expanduser("~/kura-ops.git")
+    if os.path.isdir(bare):
+        r = subprocess.run(["git", "--git-dir", bare, "show", "main:nodes/nodes.json"], capture_output=True)
+    else:
+        r = subprocess.run("timeout 60 git archive --remote=nodeb:kura-ops.git main nodes/nodes.json | tar -xO",
+                           shell=True, capture_output=True)
+    if r.returncode == 0 and r.stdout and r.stdout == mine:
+        return 0
+    why = "kura-ops を読めない" if r.returncode or not r.stdout else "kura-ops の nodes/nodes.json と違う"
+    print(f"[nodes-declaration] BLOCK: {NODES_DECL} が {why}。\n"
+          "  ノードの宣言の正本は kura-ops (nodeb ~/kura-ops.git の nodes/nodes.json)。先に kura-ops を直して push し、\n"
+          "  kura にはその写しを入れる: git --git-dir ~/kura-ops.git show main:nodes/nodes.json > tagger/deploy/nodes.json",
+          file=sys.stderr)
+    return 1
+
+
 # --- replica DDL declaration gate (issue #52 層 2) --------------------------
 # 0153 以降の migration は REPLICA_DDL (str | None) の宣言必須。宣言が無いと
 # api/replica_propagation.py の自動 dispatch が「手動分類が必要」な task を配る
@@ -209,9 +259,12 @@ REPLICA_DDL_FLOOR = 152  # この番号より後の revision に宣言を強制
 
 def replica_ddl_undeclared(staged):
     bad = []
+    # A migration this commit removes declares nothing — taking one back off main (a revert) is not undeclared DDL
+    # (2026-12-04: the revert of 0228 was refused for exactly that).
+    deleted = set((git("diff", "--cached", "--name-only", "--diff-filter=D") or "").split())
     for f in staged:
         m = re.match(r"api/alembic/versions/(\d{4})_.*\.py$", f)
-        if not m or int(m.group(1)) <= REPLICA_DDL_FLOOR:
+        if not m or int(m.group(1)) <= REPLICA_DDL_FLOOR or f in deleted:
             continue
         content = git("show", f":{f}") or ""
         if not re.search(r"^REPLICA_DDL\s*(?::.*)?=", content, re.MULTILINE):
@@ -298,6 +351,17 @@ def main():
 
     if endpoints_snapshot_drift(staged):
         return 1
+
+    if composed_extension_files():
+        return 1
+
+    if nodes_declaration_not_from_ops(staged):
+        return 1
+
+    if any(f in staged for f in ("release/extension_sources.json", "release/placed_sources.json")):
+        root = git("rev-parse", "--show-toplevel").strip()
+        if subprocess.run([sys.executable, os.path.join(root, "scripts/pin_not_lowered.py"), "--base", "HEAD"]).returncode:
+            return 1
 
     if replica_ddl_undeclared(staged):
         return 1

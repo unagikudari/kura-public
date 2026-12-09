@@ -32,6 +32,7 @@ def test_cli_refuses_to_overwrite_scores(tmp_path, monkeypatch):
 
 
 def test_wd_v3_transform_pads_white_square_and_swaps_to_bgr():
+    pytest.importorskip("torchvision")  # the tagger venv's inference runtime, absent from the API venv
     from PIL import Image
 
     transform = base_scoring.wd_v3_transform(8, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
@@ -46,6 +47,7 @@ def test_wd_v3_transform_pads_white_square_and_swaps_to_bgr():
 
 
 def test_undecodable_images_are_skipped_for_both_models(tmp_path):
+    pytest.importorskip("torchvision")  # the tagger venv's inference runtime, absent from the API venv
     from PIL import Image
     import io as _io
 
@@ -87,6 +89,7 @@ def _images(tmp_path, n):
 
 
 def test_model_is_on_the_device_only_for_its_own_pass(tmp_path):
+    pytest.importorskip("torchvision")  # the tagger venv's inference runtime, absent from the API venv
     model = _Model()
     loaded = {"model": model, "transform": base_scoring.unnormalized_transform(4), "veto_heads": {}}
     scores = base_scoring.score(loaded, {"t": 1}, _images(tmp_path, 3), "cpu", 2)

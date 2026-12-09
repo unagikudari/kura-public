@@ -21,6 +21,14 @@ def _dsn_from_env() -> str:
 
 
 def main():
+    # 0281 (the lead 12-06): a description is written with its source and its writer, through tag_description_write()
+    # — scripts/tag_description_write.py, or a person's edit in the tag page. A bare map has neither.
+    print("apply_tag_descriptions.py is retired: descriptions are written with their source and writer by "
+          "scripts/tag_description_write.py (docs/notes/tag-description-provenance.md)", file=sys.stderr)
+    sys.exit(2)
+
+
+def _retired_main():
     if len(sys.argv) < 2:
         print("usage: apply_tag_descriptions.py <json>"); sys.exit(2)
     data = json.load(open(sys.argv[1]))

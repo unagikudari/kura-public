@@ -12,13 +12,22 @@ from api.routers.pools import get_pool, _load_pool
 class AsyncReads:
     def __init__(self, session):
         self.session = session
-    async def execute(self, statement):
-        return self.session.execute(statement)
+    async def execute(self, statement, params=None):
+        return self.session.execute(statement, params)
 
 
 def test_header_keeps_details_and_artists_without_loading_post_graph(monkeypatch):
     from api import extension_hooks
     monkeypatch.setattr(extension_hooks, 'installed', lambda: {})  # extensions' annotations are their own tests'
+    # The cover is plain PostgreSQL SQL since 1.525.5 (visibility of a pool's cover, #276); it is tested on the real
+    # schema, so here it answers from the one post and only its call is checked.
+    from api.routers import pools as pools_router
+    asked = []
+
+    async def covers(db, ids, *, safe=False):
+        asked.append(list(ids))
+        return {7: (1, 'https://example.test/source')}
+    monkeypatch.setattr(pools_router, 'pool_covers', covers)
     engine = create_engine('sqlite:///:memory:')
     tables = [m.__table__ for m in (Pool, PoolCategory, PoolName, PoolState, PoolUrl, PoolPost, PostTag, Tag, TagCategory, TagName, TagLocalization)]
     Base.metadata.create_all(engine, tables=tables)
@@ -37,7 +46,7 @@ def test_header_keeps_details_and_artists_without_loading_post_graph(monkeypatch
         async def scenario():
             metadata = await get_pool('7', AsyncReads(session), localize=True, include_posts=False)
             assert metadata['name'] == 'work' and metadata['description'] == 'details'
-            assert metadata['firstPostSource'] == 'https://example.test/source'
+            assert metadata['firstPostSource'] == 'https://example.test/source' and asked == [[7]]
             assert metadata['artists'] == [] and metadata['focusTag'] is None
             assert 'posts' not in metadata and 'postCount' not in metadata
             loaded = await _load_pool('7', AsyncReads(session), include_posts=False)

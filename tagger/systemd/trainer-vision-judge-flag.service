@@ -1,0 +1,16 @@
+# trainer only. Installed as a symlink: ~/.config/systemd/user/trainer-vision-judge-flag.service ->
+# ~/kura/tagger/systemd/trainer-vision-judge-flag.service (then systemctl --user daemon-reload).
+# kura-cc-tagger 2026-11-30 (kuralead): while the on-demand vision judge runs, keep the Kura tagger's yield flag
+# (KURA_TAGGER_YIELD_FLAG = judge-yield in nodes.json) fresh; trainer-judge-claim-gpu raises it before the judge loads.
+# Fix 2026-12-01 (kuralead): the flag outlived the judge. On 12-01 08:41 the judge refused to start (a LoRA training
+# window held the GPU); its ExecStopPost removed the flag, but this unit (pulled in by Wants=, PartOf= only) kept
+# running and touched it again, and stopping it left the file: the tagger would have waited until the flag went
+# stale (3 h). Now it is bound to the judge (stops whenever the judge stops or fails, and is not started when the
+# judge's start fails) and removes the flag itself when it stops.
+[Unit]
+Description=keeps the Kura tagger yield flag fresh while trainer-vision-judge runs (stale after 3 h)
+BindsTo=trainer-vision-judge.service
+After=trainer-vision-judge.service
+[Service]
+ExecStart=/bin/sh -c "while :; do touch %h/.local/state/kura-tagger/judge-yield; sleep 600; done"
+ExecStopPost=/bin/rm -f %h/.local/state/kura-tagger/judge-yield

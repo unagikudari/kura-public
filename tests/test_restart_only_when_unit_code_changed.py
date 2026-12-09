@@ -169,3 +169,16 @@ def test_backend_dependencies_still_restart_api(repo, path):
     b = _commit(repo, path, 2000)
     assert _call(repo, f'code_changed {a} {b} kura-api.service && echo CHANGED || echo SAME').stdout.strip() == "CHANGED"
     assert _call(repo, 'code_at kura-api.service').stdout.strip() == "2000"
+
+
+def test_tagger_workers_restart_only_for_code_they_import():
+    """kuralead 2026-12-04: every merge restarted every node's tagger worker (~7 minutes of model loading each);
+    the worker's paths are now the files its entry modules import, read from the checkout."""
+    out = subprocess.run(["bash", "-c", _block() + '\nunit_paths kura-tagger@wd14.service'],
+                         capture_output=True, text=True, env=dict(os.environ, REPO=str(REPO))).stdout.split()
+    assert "tagger/nodec_autotag_worker.py" in out and "tagger/gpu_yield.py" in out and "tagger/thermal_pace.py" in out
+    assert "api/tagger_core/post_exclusion.py" in out
+    assert "api/routers/pools.py" not in out and "web" not in out and "." not in out
+    api = subprocess.run(["bash", "-c", _block() + '\nunit_paths kura-api.service'],
+                         capture_output=True, text=True, env=dict(os.environ, REPO=str(REPO))).stdout.split()
+    assert api[0] == "."                                     # the API keeps the whole-repo rule

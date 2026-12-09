@@ -112,6 +112,15 @@ def execute(root):
         return _execute_locked(root,protocol,run)
 
 
+TRANSIENT_PREFLIGHT = {'memory_unavailable', 'gpu_memory_unavailable'}
+#: Exit status of a transient refusal (EX_TEMPFAIL): the node had no room; nothing was recorded.
+TRANSIENT_EXIT = 75
+
+
+class TransientRefusal(Exception):
+    pass
+
+
 def _execute_locked(root,p,run):
     job=p.read_verified(root/'job.json','tagger-offline-job/1')
     validate(job)
@@ -136,6 +145,9 @@ def _execute_locked(root,p,run):
         signal.signal(signal.SIGALRM,_deadline);signal.alarm(job['runtime_s'])
         os.environ.update(VNEXT_DEV=job['device'],VNEXT_EMB_BATCH='2',
                           OMP_NUM_THREADS=str(job['threads']),MKL_NUM_THREADS=str(job['threads']))
+        if (root/'feature-seed').is_dir():  # an interrupted attempt's features (remote_learning)
+            from .feature_contract import SEED_ENV
+            os.environ[SEED_ENV]=str(root/'feature-seed')
         import torch
         torch.set_num_threads(job['threads'])
         if torch.get_num_interop_threads()!=1:torch.set_num_interop_threads(1)
@@ -156,6 +168,13 @@ def _execute_locked(root,p,run):
                    device=job['device'])
         body={key:result[key] for key in ('outcome','state','reason','next','promotion_eligible')}
         body['cycle_sha256']=result['sha256']
+    except JobRefused as exc:
+        if phase == 'preflight' and str(exc) in TRANSIENT_PREFLIGHT:
+            # Nothing ran: no result is written, so the same job can start once the node has room
+            # (2026-11-29: five nodeb jobs were refused for GPU memory and replayed that refusal forever).
+            raise TransientRefusal(str(exc)) from exc
+        body={'outcome':'refused','state':'stopped','reason':str(exc),
+              'phase':phase,'next':'inspect_attempt_without_reset','promotion_eligible':False}
     except Exception as exc:
         body={'outcome':'refused','state':'stopped','reason':str(exc) if isinstance(exc,JobRefused) else type(exc).__name__,
               'phase':phase,'next':'inspect_attempt_without_reset','promotion_eligible':False}
@@ -170,6 +189,9 @@ def main():
     ap.add_argument('--job-dir',required=True)
     try:
         result=execute(ap.parse_args().job_dir)
+    except TransientRefusal as exc:
+        print(json.dumps({'outcome':'deferred','reason':str(exc),'phase':'preflight'}))
+        return TRANSIENT_EXIT
     except Exception as exc:
         result={'outcome':'refused','state':'preflight','reason':type(exc).__name__,
                 'next':'inspect_attempt_without_reset','promotion_eligible':False}

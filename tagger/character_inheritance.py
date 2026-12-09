@@ -13,7 +13,7 @@ ROWS='''SELECT m.release_digest,c.role,c.ordinal,c.content_sha256,c.deriver_sha2
  WHERE m.release_id=:release AND c.role='character_base' ORDER BY c.ordinal'''
 WORKERS='''SELECT e.host,EXISTS(SELECT 1 FROM tagger_worker_heartbeat h WHERE h.host=e.host
  AND h.profile=e.profile AND h.release_id=:release AND h.generation>=:required_generation
- AND h.reported_at>=now()-interval '5 minutes') FROM tagger_expected_worker e ORDER BY e.host'''
+ AND h.reported_at>=now()-interval '5 minutes') FROM tagger_expected_worker e ORDER BY e.host,e.profile'''
 
 class InheritanceRefused(ValueError):pass
 

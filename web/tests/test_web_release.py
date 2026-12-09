@@ -31,7 +31,7 @@ def source(tmp_path,version,asset,content):
  (root/'web/src/lib/build_info.ts').write_text('export const BUILD_INFO = '+json.dumps({'commit':'abcdef12','dirty':False})+' as const;')
  return root
 def test_release_copy_is_immutable_and_keeps_previous_hashed_assets(tmp_path,monkeypatch):
- monkeypatch.setattr(m,'validate_node',lambda node:'v24.22.1')
+ monkeypatch.setattr(m,'validate_node',lambda node:'v24.22.3')
  monkeypatch.setattr(m,'command',lambda *a: '' if 'status' in a else 'abcdef123456')
  root=tmp_path/'releases';src=source(tmp_path,'1','old.js','old');first,first_manifest=m.prepare(src,root,Path('/fixture/node'));m.atomic(first/'release.json',{**first_manifest,'activated':True})
  src=source(tmp_path,'2','new.js','new');second,manifest=m.prepare(src,root,Path('/fixture/node'))
@@ -43,13 +43,13 @@ def test_release_copy_is_immutable_and_keeps_previous_hashed_assets(tmp_path,mon
  with pytest.raises(ValueError):m.prepare(src,root,Path('/fixture/node'))
  assert not list((root/'releases').glob('.preparing-*'))
 
-@pytest.mark.parametrize('version',['v22.23.3','v24.14.1','v24.22.0','v26.12.0','v25.99.0','v24.22.1-rc.1','invalid'])
+@pytest.mark.parametrize('version',['v22.23.4','v24.14.1','v24.22.1','v24.22.2','v26.13.0','v25.99.0','v24.22.3-rc.1','invalid'])
 def test_insecure_or_unknown_runtime_is_rejected(tmp_path,monkeypatch,version):
  node=tmp_path/'node';node.touch()
  monkeypatch.setattr(m.subprocess,'check_output',lambda *a,**k:version+'\n')
  with pytest.raises(ValueError):m.validate_node(node)
 
-@pytest.mark.parametrize('version',['v22.23.4','v24.22.1','v24.23.0','v26.12.1'])
+@pytest.mark.parametrize('version',['v22.23.5','v24.22.3','v24.23.0','v26.13.1'])
 def test_fixed_runtime_is_accepted(tmp_path,monkeypatch,version):
  node=tmp_path/'node';node.touch()
  monkeypatch.setattr(m.subprocess,'check_output',lambda *a,**k:version+'\n')
@@ -120,7 +120,7 @@ def cli_fixture(tmp_path,monkeypatch):
     src=tmp_path/'source';(src/'web').mkdir(parents=True)
     root=tmp_path/'release-state';calls=[]
     monkeypatch.setattr(sys,'argv',['web-release','--source',str(src),'--root',str(root),'--origin',ORIGIN,'--node','/fixture/node'])
-    monkeypatch.setattr(m,'validate_node',lambda node:'v24.22.1')
+    monkeypatch.setattr(m,'validate_node',lambda node:'v24.22.3')
     monkeypatch.setattr(m,'built_origin',lambda source:ORIGIN)
     def prepare(*args):calls.append('prepare');return root/'candidate',{'fixture':True}
     monkeypatch.setattr(m,'prepare',prepare)

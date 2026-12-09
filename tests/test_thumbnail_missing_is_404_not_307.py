@@ -36,6 +36,9 @@ class _FakeSession:
     async def execute(self, *_a, **_k):
         return _Result(self._results.pop(0))
 
+    async def close(self):
+        pass
+
 
 def _fake_post():
     # Only the attributes the handler touches.

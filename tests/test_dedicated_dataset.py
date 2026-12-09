@@ -31,6 +31,7 @@ def test_other_snapshot_and_symlink_refused(tmp_path,monkeypatch):
 
 
 def test_measure_offline_emits_worker_bundle_before_holdout(tmp_path,monkeypatch):
+    pytest.importorskip("torch")  # the tagger venv's inference runtime, absent from the API venv
     import io,json,torch,timm
     from PIL import Image
     from tagger import feature_contract as fc, content_head_model as cm, vnext_arms as arms
@@ -56,7 +57,7 @@ def test_measure_offline_emits_worker_bundle_before_holdout(tmp_path,monkeypatch
         f=io.BytesIO();Image.new('RGB',(7,5),'white' if label else 'black').save(f,format='PNG');body=f.getvalue()
         (root/f'{i}.bin').write_bytes(body)
         media.append({'id':i,'blob_sha256':hashlib.sha256(body).hexdigest(),'exclusion':None})
-    doc={'schema':p.SCHEMA,'tag':'test','status':'prepared','graph_nodes':list(labels),'graph_edges':[],
+    doc={'schema':p.SCHEMA,'tag':'test','status':'prepared','graph_nodes':list(labels),'graph_edges':[],'production_frame':[],
       'gt':[{'id':i,'verdict':'positive' if v else 'negative','derived_from':'human_correction','media_exclusion':None} for i,v in labels.items()],
       'floor_snapshot':{'min_precision':.85,'min_recall':.7,'min_val_pos_support':3,'min_pred_pos_support':3},
       'seed':1,'parameters':{'positive':3,'negative':10,'tolerance':.1},'grouping_policy':p.POLICY,'media':media}
@@ -68,7 +69,8 @@ def test_measure_offline_emits_worker_bundle_before_holdout(tmp_path,monkeypatch
         # The fitting implementation has its own leakage tests; here prove the
         # outer path passes the frozen split unchanged and bundles before scoring.
         assert split==doc['split']
-        return {'w':torch.ones(3),'b':torch.tensor(0.)},.5,{}
+        assert kw['floor']==.85
+        return {'w':torch.ones(3),'b':torch.tensor(0.)},.5,{},{'met':True,'threshold':.5,'rule':'max-recall-at-catalog-precision>=min_precision'}
     monkeypatch.setattr(p,'fit_candidate',fit)
     out=tmp_path/'trial'/'result.json'
     result=p.measure('test',tmp_path/'snapshot.json',out,media_dir=root)

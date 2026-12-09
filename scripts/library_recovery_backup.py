@@ -33,6 +33,66 @@ def source_list(repo):
     checkout=lambda n:Path(installed[n]['source']) if installed.get(n,{}).get('source') else repo.parent/('kura-'+n)
     return [('core',repo,'HEAD')]+[(n,checkout(n),c) for n,c in extensions.items()]
 
+# Every connection of a backup run says what it is (kuralead 12-06: a 01:17 run's snapshot connection, idle in its
+# REPEATABLE READ transaction for hours, was taken for an alembic leftover and terminated).
+APP='kura-library-recovery'
+STATUS=Path(os.environ.get('XDG_STATE_HOME') or Path.home()/'.local/state')/'kura'/'status'/'kura-library-recovery.json'
+PHASE_TEXT={'snapshot':'DB snapshot held (counts, lists, dump): a migration that ALTERs a table waits',
+            'media':'copying media under the writer lock (no snapshot, no table lock)',
+            'verify':'restoring and verifying on the backup host','done':'finished','failed':'failed'}
+
+
+LAST_ERROR=STATUS.with_name('kura-library-recovery.last-error.txt')
+
+
+def mask(raw):
+    """The last 4000 characters of a tool's or an exception's text, with anything that looks like a credential masked."""
+    import re
+    text=raw[-4000:].decode(errors='replace') if isinstance(raw,bytes) else str(raw)[-4000:]
+    text=re.sub(r'(?i)(password|passwd|pwd|token|secret)\s*[=:]\s*\S+',r'\1=***',text)
+    return re.sub(r'(?i)(postgres(?:ql)?://[^:/@\s]+:)[^@\s]+@',r'\1***@',text)
+
+
+def manifest_summary(manifest):
+    """What the status reader needs from a manifest, small (#273: the manifest lists every media file — 850 MB on
+    11-28 — and the reader, which refuses files over 64 MB, had shown the 10-22 backup since)."""
+    return {'format':'kura-library-recovery-summary-v1','started_at':manifest['started_at'],
+            'archive_bytes':manifest['archive_bytes'],'media_files':len(manifest['media']),
+            'database_sha256':manifest.get('database_sha256'),'tables':len(manifest['tables']),
+            'constraints':len(manifest['constraints'])}
+
+
+def failed_detail(stage,raw):
+    """Keep why a stage failed (12-06 02:38: pg_dump failed and the scheduler, which drops exception text because DB
+    and SSH errors can carry credentials, left nothing to read). The tool's own stderr, with anything that looks like
+    a credential masked, goes to a private file and to the status row."""
+    text=mask(raw)
+    try:
+        LAST_ERROR.parent.mkdir(parents=True,exist_ok=True)
+        fd=os.open(LAST_ERROR,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+        with os.fdopen(fd,'w') as f:f.write(f'{datetime.now().astimezone().isoformat(timespec="seconds")} {stage}\n{text}\n')
+    except OSError:pass
+    lines=[l for l in text.splitlines() if l.strip()]
+    status('failed',detail=f'{stage}: {lines[-1][:200] if lines else "(no message)"}')
+
+
+def status(phase,*,detail=None,started=[None]):
+    """kura-status/1 (#273): while a backup runs, say so and in which phase, so whoever is about to migrate or stop a
+    session sees it before looking at pg_locks. warn while it runs, ok when done, error when it failed."""
+    import socket
+    started[0]=started[0] or datetime.now().astimezone().isoformat(timespec='seconds')
+    state={'done':'ok','failed':'error'}.get(phase,'warn')
+    row={'host':socket.gethostname(),'kind':'backup_run','name':'library_recovery:running','declared':0,
+         'observed':0 if phase in ('done','failed') else 1,'state':state,'phase':phase,'label':PHASE_TEXT[phase],
+         'pid':os.getpid(),'started_at':started[0],**({'detail':detail} if detail else {})}
+    doc={'schema':'kura-status/1','app':'kura-library-recovery','host':row['host'],'project':'kura',
+         'at':datetime.now().astimezone().isoformat(timespec='seconds'),'state':state,'rows':[row]}
+    try:
+        STATUS.parent.mkdir(parents=True,exist_ok=True);tmp=STATUS.with_suffix('.tmp')
+        tmp.write_text(json.dumps(doc,ensure_ascii=False,indent=1));os.replace(tmp,STATUS)
+    except OSError:pass   # the status never stops a backup
+
+
 def emit(stage,**values):print(json.dumps({'stage':stage,**values}),flush=True)
 
 
@@ -114,11 +174,19 @@ def backup(host,destination,*,scratch=None):
     manifest={'format':'kura-library-recovery-v1','started_at':datetime.now(timezone.utc).isoformat(),
       'scope':'Current library DB, PG display media, rendition files, filesystem fallback content, experimental originals and deployment/source archives. External optional original archive and staging are not mirrored. DB login roles/ACL require deployment setup; no live services are started.',
       'artifacts':[],'media':[],'missing_regenerable_thumbnails':0}
-    with tempfile.TemporaryDirectory(prefix='kura-library-metadata-') as tmp,psycopg2.connect(DATABASE_URL_SYNC) as db:
+    with tempfile.TemporaryDirectory(prefix='kura-library-metadata-') as tmp,psycopg2.connect(DATABASE_URL_SYNC,application_name=APP) as db,\
+         psycopg2.connect(DATABASE_URL_SYNC,application_name=APP) as side:
         tmp=Path(tmp);db.set_session(isolation_level='REPEATABLE READ',readonly=True)
-        with db.cursor() as q:
-            q.execute('SELECT pg_advisory_xact_lock_shared(%s)',(WRITER_LOCK_KEY,))
-            q.execute('SELECT pg_export_snapshot()');snapshot=q.fetchone()[0]
+        side.set_session(isolation_level='REPEATABLE READ',readonly=True)
+        # #273 (12-06 01:48: the counts kept AccessShareLock on every table for the hours of the media copy, and a
+        # migration's ALTER timed out behind them). The exporting transaction reads nothing, so it locks no table;
+        # every read is in a second transaction on the same snapshot, which ends with the dump. The media copy then
+        # runs outside any snapshot, under the writer lock alone — a session lock, which outlives the transaction.
+        with db.cursor() as holder,side.cursor() as q:
+            holder.execute('SELECT pg_advisory_lock_shared(%s)',(WRITER_LOCK_KEY,))
+            holder.execute('SELECT pg_export_snapshot()');snapshot=holder.fetchone()[0]
+            q.execute('SET TRANSACTION SNAPSHOT %s',(snapshot,))
+            status('snapshot')
             q.execute('SELECT pg_database_size(current_database())');manifest['database_bytes']=q.fetchone()[0]
             q.execute("SELECT datlocprovider::text,datcollate,datctype,pg_encoding_to_char(encoding) FROM pg_database WHERE datname=current_database()")
             provider,collate,ctype,encoding=q.fetchone();manifest['database_locale']=dict(provider=provider,collate=collate,ctype=ctype,encoding=encoding)
@@ -177,7 +245,19 @@ print('independent backup directory ready')
 """
             remote(host,setup,destination,manifest['database_bytes']*3+required_bytes*2+64*1024**3)
             from scripts.library_recovery_security import capture
-            capture(q,snapshot,pg_environment(DATABASE_URL_SYNC),host,destination,stream)
+            capture(q,snapshot,pg_environment(DATABASE_URL_SYNC)|{'PGAPPNAME':APP},host,destination,stream)
+            emit('snapshot database dump')
+            with (tmp/'dump-errors.log').open('wb') as errors:
+                proc=subprocess.Popen(['/usr/lib/postgresql/18/bin/pg_dump','-Fc','--compress=zstd:1','--no-owner','--no-privileges','--no-publications','--no-subscriptions','--lock-wait-timeout=2s','--snapshot='+snapshot],env=pg_environment(DATABASE_URL_SYNC)|{'PGAPPNAME':APP},stdout=subprocess.PIPE,stderr=errors)
+                try:artifact=stream(host,destination/'database.dump',proc.stdout)
+                finally:
+                    if proc.poll() is None and sys.exc_info()[0] is not None:proc.terminate()
+                if proc.wait()!=0:
+                    failed_detail('pg_dump',(tmp/'dump-errors.log').read_bytes())
+                    raise ValueError('Snapshot pg_dump failed')
+            manifest['database_sha256']=artifact['sha256'];manifest['archive_bytes']=artifact['bytes']
+            side.commit();db.commit()   # the snapshot ends with the dump: no table lock and no old xmin from here on
+            status('media')
             emit('copy required filesystem media',files=len(pending),bytes=required_bytes)
             tar_command=shlex.join(['tar','-x','--no-same-owner','--no-same-permissions','-f','-','-C',str(destination/'media')])
             receiver=subprocess.Popen(['ssh','-o','BatchMode=yes',host,tar_command],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
@@ -210,27 +290,32 @@ print('independent backup directory ready')
                 commit=subprocess.check_output(['git','-C',str(path),'rev-parse',revision],text=True).strip();manifest['source_commits'][name]=commit
                 archive=tmp/(name+'.tar');subprocess.run(['git','-C',str(path),'archive','--format=tar','-o',str(archive),commit],check=True)
                 with archive.open('rb') as inp:manifest['artifacts'].append(stream(host,destination/archive.name,inp))
-            emit('snapshot database dump')
-            with (tmp/'dump-errors.log').open('wb') as errors:
-                proc=subprocess.Popen(['/usr/lib/postgresql/18/bin/pg_dump','-Fc','--compress=zstd:1','--no-owner','--no-privileges','--no-publications','--no-subscriptions','--lock-wait-timeout=2s','--snapshot='+snapshot],env=pg_environment(DATABASE_URL_SYNC),stdout=subprocess.PIPE,stderr=errors)
-                try:artifact=stream(host,destination/'database.dump',proc.stdout)
-                finally:
-                    if proc.poll() is None and sys.exc_info()[0] is not None:proc.terminate()
-                if proc.wait()!=0:raise ValueError('Snapshot pg_dump failed')
-            manifest['database_sha256']=artifact['sha256'];manifest['archive_bytes']=artifact['bytes']
         payload=json.dumps(manifest,indent=2).encode();stream(host,destination/'manifest.json',io.BytesIO(payload))
+        stream(host,destination/'manifest.summary.json',io.BytesIO(json.dumps(manifest_summary(manifest),indent=1).encode()))
         if manifest.get('archived_originals_not_copied'):
             archived_refs.seek(0);stream(host,destination/'archived-originals.tsv',archived_refs)
         verify=Path(__file__).with_name('library_recovery_verify.py')
         with verify.open('rb') as inp:stream(host,destination/'verify.py',inp)
+        with db.cursor() as holder:holder.execute('SELECT pg_advisory_unlock_shared(%s)',(WRITER_LOCK_KEY,))
+        db.commit();status('verify')
     emit('independent library backup complete',archive_bytes=manifest['archive_bytes'],media_files=len(manifest['media']))
     # ssh の command は相手の home で走るので、相手側のパスは home からの相対で書く。
     command=shlex.join(['.local/share/kura-api/venv/bin/python','-u',str(destination/'verify.py'),'--backup',str(destination),'--scratch',str(scratch or Path('.cache/kura-probes'))])
     subprocess.run(['ssh','-o','BatchMode=yes',host,command],check=True)
+    status('done')
+    try:   # kura #460: the last success, apart from the running status; never fails the backup
+        import os as _os, sys as _sys
+        _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+        from backup_stamp import record
+        record('library-recovery', f"{manifest['archive_bytes']} bytes, {len(manifest['media'])} media files, verified")
+    except Exception as exc:  # noqa: BLE001
+        print(f'backup succeeded; its last-success stamp was not written: {exc}', file=_sys.stderr)
 
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--host',default='trainer');parser.add_argument('--destination',type=Path,required=True);a=parser.parse_args()
     from dotenv import dotenv_values
     os.environ.update({k:v for k,v in dotenv_values(str(Path.home()/'kura/api/env'),interpolate=False).items() if v is not None})
-    backup(a.host,a.destination)
+    try:backup(a.host,a.destination)
+    except BaseException:
+        status('failed');raise

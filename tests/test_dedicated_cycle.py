@@ -90,3 +90,26 @@ def test_second_dispatch_cannot_enter(tmp_path,monkeypatch):
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         with pytest.raises(p.ProtocolError,match='already running'):c.run(**args)
     assert calls==[]
+
+
+def test_a_precision_only_failure_still_scores_production(tmp_path, monkeypatch):
+    """2026-11-28 no_humans: primary passes it against the current tagger, but without production scores the worker
+    cycle left it at a dead end."""
+    args, calls = setup(tmp_path, monkeypatch, passed=True)
+    monkeypatch.setattr(c, 'FrozenImages', lambda *a: type('Images', (), {'doc': {'sha256': 'data'},
+                                                                           'includes_production': True})())
+    real = c.q.qualify
+    def qualify(snapshot, measurement, media, out, **kw):
+        doc = real(snapshot, measurement, media, str(out) + '.tmp', **kw)
+        body = {k: v for k, v in doc.items() if k != 'sha256'}
+        body.update(quality_floor={'passed': False, 'reasons': ['precision']}, state='rejected')
+        return p.write_once(out, body)
+    monkeypatch.setattr(c.q, 'qualify', qualify)
+    def score(snapshot, result, media, out, **kw):
+        calls.append('production'); r = p.read_verified(result); s = p.read_verified(snapshot)
+        return p.write_once(out, {'schema': 'dedicated-production-scores/1', 'snapshot_sha256': s['sha256'],
+                                  'dataset_sha256': 'data', 'measurement_sha256': r['sha256'],
+                                  'model_sha256': r['bundle_sha256'], 'threshold': r['threshold']})
+    monkeypatch.setattr(c.q, 'score_production', score)
+    result = c.run(**args)
+    assert result['state'] == 'rejected' and 'production' in calls and result['production_scores_sha256']

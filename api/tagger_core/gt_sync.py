@@ -41,6 +41,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from sqlalchemy import text
 
+from api.tagger_core.tag_origin import teaches
+
 from api.db.session import async_session
 from api.tagger_core import gt_lock
 from api.tagger_core.post_exclusion import not_excluded
@@ -57,6 +59,16 @@ async def _sync_global_negatives(db) -> int:
     return (await db.execute(
         text("SELECT tagger_governed_sync_neg_gt_from_pins()")
     )).scalar_one()
+
+
+async def _sync_age_answers(db) -> dict | None:
+    """#342 step 4 (docs/notes/age-answer-gt.md): the owner's age answers as GT for the age tags, through the governed
+    function scripts/sql/age_answer_gt.sql creates (the owner runs it once). None until it exists."""
+    exists = (await db.execute(text(
+        "SELECT to_regprocedure('public.tagger_governed_sync_gt_from_age_answers()') IS NOT NULL"))).scalar()
+    if not exists:
+        return None
+    return (await db.execute(text("SELECT tagger_governed_sync_gt_from_age_answers()"))).scalar_one()
 
 
 async def _sync_global_positives(db) -> int:
@@ -265,7 +277,9 @@ async def _sync_implicit_review(db, tag: str, pool_id: int) -> tuple[int, int]:
         return 0, 0  # tag doesn't exist as a real tag yet -- nothing to check current state against
 
     rows = (await db.execute(text(
-        "SELECT pp.post_id, (pt.tag_id IS NOT NULL) AS has_tag "
+        "SELECT pp.post_id, (pt.tag_id IS NOT NULL AND " + teaches("pt") + ") AS has_tag, "
+        # #584: a source's declaration is neither a positive nor, by its presence, a negative — no verdict
+        "       (pt.tag_id IS NOT NULL AND NOT " + teaches("pt") + ") AS declared_only "
         "FROM pool_post pp "
         # Same exclusion as the correction path: a near_dup/exact_dup copy shares
         # its twin's pixels, so deriving an implicit verdict from it counts one
@@ -282,6 +296,8 @@ async def _sync_implicit_review(db, tag: str, pool_id: int) -> tuple[int, int]:
 
     pos = neg = 0
     for r in rows:
+        if r.declared_only:
+            continue
         verdict = "positive" if r.has_tag else "negative"
         if verdict == "positive":
             pos += 1
@@ -318,10 +334,11 @@ async def run_sync() -> dict:
             neg_synced = await _sync_global_negatives(db)
             pos_synced = await _sync_global_positives(db)
             pos_synced += await _sync_reviewed_locked_positives(db)
+            age_synced = await _sync_age_answers(db)
             flagged = await _detect_global_candidates(db, cfg["min_gt_labels"])
             await db.commit()
             summary["_global"] = {"negatives_synced": neg_synced, "positives_synced": pos_synced,
-                                  "candidates_flagged": flagged}
+                                  "candidates_flagged": flagged, "age_answers": age_synced}
             print(f"[gt_sync] global: {neg_synced} negative GT from deletions, "
                   f"{pos_synced} positive GT from present pins, "
                   f"{len(flagged)} over-detection candidate(s) flagged: {flagged}")

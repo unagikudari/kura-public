@@ -34,6 +34,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
+from api.db.appname import server_settings  # noqa: E402  (kura #437)
 
 import asyncpg  # noqa: E402
 
@@ -121,7 +122,7 @@ async def main():
     images_dir.mkdir(parents=True, exist_ok=True)
 
     dsn = config.DATABASE_URL_SYNC.replace("postgresql://", "postgresql://", 1)
-    conn = await asyncpg.connect(dsn)
+    conn = await asyncpg.connect(dsn, server_settings=server_settings())
 
     # ── 1. censor_annotation (live) ──────────────────────────────────────
     ann_rows = await conn.fetch(

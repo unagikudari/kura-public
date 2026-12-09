@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ViewportLock from '#lib/components/ViewportLock.svelte';
   import { gridScope, clientGridSettings, saveClientGridSettings } from '#lib/gridSettings.ts';
   import { mangaNear } from '#lib/mangaPrefetch.ts';
   import MangaImage from '#lib/components/MangaImage.svelte';
@@ -26,6 +27,8 @@
   import type { PageData } from './$types';
   import { t } from '#lib/i18n/index.ts';
   import { repaintOnResume } from '#lib/repaintOnResume.ts';
+  import Corners from '#lib/layout/Corners.svelte';
+  import Row from '#lib/layout/Row.svelte';
 
   const m = t();
   const pm = m.pages.post;
@@ -240,7 +243,7 @@
     const epoch = stripEpoch;
     try {
       const d = await fetchPosts(query, postsOffset + posts.length, LOAD_SIZE,
-                                 fetch, undefined, gridSort || null, gridDir || undefined);
+                                 fetch, undefined, gridSort || null, gridDir || undefined, data.candidates ?? true);
       if (epoch !== stripEpoch) { failed = false; return; }
       await mutatePostsKeepingFocus(() => {
         posts = [...posts, ...d.results];
@@ -264,7 +267,7 @@
       const prevOff = Math.max(0, postsOffset - LOAD_SIZE);
       const count = postsOffset - prevOff;
       const d = await fetchPosts(query, prevOff, count,
-                                 fetch, undefined, gridSort || null, gridDir || undefined);
+                                 fetch, undefined, gridSort || null, gridDir || undefined, data.candidates ?? true);
       if (epoch !== stripEpoch) { failed = false; return; }
       await mutatePostsKeepingFocus(() => {
         posts = [...d.results, ...posts];
@@ -986,6 +989,8 @@
   // input takeover, deferred positioning, wheel motion and desktop dragging.
 </script>
 
+<ViewportLock />
+
 <svelte:head>
   <title>#{post.id}</title>
   {#if post.type !== 'video' && !post.mimeType?.startsWith('video/') && post.type !== 'document' && post.mimeType !== 'application/pdf'}
@@ -1155,11 +1160,12 @@
           <div class="pdf-card">
             <img class="pdf-thumb" src={mediaUrl(p.thumbnailUrl)} alt="" draggable="false" loading={isNearFocus ? 'eager' : 'lazy'} />
             <div class="pdf-overlay">
-              <span class="pdf-meta">
-                PDF
+              <span class="pdf-meta" data-original-problem={p.originalProblem || undefined}
+                title={p.originalProblem === 'encrypted' ? pm.pdfLockedHint : undefined}>
+                {p.originalProblem === 'encrypted' ? pm.pdfLocked : 'PDF'}
                 {#if p.fileSize}{pm.pdfSize((p.fileSize / 1024 / 1024).toFixed(1))}{/if}
               </span>
-              <a class="pdf-open" href={mediaUrl(p.contentUrl)} target="_blank" rel="noopener">Open</a>
+              <a class="pdf-open" href={mediaUrl(p.originalUrl || p.contentUrl)} target="_blank" rel="noopener">Open</a>
             </div>
           </div>
         {:else}
@@ -1178,40 +1184,44 @@
             onUpdated={(np) => { posts = posts.map(pp => pp.id === np.id ? np : pp); }} />
           </IdleMount>
         {/if}
-        <span class="ov-id">#{p.id}</span>
-        {#if vOn}
-          {#if vAdd}<span class="v-mark v-add" title={pm.markAdd}>＋</span>
-          {:else if vRem}<span class="v-mark v-rem" title={pm.markRemove}>−</span>
-          {:else if vHas}<span class="v-mark v-dot" title={pm.markHas}>●</span>{/if}
-        {/if}
-        {#if reconFor(p)}
-          <span class="ov-recon" class:on={showRecon} title={showRecon ? pm.reconShownTitle : pm.reconAvailTitle}>
-            {showRecon ? pm.reconBadge : 'AI'}
-          </span>
-        {/if}
-        {#if censorStatus[p.id] || isCensoredByTag(p)}
-          {@const cs = censorStatus[p.id]}
-          {@const n = cs?.annotationCount ?? 0}
-          {#if n > 0 || isCensoredByTag(p)}
-            <span class="ov-cz" title={pm.censoredTitle}>&#128162;{n > 0 ? n : ''}</span>
-          {/if}
-        {/if}
-        <button class="ov-fav" class:active={p.ownFavorite}
-          onclick={(e) => { e.stopPropagation(); handleToggleFav(p); }}>&#9733;</button>
-        <a class="ov-annot" href={`/post/${p.id}/censor`}
-          onclick={(e) => e.stopPropagation()}
-          title={pm.annotateTitle}>&#9998;</a>
-        {#if p.pools?.length}
-          <div class="ov-pools">
-            {#each p.pools as pool}
+        <Corners inset=".375rem">
+          {#snippet tl()}
+            <Row gap=".375rem">
+              <a class="ov-annot" href={`/post/${p.id}/censor`}
+                onclick={(e) => e.stopPropagation()}
+                title={pm.annotateTitle}>&#9998;</a>
+              <span class="ov-id">#{p.id}</span>
+              {#if vOn}
+                {#if vAdd}<span class="v-mark v-add" title={pm.markAdd}>＋</span>
+                {:else if vRem}<span class="v-mark v-rem" title={pm.markRemove}>−</span>
+                {:else if vHas}<span class="v-mark v-dot" title={pm.markHas}>●</span>{/if}
+              {/if}
+            </Row>
+            {#if censorStatus[p.id] || isCensoredByTag(p)}
+              {@const cs = censorStatus[p.id]}
+              {@const n = cs?.annotationCount ?? 0}
+              {#if n > 0 || isCensoredByTag(p)}
+                <span class="ov-cz" title={pm.censoredTitle}>&#128162;{n > 0 ? n : ''}</span>
+              {/if}
+            {/if}
+          {/snippet}
+          {#snippet tr()}
+            <button class="ov-fav" class:active={p.ownFavorite}
+              onclick={(e) => { e.stopPropagation(); handleToggleFav(p); }}>&#9733;</button>
+            {#if reconFor(p)}
+              <span class="ov-recon" class:on={showRecon} title={showRecon ? pm.reconShownTitle : pm.reconAvailTitle}>
+                {showRecon ? pm.reconBadge : 'AI'}
+              </span>
+            {/if}
+            {#each p.pools ?? [] as pool}
               <a class="ov-pool" href={`/?q=pool:${pool.id}`}
                 onclick={(e) => e.stopPropagation()}
                 title={pm.openPool(pool.names[0] ? poolDisplayName(pool.names[0]) : `#${pool.id}`, pool.postCount)}>
                 <span class="ov-pool-k">pool</span>{pool.names[0] ? poolDisplayName(pool.names[0]) : `#${pool.id}`}
               </a>
             {/each}
-          </div>
-        {/if}
+          {/snippet}
+        </Corners>
         {#if isVideo}
           <div class="video-actions">
             <button class="va-thumb"
@@ -1252,8 +1262,7 @@
 {/if}
 
 <style>
-  :global(html) { max-width: 100%; overflow: hidden; }
-  :global(body) { margin: 0; overflow: hidden; background: #000; color: var(--text); font-size: 14px; }
+  :global(body) { margin: 0; background: #000; color: var(--text); font-size: 14px; }
   .viewer { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; background: #000; }
 
   .sub-bar {
@@ -1283,7 +1292,7 @@
   /* ── Vertical (default) ── */
   /* 検証オーバーレイ(絶対配置)のアンカー。stream 自身は従来どおり
      このラッパー内で全域スクロールする。 */
-  .manga-identities { position: absolute; top: 32px; left: max(8px, env(safe-area-inset-left)); width: min(340px, calc(45% - 16px)); z-index: 4; }
+  .manga-identities { position: absolute; top: 32px; left: max(8px, env(safe-area-inset-left)); width: min(21.25rem, calc(45% - 1rem)); z-index: 4; }
   .stream-wrap {
     flex: 1; min-height: 0; position: relative;
     display: flex; flex-direction: column;
@@ -1295,7 +1304,7 @@
        (1ページ目で左スライド→履歴 back になる問題、user 報告 2026-07-19) */
     overscroll-behavior: none;
   }
-  .stream::-webkit-scrollbar { width: 3px; }
+  .stream::-webkit-scrollbar { width: .1875rem; }
   .stream::-webkit-scrollbar-thumb { background: #333; }
 
   .sentinel { height: 1px; flex-shrink: 0; }
@@ -1451,8 +1460,7 @@
   }
   .item img.v-selectable { cursor: crosshair; }
   .v-mark {
-    position: absolute; top: 6px; left: 80px; z-index: 4;
-    width: 24px; height: 24px; border-radius: 50%;
+    width: 1.5rem; height: 24px; border-radius: 50%;
     display: flex; align-items: center; justify-content: center;
     font-size: 0.9rem; font-weight: bold; line-height: 1;
     color: #fff; pointer-events: none;
@@ -1464,21 +1472,18 @@
   /* タグ一括編集バーのスタイルは #lib/components/BulkTagBar.svelte (variant=manga) へ移動 */
 
   .ov-id {
-    position: absolute; top: 6px; left: 44px;
     font-size: 0.62rem; color: rgba(255,255,255,0.25);
     text-shadow: 0 0 4px rgba(0,0,0,0.8);
-    pointer-events: none; z-index: 2;
+    pointer-events: none;
   }
   .ov-cz {
-    position: absolute; top: 34px; left: 8px;
     font-size: 0.72rem; font-weight: 700; padding: 1px 7px; border-radius: 9px;
-    background: rgba(0,0,0,0.62); z-index: 3; pointer-events: none; line-height: 1.5;
+    background: rgba(0,0,0,0.62); pointer-events: none; line-height: 1.5;
     color: #ff5b6b;   /* censored = unwelcome (matches the grid badge) */
   }
   .ov-recon {
-    position: absolute; top: 34px; right: 8px;
     font-size: 0.66rem; font-weight: 700; padding: 1px 7px; border-radius: 9px;
-    background: rgba(0,0,0,0.62); z-index: 3; pointer-events: none; line-height: 1.5;
+    background: rgba(0,0,0,0.62); pointer-events: none; line-height: 1.5;
     color: #8ab4ff;   /* AI reconstruction available */
   }
   .ov-recon.on { color: #3ad07a; background: rgba(10,40,20,0.72); }  /* showing reconstruction */
@@ -1486,39 +1491,30 @@
   .recon-bar:hover { background: #1a2440; color: #aaccff; }
   .recon-bar.on { color: #3ad07a; border-color: #264; background: rgba(10,40,20,0.4); }
   .ov-fav {
-    position: absolute; top: 6px; right: 8px;
     background: none; border: none; cursor: pointer;
     font-size: 1.4rem; color: rgba(255,255,255,0.25);
-    text-shadow: 0 0 6px rgba(0,0,0,0.9);
-    z-index: 3; padding: 0; line-height: 1;
+    text-shadow: 0 0 6px rgba(0,0,0,0.9); padding: 0; line-height: 1;
     transition: color 0.15s, transform 0.15s;
   }
   .ov-fav:hover { color: rgba(245,197,24,0.7); transform: scale(1.15); }
   .ov-fav.active { color: #f5c518; text-shadow: 0 0 8px rgba(245,197,24,0.4); }
   .ov-annot {
-    position: absolute; top: 4px; left: 6px;
     text-decoration: none; cursor: pointer;
     font-size: 1.2rem; color: rgba(255,255,255,0.55);
     background: rgba(0,0,0,0.4); border-radius: 6px; padding: 0 6px;
-    text-shadow: 0 0 6px rgba(0,0,0,0.9);
-    z-index: 4; line-height: 1.35;
+    text-shadow: 0 0 6px rgba(0,0,0,0.9); line-height: 1.35;
     transition: color 0.15s, transform 0.15s;
   }
   .ov-annot:hover { color: rgba(232,67,147,0.95); transform: scale(1.12); }
 
   /* Pool membership links, stacked just under the favorite star (top-right).
      A post can be in multiple pools (many-to-many), so this is a column. */
-  .ov-pools {
-    position: absolute; top: 32px; right: 8px;
-    display: flex; flex-direction: column; align-items: flex-end; gap: 3px;
-    z-index: 3; max-width: 55%;
-  }
   .ov-pool {
     font-size: 0.66rem; line-height: 1.2;
     color: rgba(255,255,255,0.55); text-decoration: none;
     background: rgba(0,0,0,0.45); border: 1px solid rgba(255,255,255,0.12);
     border-radius: 4px; padding: 1px 6px;
-    max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    max-width: min(14rem, 45vw); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     text-shadow: 0 0 4px rgba(0,0,0,0.9);
     transition: color 0.15s, border-color 0.15s, background 0.15s;
   }
@@ -1538,7 +1534,7 @@
     position: fixed; z-index: 51;
     background: #1a1a1a; border: 1px solid #444; border-radius: 4px;
     box-shadow: 0 4px 16px rgba(0,0,0,0.6);
-    padding: 4px 0; min-width: 200px;
+    padding: 4px 0; min-width: 12.5rem;
   }
   .ctx-item {
     width: 100%; text-align: left;
@@ -1580,12 +1576,12 @@
 
   .tei { display: inline-flex; align-items: center; gap: 3px; position: relative; flex-shrink: 0; }
   .ti {
-    width: 60px; background: rgba(10,10,10,0.6); backdrop-filter: blur(4px);
+    width: 3.75rem; background: rgba(10,10,10,0.6); backdrop-filter: blur(4px);
     border: 1px solid rgba(60,60,60,0.4); color: #ddd;
     padding: 0 var(--control-padding-x); border-radius: var(--control-radius); font-size: 16px; outline: none; min-height: var(--control-height); box-sizing: border-box; }
-  .ti:focus { border-color: #557; width: 120px; }
+  .ti:focus { border-color: #557; width: 7.5rem; }
   .ts {
-    position: absolute; bottom: 100%; left: 0; width: 200px;
+    position: absolute; bottom: 100%; left: 0; width: 12.5rem;
     background: #222; border: 1px solid #444; border-radius: 3px;
     max-height: 180px; overflow-y: auto; z-index: 20; display: flex; flex-direction: column;
   }
@@ -1602,10 +1598,10 @@
   .sm { font-size: 0.6rem; color: #7a7; }
   .sm.err { color: #f77; }
 
-  @media (max-width: 650px) {
+  @media (max-width: 40.625em) {
     .tc { font-size: var(--control-font); min-height: var(--control-compact-height); box-sizing: border-box; padding: 0 var(--control-padding-x); border-radius: var(--control-radius); }
-    .ti { font-size: 16px; width: 50px; min-height: var(--control-height); box-sizing: border-box; padding: 0 var(--control-padding-x); border-radius: var(--control-radius); }
-    .ti:focus { width: 100px; }
+    .ti { font-size: 16px; width: 3.125rem; min-height: var(--control-height); box-sizing: border-box; padding: 0 var(--control-padding-x); border-radius: var(--control-radius); }
+    .ti:focus { width: 6.25rem; }
     .sub-bar { font-size: var(--control-font); gap: var(--control-gap); padding: 0 var(--control-padding-x); }
   }
 

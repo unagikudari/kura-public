@@ -1,6 +1,9 @@
 import io
 
 import pytest
+import pytest  # noqa: E402
+pytest.importorskip("torch")  # the tagger venv's inference runtime, absent from the API venv
+pytest.importorskip("torchvision")  # the tagger venv's inference runtime, absent from the API venv
 import torch
 from PIL import Image
 from torchvision import transforms as T

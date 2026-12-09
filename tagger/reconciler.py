@@ -67,14 +67,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from sqlalchemy import text
 
 from tagger.label_identity import (
-    label_identity, labels_changed, read_label_rows, registration_label_identity,
+    label_identity, labels_changed, read_label_rows, read_label_rows_many, registration_label_identity,
 )
 
 from api.db.session import async_session
 from api.tagger_core.transitions import (
     DB_HOLD_REASON_CLASSES,
-    GT_GROWTH_RELEASABLE,
     classify_registration_floor_failure,
+    gt_releasable,
+    released as hold_released,
 )
 from api.tagger_core.config import QUARANTINE_TAGS, is_non_trainable, load_config
 from api.tagger_core.transitions import TransitionError, acquire_lease, record_lifecycle_event, release_lease
@@ -88,7 +89,6 @@ MAX_REOPENS_PER_RUN = 8
 # tag (dispatch vs hold + why), written atomically each run. The dashboard reads
 # it to show the true automation disposition instead of re-deriving the gate (no
 # drift) -- same single-source-of-truth pattern as tagger/reap_authorized.json.
-DISPOSITION_PATH = Path(__file__).resolve().parent / "reconciler_disposition.json"
 # min_gt_labels: below this (positive+negative) total, don't dispatch at
 # all -- matches trainer's own refusal reasoning for chastity_cage (task
 # c53b31bc): a training request with too little labeled data is exactly
@@ -97,6 +97,15 @@ DISPOSITION_PATH = Path(__file__).resolve().parent / "reconciler_disposition.jso
 # decline. Dashboard-editable via tagger_config (migration 0098, tagger/
 # config.py) -- was a hardcoded constant here, moved per user directive
 # 2026-07-20 (マジックナンバーにせず...).
+
+
+def priority_first(by_tag: dict, priority: list[str]) -> dict:
+    """The owner's priority tags (tagger/learn.py read_priority) are visited first, in that
+    order; the rest keep their order. 2026-11-29: smegma (owner 「タガーで直せ」) waited behind
+    alphabetical candidates for each freed backlog slot. Since 12-06 a priority tag is also
+    not held back by the backlog ceiling (the owner's direct measurement first); every other gate still applies."""
+    rank = {tag: i for i, tag in enumerate(priority)}
+    return dict(sorted(by_tag.items(), key=lambda kv: rank.get(kv[0], len(rank))))
 
 
 async def _open_candidates_by_tag(db) -> dict[str, list[dict]]:
@@ -166,6 +175,46 @@ async def _has_approved_patch(db, tag: str) -> bool:
     return row is not None
 
 
+def regrouped(tag, latest) -> bool:
+    """The latest attempt was held as whole_group_split_unavailable under an older grouping policy than this
+    release's (kuralead 2026-12-02, option A: groups are works, not authors): measuring again can now split it, so
+    neither the growth gates nor the wait for group answers hold it. Reads only the policy string of the snapshot."""
+    if latest is None or "whole_group_split_unavailable" not in (latest.get("rejected_reason") or ""):
+        return False
+    import mmap, re
+    from api.tagger_core.learning_artifacts import job_root
+    from tagger.dedicated_protocol import POLICY
+    path = job_root(tag, latest["lifecycle_event_id"]) / "snapshot.json"
+    try:
+        with open(path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as m:
+            at = m.find(b'"grouping_policy"')
+            found = re.match(rb'"grouping_policy":\s*"([^"]+)"', m[at:at + 300]) if at >= 0 else None
+    except (OSError, ValueError):
+        return False
+    return found is not None and found.group(1).decode() != POLICY
+
+
+async def awaiting_group_answers(db, tag, latest) -> bool:
+    """The latest attempt was held as whole_group_split_unavailable and none of the image groups it asked about
+    (review-groups.json, written unjudged by remote_learning) has a human label yet: measuring again changes nothing."""
+    if latest is None or "whole_group_split_unavailable" not in (latest.get("rejected_reason") or ""):
+        return False
+    if regrouped(tag, latest):
+        return False          # the groups themselves changed: measure again
+    from api.tagger_core.learning_artifacts import ProtocolError, job_root, read_verified
+    try:
+        index = read_verified(job_root(tag, latest["lifecycle_event_id"]) / "review-groups.json", "tagger-review-groups/1")
+    except (OSError, ValueError, ProtocolError):
+        return False          # nothing to wait on that we can read: measure as before
+    posts = [int(pid) for group in index.get("groups", []) for pid in group]
+    if not posts or index.get("tag") != tag:
+        return False
+    labelled = (await db.execute(text(
+        "SELECT 1 FROM tagger_gt_label WHERE tag_id = tagger_tag_id_of(:tag) AND derived_from = 'human_correction'"
+        " AND verdict IN ('positive','negative') AND post_id = ANY(:ids) LIMIT 1"), {"tag": tag, "ids": posts})).first()
+    return labelled is None
+
+
 async def _last_registration_positive(db, tag: str) -> int | None:
     """Positive-GT count recorded on the tag's most recent registration_request
     (any status -- approved, rejected, whatever), or None if it has never had
@@ -233,7 +282,7 @@ async def _last_registration_hold(db, tag: str, config: dict) -> tuple[str, dict
     if not row or row["status"] != "rejected":
         return None
     reason_class = _hold_class_from_registration(
-        row["review_class"], row["metrics"], config)
+        row["review_class"], row["metrics"], config, reason=row["rejected_reason"])
     # None => not a hold (not_needed / owner_decision / floor cleared / RESUBMIT).
     # Membership test (not `!= RESUBMIT`) so an unmappable value can never
     # reach migration 0110's hold_reason_class CHECK.
@@ -242,7 +291,57 @@ async def _last_registration_hold(db, tag: str, config: dict) -> tuple[str, dict
     return reason_class, dict(row)
 
 
-def _hold_class_from_registration(review_class: str | None, metrics, config):
+def precision_limited(reason, metrics) -> bool:
+    """The rejection says the head cannot reach the precision floor in production (owner 2026-12-02
+    「タグは空振りより誤検知のほうが罪が大きい」): the production pre-estimate (1.427.0), the catalog-prevalence
+    operating point (deploy_precision, 1.428.2) or the serving floor's precision. That is the same estimate the
+    owner asked to apply before measuring (kuralead 2026-12-03): with nearly the same labels the next head lands
+    in the same place, so it is measured again only after GT really grows (_gt_grew), not on any label change.
+    Since 2026-11-20, 200 measurements followed such a rejection and all 200 were rejected; 189 had unchanged
+    labels or less than +20 positives / +50 negatives."""
+    if (reason or "").startswith("production_precision_estimate_below_floor"):
+        return True
+    floor = ((metrics or {}).get("serving_qualification") or {}).get("quality_floor") or {}
+    # the extrapolated deploy precision is no longer a gate (owner 12-06 「Measure directly」, docs/notes/direct-promotion-
+    # precision.md): a rejection for it alone is measured again, the production review then decides
+    return floor.get("passed") is False and "precision" in (floor.get("reasons") or [])
+
+
+DISPOSITION_EXPORT = Path(__file__).resolve().parent / "reconciler_disposition.json"
+
+
+def export_disposition(disp: dict, path: Path = DISPOSITION_EXPORT) -> None:
+    """tagger_candidate_state's decisions of this tick as a file (written atomically); the table is the record."""
+    import datetime as _dt
+    import tempfile
+    doc = {"schema": "kura-reconciler-disposition-export/1",
+           "note": "an export of tagger_candidate_state (0266); the table is the record, this file is not read by Kura",
+           "generated_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"), "tags": disp}
+    fd, tmp = tempfile.mkstemp(prefix=".reconciler_disposition-", dir=path.parent)
+    with os.fdopen(fd, "w") as out:
+        json.dump(doc, out, ensure_ascii=False, sort_keys=True, default=str)
+    os.replace(tmp, path)
+
+
+def rejected_by_retired_gate(metrics) -> bool:
+    """The serving floor failed only on gates that no longer gate (deploy_precision, 12-06), or on recall alone at a
+    threshold the retired rule chose (the operating point at catalog prevalence; the lead 12-07, #62 — a registration
+    from before 'operating_rule' was recorded): the same labels do not give the same verdict any more, so 'no growth
+    since the rejection' is no reason to wait. Once measured again the registration records its rule, so this is once."""
+    floor = ((metrics or {}).get("serving_qualification") or {}).get("quality_floor") or {}
+    if floor.get("passed") is not False or not floor.get("reasons"):
+        return False
+    if not _gate_reasons(floor):
+        return True
+    return _gate_reasons(floor) == ["recall"] and "operating_rule" not in (metrics or {})
+
+
+def _gate_reasons(floor) -> list[str]:
+    """The floor's reasons that still gate a candidate (deploy_precision no longer does, 12-06)."""
+    return [r for r in (floor.get("reasons") or []) if r != "deploy_precision"]
+
+
+def _hold_class_from_registration(review_class: str | None, metrics, config, *, reason=None):
     """rejected な直近 registration から hold class を導く (#55: 0154 の
     review_class が第一ソース)。
 
@@ -264,6 +363,19 @@ def _hold_class_from_registration(review_class: str | None, metrics, config):
         return "insufficient_gt"
     if review_class in ("not_needed", "owner_decision"):
         return None
+    if precision_limited(reason, metrics):
+        return "insufficient_gt"
+    # A dedicated head's floor lives in metrics.serving_qualification.quality_floor (no metrics["val"]),
+    # so the legacy classifier answered RESUBMIT and the tag was re-measured on the same GT every tick:
+    # testicle_sucking 24 times between 2026-12-02 20:19 and 12-03 04:00, all rejected with
+    # deploy_precision on one label set. Same labels give the same number, so it is held until GT grows.
+    floor = ((metrics or {}).get("serving_qualification") or {}).get("quality_floor") or {}
+    if review_class == "floor_rejected" and floor.get("passed") is False and rejected_by_retired_gate(metrics):
+        return None          # decided by a retired rule: measure again (the lead 12-06 / 12-07)
+    if review_class == "floor_rejected" and floor.get("passed") is False and _gate_reasons(floor):
+        return "insufficient_gt"
+    if review_class == "floor_rejected" and floor.get("passed") is False:
+        return None          # rejected for the extrapolated deploy precision alone: measure again (owner 12-06)
     return classify_registration_floor_failure(metrics, config)
 
 
@@ -271,7 +383,7 @@ async def _release_held(db, min_pos: int, min_neg: int) -> list[str]:
     """Auto-release held candidates whose GT has GROWN since the hold, for the
     hold classes where growth is actually new signal (plan rev2 §held release
     trigger (a) + F3 "release はクラスから導出(OR手書きしない)" -- the releasable
-    set is the declared GT_GROWTH_RELEASABLE, not a hand-written class literal).
+    set is tagger_hold_rule (0265), not a hand-written class literal).
 
     This used to read `hold_reason_class='prevalence_ceiling'` only. That was
     wrong in both directions once the hold predicate above started firing:
@@ -285,10 +397,12 @@ async def _release_held(db, min_pos: int, min_neg: int) -> list[str]:
     A known label identity also detects swaps and retractions. Older holds
     without an identity use the count-growth rule. Human release and dismissal
     use a separate governed path."""
+    rules = await gt_releasable(db)
     rows = (await db.execute(text(
-        "SELECT tag, hold_evidence FROM tagger_head_candidate "
+        "SELECT tag, hold_evidence, hold_reason_class FROM tagger_head_candidate "
         "WHERE status='held' AND hold_reason_class = ANY(:classes)"
-    ), {"classes": sorted(GT_GROWTH_RELEASABLE)})).mappings().all()
+    ), {"classes": sorted(rules)})).mappings().all()
+    await _prefetch_gt(db, [r["tag"] for r in rows])
     released, release_noop = [], []
     for r in rows:
         hist = ((r["hold_evidence"] or {}).get("history") or [])
@@ -297,8 +411,15 @@ async def _release_held(db, min_pos: int, min_neg: int) -> list[str]:
         base = hist[-1]  # most recent hold measurement
         base_pos, base_neg = int(base.get("gt_pos") or 0), int(base.get("gt_neg") or 0)
         gt_pos, gt_neg, gt_sha = await _gt_state(db, r["tag"])
-        if (labels_changed(base.get("label_sha256"), gt_sha)
-                or _gt_grew(base_pos, base_neg, gt_pos, gt_neg, min_pos, min_neg)):
+        latest = (await db.execute(text(
+            "SELECT rejected_reason, lifecycle_event_id, metrics FROM tagger_registration_request "
+            "WHERE tag = :tag ORDER BY requested_at DESC, id DESC LIMIT 1"), {"tag": r["tag"]})).mappings().one_or_none()
+        limited = latest is not None and precision_limited(latest["rejected_reason"], latest["metrics"])
+        if hold_released(rules[r["hold_reason_class"]],
+                    label_set_changed=lambda: labels_changed(base.get("label_sha256"), gt_sha),
+                    precision_limited=limited,
+                    gt_grew=lambda: _gt_grew(base_pos, base_neg, gt_pos, gt_neg, min_pos, min_neg),
+                    regrouped=lambda: regrouped(r["tag"], latest)):
             # Both governed fns RETURN the UPDATE's row count (0110/0111,
             # GET DIAGNOSTICS ... ROW_COUNT). Discarding it lets a no-op report as
             # success: each fn's UPDATE is scoped by status, so a row that moved
@@ -383,9 +504,78 @@ def _set_grew(base_pos: int, base_neg: int, now_pos: int, now_neg: int) -> bool:
     return (now_pos + now_neg) > (base_pos + base_neg)
 
 
+_GT_ROWS: dict[str, list] = {}
+_GT_WANTED: set[str] = set()
+_GT_KEPT: dict[str, tuple[int, int, int]] = {}      # tag -> (positive, negative, label_hash) from tagger_gt_tag_state
+_GT_IDENTITY: dict[str, list] = {}                  # tag -> [label_hash, sha256] remembered across passes
+
+
+def identity_path() -> Path:
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "kura-tagger" / "gt-identity.json"
+
+
+def _load_identities() -> dict[str, list]:
+    try:
+        return json.loads(identity_path().read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_identities() -> None:
+    path = identity_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(_GT_IDENTITY, sort_keys=True))
+        tmp.replace(path)
+    except OSError:
+        pass   # a lost memory only costs the next pass a read
+
+
+KEPT_STATE = """
+SELECT n.name, s.positive, s.negative, s.label_hash
+FROM tagger_gt_tag_state s JOIN tag_name n ON n.tag_id = s.tag_id AND n.ord = 0
+WHERE n.name = ANY(:tags)"""
+
+
+async def _prefetch_gt(db, tags) -> None:
+    """Note every tag this pass will look at, and read their kept counts in one statement (#283: tagger_gt_tag_state,
+    kept by gt_sync's triggers and recounted daily — 6.1 s × 53 a day of reading every label is gone)."""
+    _GT_WANTED.update(tags)
+    want = [t for t in tags if t not in _GT_KEPT]
+    # a database without 0259's table (an older or partial schema) reads every label, as before
+    if want and db is not None and (await db.execute(text("SELECT to_regclass('public.tagger_gt_tag_state') IS NOT NULL"))).scalar():
+        for name, pos, neg, label_hash in (await db.execute(text(KEPT_STATE), {"tags": want})).all():
+            _GT_KEPT[name] = (int(pos), int(neg), int(label_hash))
+    if not _GT_IDENTITY:
+        _GT_IDENTITY.update(_load_identities())
+
+
 async def _gt_state(db, tag: str) -> tuple[int, int, str]:
-    """Read counts and label identity from the same database statement."""
-    rows = await read_label_rows(db, tag)
+    """Counts and label identity (the sha256 of the label rows a registration records). The counts are the kept ones;
+    the identity is remembered with the label_hash it was computed under and read again only when that hash moved —
+    any label added, removed or flipped moves it — so the meaning is the rows' identity, as before (the lead 12-07)."""
+    kept = _GT_KEPT.get(tag)
+    if kept is not None:
+        pos, neg, label_hash = kept
+        remembered = _GT_IDENTITY.get(tag)
+        if remembered and remembered[0] == label_hash:
+            return pos, neg, remembered[1]
+        stale = [t for t in _GT_WANTED if t in _GT_KEPT and (_GT_IDENTITY.get(t) or [None])[0] != _GT_KEPT[t][2]
+                 and t not in _GT_ROWS]
+        if tag not in _GT_ROWS:
+            _GT_ROWS.update(await read_label_rows_many(db, set(stale) | {tag}))
+        rows = _GT_ROWS.get(tag, [])
+        sha = label_identity(rows)
+        for t in stale:
+            if t in _GT_ROWS and t in _GT_KEPT:
+                _GT_IDENTITY[t] = [_GT_KEPT[t][2], label_identity(_GT_ROWS[t])]
+        _GT_IDENTITY[tag] = [label_hash, sha]
+        _save_identities()
+        return pos, neg, sha
+    if tag not in _GT_ROWS and tag in _GT_WANTED:
+        _GT_ROWS.update(await read_label_rows_many(db, _GT_WANTED - set(_GT_ROWS) - set(_GT_KEPT)))
+    rows = _GT_ROWS[tag] if tag in _GT_ROWS else await read_label_rows(db, tag)
     positive = sum(verdict == "positive" for _, verdict, _ in rows)
     negative = sum(verdict == "negative" for _, verdict, _ in rows)
     return positive, negative, label_identity(rows)
@@ -708,14 +898,17 @@ async def run_reconcile(*, preview_tag: str | None = None) -> dict:
     A caller must separately lease and recheck before an authorized transition.
     """
     dispatched, skipped, failed, already_approved, gt_insufficient = [], [], [], [], []
-    quarantined: list[str] = []  # output-discarded tags -- training would be inert
+    quarantined: list[str] = []  # quarantined tags trained as content heads (machine writes still refused)
     non_trainable: list[str] = []  # identity/meta tags -- not a visual concept (Step 5)
     held: list[str] = []  # auto-held this tick (plan rev2 §held)
     decision_skipped: list[str] = []  # standing disposition (issue #55 P1) gated these
     # Governed hold calls that matched 0 rows. Never empty-and-ignored: a hold that
     # changed nothing must not be reported as a hold (see the call site).
     hold_noop: list[tuple[str, str]] = []
-    disp: dict[str, dict] = {}  # per-tag decision snapshot -> reconciler_disposition.json
+    disp: dict[str, dict] = {}  # per-tag decisions -> tagger_candidate_state (0266)
+    _GT_ROWS.clear()   # one pass's labels, never the last pass's (#431)
+    _GT_WANTED.clear()
+    _GT_KEPT.clear()   # one pass's kept counts; the remembered identities outlive the pass
     async with async_session() as db:
         if preview_tag is not None:
             await db.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))
@@ -761,7 +954,10 @@ async def run_reconcile(*, preview_tag: str | None = None) -> dict:
             # (受入条件 3「満了後に出る」).
             expired_decisions, expiry_errors = await _expire_due_dispositions(db)
         decisions = await _current_dispositions(db)
-        by_tag = await _open_candidates_by_tag(db)
+        from tagger.learn import read_priority
+        priority = read_priority()
+        by_tag = priority_first(await _open_candidates_by_tag(db), priority)
+        await _prefetch_gt(db, list(by_tag))
         joint_tags = (
             JOINT_REVIEW_PAIR if any(tag in by_tag for tag in JOINT_REVIEW_PAIR)
             and await exclusive_relation(db, *JOINT_REVIEW_PAIR) else ()
@@ -808,20 +1004,20 @@ async def run_reconcile(*, preview_tag: str | None = None) -> dict:
                 non_trainable.append(tag)
                 continue
             if tag in QUARANTINE_TAGS:
-                # This tag's WD14 output is DISCARDED in production (config.py
-                # QUARANTINE_TAGS): infer.py pops it, nodec excludes it. A trained
-                # precision/veto head for it is structurally INERT -- it cannot
-                # change discarded output -- so dispatching training only burns a
-                # trainer turn to HOLD (measured 2026-07-23: condom_on_penis /
-                # mosaic_censoring HELD, bar_censor would fire at neg>=min_gt_negative).
-                # These slip the establish/floor gate via has_global_candidate +
-                # corpus_pos rescue; this is the one guard that was missing.
-                # Lifting a quarantine (removing the tag in config.py once a
-                # reliable head exists) re-admits it to the loop automatically.
-                disp[tag] = {"disposition": "hold", "reason": "quarantined_output_discarded",
-                             "gt": None}
+                # Quarantined (config.py QUARANTINE_TAGS / tag_quarantine): machine
+                # writes of this tag are refused at completion until the owner lifts
+                # the quarantine. Until 2026-12-01 this branch HELD training too, on
+                # the premise that a trained WD14 precision/veto head is inert on
+                # discarded output -- but the quarantine was to be lifted only once a
+                # reliable head existed, so no head could ever be made (circular;
+                # condom_on_penis / mosaic_censoring / bar_censor stood still from
+                # 07-20). Every dispatched job is now a content head that decides the
+                # tag itself (remote_learning -> content_head_bundle), so it is NOT
+                # inert: train it like any tag. Trials and publication still refuse
+                # held tags (candidate_publication / worker_trial_dispatch / server
+                # completion), so a passing head parks there for the owner to lift the
+                # quarantine (kuralead 2026-12-01). Reported, not held.
                 quarantined.append(tag)
-                continue
             stage = await _latest_stage(db, tag)
             if stage == "training":
                 # A dispatch is already in flight for this tag -- don't
@@ -862,7 +1058,7 @@ async def run_reconcile(*, preview_tag: str | None = None) -> dict:
                 # true against an unchanged label set, and round 9 was dispatched only
                 # to reproduce round 8 exactly. Fail CLOSED -- an unreadable baseline
                 # holds. Safe because a wrong hold self-heals on +GT for every class
-                # the reconciler can emit (see GT_GROWTH_RELEASABLE), which is the
+                # the reconciler can emit (see tagger_hold_rule), which is the
                 # asymmetry migration 0110 is built on: a mis-hold recovers, a
                 # mis-dispatch burns the single training node for nothing.
                 _readable = ("positive" in _cgt) or ("negative" in _cgt)
@@ -872,15 +1068,22 @@ async def run_reconcile(*, preview_tag: str | None = None) -> dict:
                 # a tag between them, and the same magnitude the established-tag
                 # dispatch gate below demands before spending a training run.
                 baseline_sha = registration_label_identity(tag, ceil)
-                if not (labels_changed(baseline_sha, gt_sha)
-                        or (_readable and _gt_grew(_lp, _ln, gt_pos, gt_neg,
-                                                  int(min_gt_positive), int(min_gt_negative)))):
+                # A precision-limited head is not re-measured on a label change alone (precision_limited).
+                limited = precision_limited(ceil["rejected_reason"], ceil["metrics"])
+                _rules = await gt_releasable(db)
+                if not hold_released(_rules.get(hold_class, frozenset()),
+                                label_set_changed=lambda: labels_changed(baseline_sha, gt_sha),
+                                precision_limited=limited,
+                                gt_grew=lambda: _readable and _gt_grew(_lp, _ln, gt_pos, gt_neg,
+                                                                      int(min_gt_positive), int(min_gt_negative)),
+                                regrouped=lambda: regrouped(tag, ceil)):
                     ev = {"reason": hold_class, "rejected_reason": ceil["rejected_reason"],
                           "metrics": ceil["metrics"], "gt_pos": gt_pos, "gt_neg": gt_neg,
                           "baseline_pos": _lp, "baseline_neg": _ln,
                           "baseline_readable": _readable,
                           "label_sha256": baseline_sha,
-                          "gt_growth_releasable": hold_class in GT_GROWTH_RELEASABLE}
+                          "gt_growth_releasable": hold_class in _rules,
+                          "precision_limited": limited}
                     # The governed fn's UPDATE is `WHERE tag=:tag AND status=
                     # 'candidate'` (0110) and it RETURNS the row count. Discarding
                     # that count makes a no-op indistinguishable from a hold: the
@@ -937,8 +1140,7 @@ async def run_reconcile(*, preview_tag: str | None = None) -> dict:
             # NULL-source head_candidate, flagged by _detect_global_candidates
             # only after >= min_gt_labels human deletions across the corpus -- so
             # it is an actively-curated base WD14 tag like horse_penis, not a
-            # speculative new tag (quarantined output-discarded tags are already
-            # filtered out above, before this gate). A pool-only candidate (every
+            # speculative new tag. A pool-only candidate (every
             # candidate row has
             # a source_pool_id) is NOT established -- it may be a brand-new tag
             # under first review, where present!=correct until a verified pool
@@ -1030,11 +1232,29 @@ async def run_reconcile(*, preview_tag: str | None = None) -> dict:
                     "WHERE tag_id = tagger_tag_id_of(:tag) LIMIT 1"
                 ), {"tag": tag})).one_or_none() is not None
                 latest = (await db.execute(text(
-                    "SELECT gt, metrics, lifecycle_event_id FROM tagger_registration_request "
+                    "SELECT gt, metrics, lifecycle_event_id, rejected_reason, status FROM tagger_registration_request "
                     "WHERE tag = :tag ORDER BY requested_at DESC, id DESC LIMIT 1"
                 ), {"tag": tag})).mappings().one_or_none()
                 previous = registration_label_identity(tag, latest) if latest is not None else None
-                corrected = labels_changed(previous, gt_sha)
+                corrected = labels_changed(previous, gt_sha) or regrouped(tag, latest)
+                if await awaiting_group_answers(db, tag, latest):
+                    # kuralead 2026-11-30: food was re-measured on every new label (ev 8932, 8934, 8951, 9013) and held
+                    # each time for the same reason: the split needs answers in the unjudged image groups, and no
+                    # label landed in one. Only an answer there changes the verdict.
+                    disp[tag] = {"disposition": "hold", "reason": "awaiting_group_answers",
+                                 "gt_pos": gt_pos, "gt_neg": gt_neg, "event": latest["lifecycle_event_id"]}
+                    continue
+                if (not (pos_grew or neg_grew or corrected) and not deployable
+                        and latest is not None and latest["status"] == "rejected"
+                        and not rejected_by_retired_gate(latest["metrics"])):
+                    # kuralead 2026-11-30: double_anal was measured six times in an hour (ev 8984–8998) on the same
+                    # labels (139/322), rejected each time for the same reason. With no deployable head nothing
+                    # stopped it; the same labels give the same verdict, so it waits for them to change.
+                    disp[tag] = {"disposition": "hold", "reason": "no_growth_since_rejection",
+                                 "gt_pos": gt_pos, "gt_neg": gt_neg, "event": latest["lifecycle_event_id"],
+                                 "need_neg": max(0, int((last_neg or 0) + min_gt_negative) - gt_neg),
+                                 "need_pos": max(0, int((last_pos or 0) + min_gt_positive) - gt_pos)}
+                    continue
                 if not (pos_grew or neg_grew or corrected) and deployable:
                     already_approved.append(tag)
                     # established but neither class grew enough since last attempt:
@@ -1073,7 +1293,9 @@ async def run_reconcile(*, preview_tag: str | None = None) -> dict:
             # what is queued and not measured plus what we have already queued
             # here. Past the ceiling, hold — the tag is not consumed, so it goes
             # out on a later tick once the runner catches up.
-            if _saturated(downstream_backlog, len(dispatched), backlog_max):
+            # 12-06: the owner's priority tags go to the front; the ceiling stays for everything else, and
+            # what is already queued waits behind them (the runner measures the priority first, learn.prioritized)
+            if tag not in priority and _saturated(downstream_backlog, len(dispatched), backlog_max):
                 disp[tag] = {"disposition": "hold", "reason": "downstream_saturated",
                              "backlog": downstream_backlog, "backlog_max": backlog_max,
                              "dispatched_this_tick": len(dispatched),
@@ -1100,6 +1322,11 @@ async def run_reconcile(*, preview_tag: str | None = None) -> dict:
                 # transitions.py::acquire_lease's own docstring). Confirmed
                 # live: the two-acquire version left 11 tags stuck at
                 # 'candidate' with the second write silently failing.
+                # Start a fresh transaction first: the lease's expiry is computed from now(), which is the
+                # transaction's START time. The per-tag gates above can run for >30 s on a large tag
+                # (no_humans: 180k posts), so a lease taken in that transaction was born expired and every
+                # write failed the fencing check (no_humans, 86 ticks from 2026-11-30 22:15).
+                await db.commit()
                 lease = await acquire_lease(db, f"lifecycle:{tag}", lease_seconds=30)
                 if stage is None:
                     await record_lifecycle_event(
@@ -1156,22 +1383,23 @@ async def run_reconcile(*, preview_tag: str | None = None) -> dict:
         return {"preview": True, "tag": preview_tag, "decisions": disp,
                 "downstream_backlog": downstream_backlog, "dispatched": []}
 
-    # Snapshot every candidate tag's decision for the dashboard (single source of
-    # truth -- the dashboard renders this, never re-derives the gate). Atomic
-    # replace so a mid-write read never sees a truncated file.
+    # Every candidate tag's decision for the dashboard (the single source — the dashboard renders it and never
+    # re-derives the gate): tagger_candidate_state, one statement per tick (0266, #295 step 3; this was
+    # tagger/reconciler_disposition.json). A failed write is reported, never fatal to the tick.
     try:
-        doc = {
-            "generated_at": datetime.now(timezone.utc).isoformat(),
-            "min_gt_positive": int(min_gt_positive),
-            "min_gt_negative": int(min_gt_negative),
-            "min_gt_labels": int(min_gt_labels),
-            "tags": disp,
-        }
-        tmp = DISPOSITION_PATH.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
-        tmp.replace(DISPOSITION_PATH)
+        from api.services.tagger_progress import write_state
+        async with async_session() as db:
+            await write_state(db, disp, min_gt_positive=min_gt_positive, min_gt_negative=min_gt_negative,
+                              min_gt_labels=min_gt_labels)
+            await db.commit()
+    except Exception as e:  # noqa: BLE001 - the decisions were made; only their record failed
+        print(f"[reconciler] WARNING: could not write tagger_candidate_state: {e}", file=sys.stderr)
+    # The old file is an export of the same decisions now (#295 2f: the table is the record, the file a copy for
+    # whoever still opens it — nothing in Kura reads it). Written after the table, never instead of it.
+    try:
+        export_disposition(disp)
     except OSError as e:
-        print(f"[reconciler] WARNING: could not write {DISPOSITION_PATH.name}: {e}", file=sys.stderr)
+        print(f"[reconciler] WARNING: could not write the disposition export: {e}", file=sys.stderr)
 
     return {"dispatched": dispatched, "skipped": skipped, "failed": failed,
              "reopened_stale_training": reopened_stale, "quarantined": quarantined,

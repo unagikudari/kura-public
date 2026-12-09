@@ -168,3 +168,128 @@ def task_html(value):
             f'<p>{e(value["reason"])}</p><p>完了条件: {e(value["done"])}</p>'
             f'<p>実行・自動判定の報告: {e(stamp(value["observed_at"]))}<br>'
             f'候補の判定日時: {e(stamp(value["candidate_at"]))}</p></details></div>')
+
+
+# ── 学習の状態 (owner 2026-11-28: what is learning, what stopped and why, the one unblocking action) ──
+
+SUPPORT_LABEL = {"positive": "正しい例", "negative": "違う例"}
+QUALITY_WORDS = {"precision": "誤検出が多い", "recall": "見落としが多い",
+                 "prediction_support": "評価画像の正例が少ない"}
+_LABEL_FIXABLE = ("insufficient_human_split_support", "production_evaluation_insufficient_support",
+                  "serving_quality_failed:", "whole_group_split_unavailable")
+
+
+def label_fixable(reg):
+    """True when answering images is what unblocks the latest judgement."""
+    reason = (reg or {}).get("rejected_reason") or ""
+    return (reg or {}).get("status") == "rejected" and any(key in reason for key in _LABEL_FIXABLE)
+
+
+def learning_reason(reg):
+    """One plain reason for a judged registration; few words."""
+    reg = reg or {}
+    status, reason = reg.get("status"), reg.get("rejected_reason") or ""
+    if status == "pending":
+        return "判定待ち"
+    if status == "validated":
+        return "合格"
+    if "whole_group_split_unavailable" in reason:
+        return "似た画像を学習用と評価用に分けられない"
+    if "insufficient_human_split_support" in reason:
+        short = []
+        support = reg.get("support") if isinstance(reg.get("support"), dict) else {}
+        for key in ("positive", "negative"):
+            item = support.get(key)
+            if (isinstance(item, dict) and type(item.get("observed")) is int
+                    and type(item.get("required")) is int and item["observed"] < item["required"]):
+                short.append(f"{SUPPORT_LABEL[key]} {item['observed']}/{item['required']}")
+        return "人の確認が足りない" + ("（" + "、".join(short) + "）" if short else "")
+    if reason == "production_evaluation_insufficient_support":
+        return "本番評価の画像が足りない"
+    if reason.startswith("serving_quality_failed:"):
+        parts = [p for p in reason.split(":", 1)[1].split(",") if p]
+        return "不合格: " + "・".join(QUALITY_WORDS.get(p, p) for p in parts)
+    if reason == "stale_training_labels":
+        return "学習中に答えが変わった"
+    return "不合格"
+
+
+def _best_set(sets, tag):
+    """The open set that most directly adds human answers for this tag."""
+    order = {("training_support", "lifecycle"): 0, ("historical_label_recheck", "lifecycle"): 1}
+    mine = [s for s in sets if s.get("tag") == tag and s.get("remaining", 0) > 0]
+    if not mine:
+        return None
+    best = min(mine, key=lambda s: (order.get((s.get("purpose"), s.get("lane")), 2), s.get("remaining")))
+    href = "/tagger-review/" + best["queue_sha256"]
+    if best.get("schema_version") == 1:
+        href = "/api/tagger-dashboard/review-queues/" + best["queue_sha256"] + "/open"
+    return dict(label=f"{best['remaining']} 枚に答える", href=href)
+
+
+REPEATED_FAILURES = 3  # this many failures in a row is shown as such (kuralead 2026-11-29)
+
+
+def _retry_reason(at, failures=None):
+    if failures and failures >= REPEATED_FAILURES:
+        # smegma failed 11 times in 5 days and looked like any other "retry pending" row.
+        when = _retry_reason(at)
+        return f"{failures} 回続けて失敗（" + (when.removeprefix("失敗・") if at else when) + "）"
+    if not at:
+        return "再試行待ち"
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    when = (at if isinstance(at, datetime) else datetime.fromisoformat(at)).astimezone(ZoneInfo("Asia/Tokyo"))
+    return f"失敗・{when:%m/%d %H:%M} に再試行"
+
+
+def learning_rows(registrations, running, queued, awaiting, sets):
+    """One row per recent tag: state, one reason, one action (href or who acts)."""
+    rows, seen = [], set()
+    for job in running:
+        if job["tag"] in seen:
+            continue
+        seen.add(job["tag"])
+        retry = job.get("state") == "retry"
+        rows.append(dict(tag=job["tag"], state="running", state_label="学習中",
+                         reason=(_retry_reason(job.get("retry_after"), job.get("failures")) if retry
+                                 else "学習・評価を実行中"),
+                         action=dict(label="自動で進行"), at=job.get("since"),
+                         attempts=job.get("failures") or None))
+    for job in queued:
+        if job["tag"] in seen:
+            continue
+        seen.add(job["tag"])
+        rows.append(dict(tag=job["tag"], state="running", state_label="学習中", reason="順番待ち",
+                         action=dict(label="自動で進行"), at=job.get("at"), attempts=None))
+    for patch in awaiting:
+        if patch["tag"] in seen:
+            continue
+        seen.add(patch["tag"])
+        rows.append(dict(tag=patch["tag"], state="passed", state_label="合格・配備待ち",
+                         reason=f"v{patch['version']} が合格、公開版には未収録",
+                         action=dict(label="次の公開版で反映"), at=patch.get("updated_at"), attempts=None))
+    stopped = []
+    for reg in registrations:
+        tag = reg["tag"]
+        if tag in seen:
+            continue
+        seen.add(tag)
+        status = reg.get("status")
+        if status == "pending":
+            rows.append(dict(tag=tag, state="running", state_label="学習中", reason="判定待ち",
+                             action=dict(label="自動で進行"), at=reg.get("requested_at"), attempts=reg.get("attempts")))
+            continue
+        if status == "validated":
+            rows.append(dict(tag=tag, state="passed", state_label="合格・配備待ち", reason="合格",
+                             action=dict(label="次の公開版で反映"), at=reg.get("requested_at"), attempts=reg.get("attempts")))
+            continue
+        reason = reg.get("rejected_reason") or ""
+        action = _best_set(sets, tag) if label_fixable(reg) else None
+        if action is None:
+            action = dict(label="次の学習で自動再試行") if reason == "stale_training_labels" else dict(label="kuralead が対応中")
+        stopped.append(dict(tag=tag, state="stopped", state_label="止まっている", reason=learning_reason(reg),
+                            action=action, at=reg.get("requested_at"), attempts=reg.get("attempts")))
+    # The ones the owner can unblock first, then the most retried.
+    stopped.sort(key=lambda r: (r["action"].get("href") is None, -(r["attempts"] or 0)))
+    return rows + stopped

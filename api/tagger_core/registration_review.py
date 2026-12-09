@@ -1,4 +1,5 @@
 """Canonical evidence checks shared by read-only review and publication."""
+from sqlalchemy import text
 from .label_identity import label_identity, read_label_rows
 from .learning_artifacts import digest
 from .qualification_metrics import quality_floor
@@ -150,7 +151,24 @@ BUCKET_TO_REVIEW_CLASS = {
 }
 
 
-def decide(metrics: dict | None, gt: dict | None, config, *, artifact_sha256=None, tag=None) -> Decision:
+def beats_incumbent(heldout: dict, incumbent: dict | None, config) -> bool:
+    """owner 2026-11-28: a wrong tag is the problem. On the same held-out, the candidate puts no more wrong tags
+    than the current tagger (fewer by `min_incumbent_fp_reduction` of them), keeps at least as many right ones, and
+    is better on one of the two."""
+    if not incumbent:
+        return False
+    try:
+        need = float(config["min_incumbent_fp_reduction"])
+        fp, tp, ifp, itp = (int(x) for x in (heldout["fp"], heldout["tp"], incumbent["fp"], incumbent["tp"]))
+    except (KeyError, TypeError, ValueError):
+        return False
+    # never more wrong tags than now, never fewer right ones, and better on at least one (fellatio 1774: wrong
+    # 11 → 7, right 4 → 24 — the current tagger mostly misses it); `need` asks for a share of the wrong tags removed
+    return (0 <= need <= 1 and fp <= (1 - need) * ifp and tp >= itp and (fp < ifp or tp > itp))
+
+
+def decide(metrics: dict | None, gt: dict | None, config, *, artifact_sha256=None, tag=None,
+           incumbent: dict | None = None) -> Decision:
     """この登録を配備してよいか。**review/promotion で同じ答えを返す**。
 
     判定順は 4 クラスの意味そのもの:
@@ -173,10 +191,14 @@ def decide(metrics: dict | None, gt: dict | None, config, *, artifact_sha256=Non
                     or report["snapshot_sha256"] != metrics["snapshot_sha256"]
                     or report["threshold"] != metrics["threshold"]):
                 raise ValueError("binding")
+            if "deploy_precision" in ((report.get("quality_floor") or {}).get("reasons") or []):
+                # No threshold reached min_precision at catalog prevalence (dedicated_protocol.deploy_threshold).
+                return Decision(False, "serving_quality_failed:deploy_precision", "rejected")
             quality = quality_floor(report["heldout"], config)
             if report["parity"]["passed"] is not True:
                 return Decision(False, "serving_parity_failed", "rejected")
-            if not quality["passed"]:
+            if not quality["passed"] and not (quality["reasons"] == ["precision"]
+                                              and beats_incumbent(report["heldout"], incumbent, config)):
                 return Decision(False, "serving_quality_failed:" + ",".join(quality["reasons"]), "rejected")
         except (ValueError, TypeError, KeyError, AttributeError):
             return Decision(False, "serving_evidence_invalid", "rejected")
@@ -207,17 +229,61 @@ def decide(metrics: dict | None, gt: dict | None, config, *, artifact_sha256=Non
     return Decision(True)
 
 
+async def incumbent_heldout(db, tag, post_ids):
+    """The current tagger on the same held-out: a post counts as tagged by it when a machine (not a person) ever
+    added the tag there. Labels are the human GT the held-out was drawn from."""
+    rows = (await db.execute(text("""
+        SELECT g.verdict='positive' AS truth,
+               EXISTS (SELECT 1 FROM post_tag_audit a WHERE a.post_id=g.post_id AND a.actor_type<>'human'
+                       AND :tag = ANY(a.added_tags)) AS tagged
+        FROM tagger_gt_label g WHERE g.tag=:tag AND g.post_id = ANY(:ids)
+    """), {"tag": tag, "ids": list(post_ids)})).all()
+    return {"tp": sum(1 for r in rows if r.truth and r.tagged), "fp": sum(1 for r in rows if not r.truth and r.tagged)}
+
+
+async def _evaluation_answered(db, registration_id) -> bool:
+    if not (await db.execute(text("SELECT to_regclass('public.tagger_candidate_evaluation') IS NOT NULL "
+                                  "AND to_regclass('public.tagger_review_member_answer') IS NOT NULL"))).scalar_one():
+        return False
+    return (await db.execute(text("""
+        SELECT EXISTS (SELECT 1 FROM tagger_candidate_evaluation e
+                       JOIN tagger_review_member_answer a ON a.queue_sha256 = e.queue_sha256
+                       WHERE e.registration_id = :id)
+    """), {"id": registration_id})).scalar_one()
+
+
 async def review_current_registration(db, row, config):
     baseline = (row["gt"] or {}).get("label_sha256")
-    if baseline is not None:
+    # Once the owner's production check of this exact model exists, new labels do not void it (2026-11-28:
+    # goblin — 500 answers thrown away because 12 recheck answers landed meanwhile). They start the next
+    # training instead; a later registration supersedes this one. The labels are read only when they can matter
+    # (reading every label of a large tag was 600 ms of the dashboard's review list, 2026-11-29).
+    if baseline is not None and not (row["metrics"] or {}).get("production_review"):
         current = label_identity(await read_label_rows(db, row["tag"]))
         if baseline != current:
             return Decision(False, "stale_training_labels", "not_needed")
+    incumbent = None
+    report = (row["metrics"] or {}).get("serving_qualification")
+    if isinstance(report, dict) and isinstance((report.get("scores") or {}).get("candidate"), dict):
+        incumbent = await incumbent_heldout(db, row["tag"], [int(i) for i in report["scores"]["candidate"]])
     decision = decide(row["metrics"], row["gt"], config,
-                      artifact_sha256=row["artifact_sha256"], tag=row["tag"])
+                      artifact_sha256=row["artifact_sha256"], tag=row["tag"], incumbent=incumbent)
     if (decision.reason == "awaiting_production_precision_and_fleet_qualification"
             and (row["metrics"] or {}).get("production_review")):
         from .canonical_evaluation import review_evidence_state
+        from .production_estimate import REASON, below_floor, estimate_for
 
-        return Decision(False, await review_evidence_state(db, row, config), "owner_decision")
+        if row.get("id") is not None and not await _evaluation_answered(db, row["id"]):
+            # Before the owner answers anything: a candidate predicting the tag on far more catalog posts than carry
+            # it cannot pass the owner's sample (2026-12-02, production_estimate). Once answers exist they decide.
+            tag_id = (await db.execute(text("SELECT tag_id FROM tagger_registration_request WHERE id = :id"),
+                                       {"id": row["id"]})).scalar_one()
+            if below_floor(await estimate_for(db, tag_id, row["metrics"]), config):
+                return Decision(False, REASON, "rejected")
+        state = await review_evidence_state(db, row, config)
+        if state == "production_evaluation_floor_not_met":
+            # The owner's production check measured the model below the floor: terminal, so the registration settles
+            # and its answers can teach the next candidate (settled_evaluation_labels, 2026-11-29).
+            return Decision(False, state, "rejected")
+        return Decision(False, state, "owner_decision")
     return decision

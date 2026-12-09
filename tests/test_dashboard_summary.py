@@ -38,7 +38,7 @@ def test_snapshot_with_ordinary_role_and_no_deployment_claim(cluster,monkeypatch
             async with async_sessionmaker(engine)() as db:
                 d=await s.snapshot(db)
                 assert d['selected_release']==15
-                assert d['machine_output_holds']==['dark_labia_majora','dark_labia_minora','dark_penis','held_fixture','smegma']
+                assert d['machine_output_holds']==['chastity_cage','dark_labia_majora','dark_labia_minora','dark_penis','foreskin','held_fixture','horse_penis','male_pubic_hair','no_humans','phimosis','smegma']
                 assert d['experiment']==experiment and d['learning'] is None
                 assert d['deployment_verified'] is d['model_quality_verified'] is False
                 for invalid in (float('nan'),float('inf'),True):

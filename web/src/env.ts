@@ -12,6 +12,8 @@ export const variables = defineEnvVars({
 	KURA_SECRET: { schema: optional, description: 'retiring: the old combined secret, read only as a fallback' },
 	KURA_FS_NAME_SALT: { schema: optional, description: 'filename salt, must never sign sessions' },
 	KURA_API_KEY: { schema: optional, description: 'machine key the proxy presents to kura-api' },
+	MACHINE_API_URL: { schema: optional, description: 'API workers for every caller but a person\'s screen (e.g. http://127.0.0.1:8003); unset means INTERNAL_API_URL, not listening is logged' },
+	THUMB_API_URL: { schema: optional, description: 'thumbnail-only API workers the proxy sends thumbnails to (e.g. http://127.0.0.1:8002); unset or not listening means INTERNAL_API_URL' },
 	KURA_NAV_LINKS: { schema: optional, description: 'JSON list of extra navigation links' },
 	KURA_SOURCE_URL: { schema: optional, description: 'where the menu offers the source (AGPL-3.0)' },
 	KURA_BACKUP_STATUS_FILE: { schema: optional, description: 'backup status JSON shown on /settings/backup' },

@@ -88,7 +88,9 @@ def verify(root,scratch):
     if shutil.disk_usage(scratch).free<100*1024**3:raise ValueError('Scratch requires 100GiB free')
     work=root/'restore';work.mkdir(mode=0o700)
     cache=Path(tempfile.mkdtemp(prefix='library-restore-',dir=scratch));(cache/'sort').mkdir()
-    sock=work/'socket';sock.mkdir();env={k:v for k,v in os.environ.items() if not k.startswith('PG')}
+    # Short private socket dir: the ~107-byte sun_path limit must hold however deep
+    # the operator's backup/scratch root is (the server is stopped before any reuse).
+    sock=Path(tempfile.mkdtemp(prefix='kcr-'));env={k:v for k,v in os.environ.items() if not k.startswith('PG')}
     env.update(PGHOST=str(sock),PGPORT='65444',PGUSER='library_restore',PGDATABASE='postgres')
     def call(name,*args):return subprocess.run([str(BINARY/name),*map(str,args)],env=env,capture_output=True,check=True)
     def connection():return psycopg2.connect(host=str(sock),port=65444,user='library_restore',dbname='postgres')
@@ -172,6 +174,7 @@ def verify(root,scratch):
         success=True;emit('library recovery verification complete',**result);return result
     finally:
         if running:call('pg_ctl','-D',work/'data','-m','fast','-w','stop')
+        shutil.rmtree(sock,ignore_errors=True)
         if success:shutil.rmtree(work);shutil.rmtree(cache)
         else:emit('private verification preserved',path=str(work))
 

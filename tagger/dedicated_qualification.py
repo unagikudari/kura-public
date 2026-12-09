@@ -83,6 +83,27 @@ def score_images(bundle, expected_sha256, reader, ids, *, device="cpu"):
     return scores
 
 
+def load_incumbent(path, backbone_evidence):
+    """The current model as served. A patch written before bundles existed is a bare feat1024 head
+    (safetensors {w, b}); it is served on the same frozen WD14 backbone, so it is bundled with this job's backbone
+    (2026-11-28: anilingus' v-patch made every anilingus run fail with UnpicklingError)."""
+    import json, struct
+    from .content_head_model import load
+    data = Path(path).read_bytes()
+    size = struct.unpack('<Q', data[:8])[0] if len(data) > 8 else 0
+    if not (8 < 8 + size <= len(data) and data[8:9] == b'{'):
+        return load(path)
+    header = json.loads(data[8:8 + size])
+    if (header.get('__metadata__') or {}).get('space') != 'feat1024' or set(header) - {'__metadata__'} != {'w', 'b'}:
+        raise p.ProtocolError('incumbent head format unknown')
+    from safetensors.torch import load as load_tensors
+    from .feature_contract import attach_head
+    tensors = load_tensors(data)
+    evidence = p.read_verified(backbone_evidence, 'dedicated-backbone/2')
+    model, _ = attach_head(tensors['w'], tensors['b'], evidence)
+    return model
+
+
 def qualify(snapshot, measurement, media_dir, out, *, baseline=None, baseline_sha256=None,
             baseline_threshold=None, device='cpu'):
     import torch
@@ -114,7 +135,7 @@ def qualify(snapshot, measurement, media_dir, out, *, baseline=None, baseline_sh
     reader=FrozenImages(media_dir,doc)
     models={'candidate':load(bundle).eval().to(device)}
     if baseline is not None:
-        models['baseline']=load(baseline).eval().to(device)
+        models['baseline']=load_incumbent(baseline,Path(measurement).parent/'features'/'backbone-v2.json').eval().to(device)
     transforms={key:transform(for_model(model)) for key,model in models.items()}
     scores={key:{} for key in models}
     for at,pid in enumerate(ids):
@@ -130,7 +151,7 @@ def qualify(snapshot, measurement, media_dir, out, *, baseline=None, baseline_sh
     held_labels={i:labels[i] for i in ids}
     metrics=p.point_metrics(scores['candidate'],held_labels,result['threshold'])
     old=p.point_metrics(scores['baseline'],held_labels,baseline_threshold) if baseline is not None else None
-    floor=quality_floor(metrics,doc['floor_snapshot'])
+    floor=qualification_floor(metrics,doc['floor_snapshot'],result.get('operating_point'))
     return p.write_once(out,{'schema':'dedicated-serving-qualification/1','tag':doc['tag'],
         'snapshot_sha256':doc['sha256'],'measurement_sha256':result['sha256'],
         'bundle_sha256':result['bundle_sha256'],'baseline_sha256':baseline_sha256,
@@ -140,6 +161,16 @@ def qualify(snapshot, measurement, media_dir, out, *, baseline=None, baseline_sh
         'state':'awaiting_production_precision' if parity['passed'] and floor['passed'] else 'rejected',
         'promotion_eligible':False,'device':device,
         'scores':{key:{str(i):v for i,v in values.items()} for key,values in scores.items()}})
+
+
+def qualification_floor(metrics,floor_snapshot,operating_point):
+    """The held-out floor only. The owner 12-06 (ruling tagger_promotion_precision=direct, docs/notes/direct-promotion-
+    precision.md): promotion precision is measured directly — the candidate scores a random catalog frame and the owner
+    judges the images it fires on (the production review that follows awaiting_production_precision). The extrapolated
+    deploy precision (training-OOF FPR on the reviewed mistakes, rescaled to catalog prevalence; 1.428.0) no longer
+    rejects: those negatives are the hardest images, so it read 0.014 for face_in_ass whose held-out precision is 0.96.
+    The operating point is still chosen and recorded (`operating_point`, deploy_threshold) — it is not a gate."""
+    return quality_floor(metrics,floor_snapshot)
 
 
 def main():

@@ -40,8 +40,10 @@ def test_worker_sends_characters_with_their_category():
 
 def test_process_path_runs_the_char_pass():
     src = (REPO / "tagger" / "nodec_autotag_worker.py").read_text()
-    body = src[src.index("def process_item"):src.index("def main")]
-    assert "apply_pixai_chars" in body, (
+    # process_item scores through predict_image (the proposal path shared with trials), which runs the char pass.
+    body = src[src.index("def process_item"):src.index("def process_batch")]
+    predict = src[src.index("def predict_image"):src.index("def process_item")]
+    assert "predict_image(" in body and "apply_pixai_chars(" in predict, (
         "process_item が char pass を呼んでいない — 宣言済み component の不適用が再発")
 
 

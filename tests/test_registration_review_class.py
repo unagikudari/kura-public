@@ -60,3 +60,37 @@ def test_floor_rejected_and_legacy_fall_through_to_the_metrics_classifier():
     for rc in ("floor_rejected", None):
         out = _hold_class_from_registration(rc, {"no": "val"}, {})
         assert out == RESUBMIT, f"rc={rc}: 旧分類器へ落ちていない (got {out})"
+
+
+def test_a_dedicated_heads_failed_quality_floor_holds_until_gt_grows():
+    """2026-12-03: testicle_sucking was re-measured 24 times on one label set — its floor lives in
+    serving_qualification.quality_floor, the legacy classifier saw no metrics["val"] and said RESUBMIT."""
+    # a registration under the current operating-point rule (one under the retired rule is measured again, #62)
+    failed = {"serving_qualification": {"quality_floor": {"passed": False, "reasons": ["recall"]}},
+              "operating_rule": "max-recall-at-oof-precision>=min_precision"}
+    assert _hold_class_from_registration("floor_rejected", failed, {}) == "insufficient_gt"
+    # owner 12-06 「Measure directly」: a rejection for the extrapolated deploy precision alone is measured again
+    deploy_only = {"serving_qualification": {"quality_floor": {"passed": False, "reasons": ["deploy_precision"]}}}
+    assert _hold_class_from_registration("floor_rejected", deploy_only, {}) is None
+    passed = {"serving_qualification": {"quality_floor": {"passed": True, "reasons": []}}}
+    assert _hold_class_from_registration("floor_rejected", passed, {}) == RESUBMIT
+    assert _hold_class_from_registration("owner_decision", failed, {}) is None
+
+
+def test_precision_limited_rejections_hold_and_wait_for_real_growth():
+    """kuralead 2026-12-03 (owner 「今他にできることはないの？」): since 11-20, 200 measurements followed a precision
+    rejection and all were rejected again; 189 had unchanged labels or a small change. Such a candidate is held
+    (insufficient_gt) and re-measured only after _gt_grew, not on any label change."""
+    from tagger.reconciler import precision_limited
+    assert precision_limited("production_precision_estimate_below_floor (catalog-frame ...)", {})
+    deploy = {"serving_qualification": {"quality_floor": {"passed": False, "reasons": ["recall", "deploy_precision"]}}}
+    recall_only = {"serving_qualification": {"quality_floor": {"passed": False, "reasons": ["recall", "prediction_support"]}}}
+    assert not precision_limited("serving_quality_failed:deploy_precision", deploy)    # no longer a gate (12-06)
+    held_out = {"serving_qualification": {"quality_floor": {"passed": False, "reasons": ["precision"]}}}
+    assert precision_limited("serving_quality_failed:quality_floor", held_out)
+    assert not precision_limited("serving_quality_failed:quality_floor", recall_only)
+    assert not precision_limited(None, {"serving_qualification": {"quality_floor": {"passed": True, "reasons": []}}})
+    # the pre-estimate rejection carries no quality_floor: it used to answer RESUBMIT and be re-dispatched
+    assert _hold_class_from_registration("floor_rejected", {"threshold": 0.5}, {},
+                                         reason="production_precision_estimate_below_floor") == "insufficient_gt"
+    assert _hold_class_from_registration("floor_rejected", {"no": "val"}, {}, reason="something_else") == RESUBMIT

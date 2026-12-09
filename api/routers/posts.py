@@ -1,5 +1,6 @@
 """Posts router — GET + PATCH endpoints."""
 
+import os
 import asyncio
 import subprocess
 from datetime import datetime, timezone
@@ -7,6 +8,8 @@ from pathlib import Path
 from typing import Optional
 
 import aiofiles
+import base64 as _b64
+import hashlib as _hashlib
 import json as _json
 from fastapi import APIRouter, Body, Depends, File, Form, Query, Request, UploadFile
 from fastapi import Response
@@ -15,24 +18,21 @@ from fastapi.responses import RedirectResponse
 from api.errors import KuraError
 from PIL import Image
 from pydantic import BaseModel
-from sqlalchemy import column, false, func, literal_column, or_, select, table, text, tuple_
+from sqlalchemy import column, false, func, literal_column, select, table, text, tuple_, union
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload, raiseload
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import selectinload, raiseload, joinedload, load_only
 
-from api.config import DATA_URL
+from api.config import DATA_DIR, DATA_URL
 from api.services import files, post_files, renditions
 from api.services.hashing import get_security_hash
 from api.services.tags import create_tag_named, get_or_create_tags, tag_by_name
 from api import media_role
 from api.db.models import (
-    Comment,
     Pool,
     PoolPost,
     Post,
     PostFavorite,
-    PostFeature,
-    PostNote,
-    PostScore,
     PostTag,
     Tag,
     TagCategory,
@@ -62,6 +62,64 @@ TYPE_ALIASES = {
 # locked:<tag> / removed:<tag> 検索トークン用 (user 2026-08-02:
 # 「施錠状態にあるものだけをフィルタリングしたい」)。
 _PIN_T = table("post_tag_pin", column("post_id"), column("tag_id"), column("state"))
+# The tagger's character output as candidates, not confirmed tags (#238, migration 0283; docs/notes/
+# search-character-candidates.md). Canonical-only until #238's second stage: elsewhere a candidate term finds nothing.
+_CAND_T = table("character_candidate", column("post_id"), column("tag_id"), column("score"))
+_CAND_TABLE: Optional[bool] = None
+_CAND_PLUS = "tag+cand:"     # internal: the tag, or the tag as a candidate — what `candidates=1` makes of a bare `x`
+# Special-filter prefixes _build_where_clauses dispatches before the plain-tag branch (fav: only the
+# exact fav:true/fav:false tokens): a query using any of them, or a negated token, has no pure tag
+# groups for the listing-only total counter and keeps the base-statement counter.
+_PURE_TAG_EXCLUDED_PREFIXES = ("md5:", "id:", "ids:", "type:", "pool:", "source:", "safety:",
+                               "locked:", "removed:", "cand:")
+
+
+async def _has_candidates(db: AsyncSession) -> bool:
+    global _CAND_TABLE
+    if _CAND_TABLE is None:
+        _CAND_TABLE = bool((await db.execute(text(
+            "SELECT to_regclass('public.character_candidate') IS NOT NULL"))).scalar())
+    return _CAND_TABLE
+
+
+async def _with_candidates(db: AsyncSession, query: str) -> str:
+    """`candidates=1` (the search's 「候補も含める」, design §2): a positive bare term `x` (or `tag:x`) that names a
+    **character** tag becomes `tag+cand:x` — the tag, or the tag as a candidate. Everything else stays as written:
+    other tags (a `1girl` search keeps the single-tag fast count — #432: widening every term sent each web search to
+    the full count), wildcards, negations (`-x` never reads candidates: a wrong guess must not hide a picture) and
+    filters. Nothing changes while there is no candidate table."""
+    if not query.strip() or not await _has_candidates(db):
+        return query
+    out = []
+    for token in query.split():
+        bare = token[4:] if token.startswith("tag:") else token
+        if bare and not token.startswith("-") and ":" not in bare and "*" not in bare and await _names_character(db, bare):
+            token = _CAND_PLUS + bare
+        out.append(token)
+    return " ".join(out)
+
+
+async def _names_character(db: AsyncSession, name: str) -> bool:
+    """Whether a plain search word names a character tag (its exact name or a disambiguated form)."""
+    ids = [int(i) for i in (await db.execute(_tag_ids_named(name.lower()))).scalars().all()]
+    return bool(ids) and bool(await db.scalar(text(
+        "SELECT EXISTS (SELECT 1 FROM tag t JOIN tag_category c ON c.id = t.category_id "
+        "WHERE t.id = ANY(:ids) AND c.name = 'character')"), {"ids": ids}))
+
+
+def _cand_term(token: str) -> tuple[str, float | None]:
+    """`cand:x` → (x, None); `cand:x>=0.6` → (x, 0.6). The floor is 0–1."""
+    name, sep, floor = token[len("cand:"):].rpartition(">=")
+    if not sep:
+        return token[len("cand:"):], None
+    try:
+        value = float(floor)
+    except ValueError:
+        value = -1.0
+    if not 0 <= value <= 1 or not name:
+        raise KuraError(422, "invalid_candidate_floor", context={"term": token},
+                        fix="cand:<tag>>=<score> の score は 0 から 1 の数で書いてください (例 cand:x>=0.6)。")
+    return name, value
 
 
 class PostUpdateRequest(BaseModel):
@@ -103,6 +161,26 @@ def _legacy_fs_thumbnail_url(post: Post) -> str:
     return f"{DATA_URL.rstrip('/')}/generated-thumbnails/{post.post_id}_{_security_hash(post.post_id)}.jpg?v={post.version}"
 
 
+def _original_url(post: Post) -> str:
+    """The retained original (#309 (B)): the PDF card's Open, downloads, datasets. Empty where the filename salt is
+    not configured (that node cannot name originals; the client falls back to contentUrl)."""
+    try:
+        sec = _security_hash(post.post_id)
+    except RuntimeError:
+        return ""
+    # post.mime_type often names the viewing WebP, not the original (upload records the transcode's mime): the
+    # extension is the name that exists on disk (lexists: the name, never a read through an archived link)
+    mime_ext = MIME_EXT.get(post.mime_type, "dat")
+    prefix = DATA_DIR / "posts" / f"{post.post_id}_{sec}"
+    for ext in dict.fromkeys((mime_ext, *MIME_EXT.values(), *_MORE_ORIGINAL_EXT)):
+        if os.path.lexists(f"{prefix}.{ext}"):
+            return f"{DATA_URL.rstrip('/')}/posts/{post.post_id}_{sec}.{ext}"
+    return f"{DATA_URL.rstrip('/')}/posts/{post.post_id}_{sec}.{mime_ext}"
+
+
+_MORE_ORIGINAL_EXT = ("jpeg", "heic", "heif", "tiff", "zip", "dat")
+
+
 def _content_url(post: Post) -> str:
     # pg-native (Phase 4b): serve WebP from PG via the API; the endpoint falls
     # back to the legacy FS file for rows without post.data (e.g. video bodies on
@@ -115,13 +193,45 @@ def _thumbnail_url(post: Post) -> str:
 
 
 from api.services.pool_visibility import post_visible
+from api.services import viewing_copy
+
+
+_PROBLEM_TABLE: Optional[bool] = None
+
+
+async def _original_problems(db: AsyncSession, post_ids: list[int]) -> dict[int, str]:
+    """What is wrong with each post's original, by post (#309; post_original_problem, migration 0274): an open problem
+    of any kind, and 'encrypted' even when resolved — a locked PDF is what the original is, not a fault that goes
+    away. The table lives on the canonical only; elsewhere nothing is known and every post gets ''."""
+    global _PROBLEM_TABLE
+    if not post_ids:
+        return {}
+    if _PROBLEM_TABLE is None:
+        _PROBLEM_TABLE = bool((await db.execute(text(
+            "SELECT to_regclass('public.post_original_problem') IS NOT NULL"))).scalar())
+    if not _PROBLEM_TABLE:
+        return {}
+    rows = await db.execute(text(
+        "SELECT post_id, kind FROM post_original_problem WHERE post_id = ANY(:ids) "
+        "AND (resolved_at IS NULL OR kind = 'encrypted')"), {"ids": list(post_ids)})
+    return {int(pid): kind for pid, kind in rows.all()}
+
+
+async def _age_states(db: AsyncSession, ids: list[int]) -> dict[int, str]:
+    """The owner's age check per post on this page (#194): one indexed lookup in age_state, which triggers keep. The age
+    tables live on the canonical database only, so a replica's listing carries no mark."""
+    if not ids or os.environ.get("KURA_DB_ROLE", "canonical").lower() != "canonical":
+        return {}
+    rows = await db.execute(text("SELECT post_id, state FROM age_state WHERE post_id = ANY(:ids)"), {"ids": ids})
+    return {r[0]: r[1] for r in rows}
 
 
 def _serialize_post(post: Post, auth_user: Optional[User] = None,
                     pool_post_counts: Optional[dict[int, int]] = None,
                     latest_auto_tag: Optional[dict] = None,
                     pin_states: Optional[dict[int, str]] = None,
-                    localize: bool = False) -> PostResponse:
+                    localize: bool = False,
+                    tag_origins: Optional[dict[int, tuple]] = None) -> PostResponse:
     tags = []
     for tag in post.tags:
         tags.append(MicroTag(
@@ -131,6 +241,8 @@ def _serialize_post(post: Post, auth_user: Optional[User] = None,
             category=tag.category.name if tag.category else "default",
             usages=tag.post_count or 0,
             pinned=(pin_states or {}).get(tag.tag_id),
+            origin=((tag_origins or {}).get(tag.tag_id) or (None, None))[0],
+            originUnit=((tag_origins or {}).get(tag.tag_id) or (None, None))[1],
         ))
 
     user = None
@@ -187,25 +299,17 @@ def _serialize_post(post: Post, auth_user: Optional[User] = None,
         canvasWidth=post.canvas_width,
         canvasHeight=post.canvas_height,
         contentUrl=_content_url(post),
+        originalUrl=_original_url(post),
         thumbnailUrl=_thumbnail_url(post),
         flags=post.flags,
         tags=tags,
         pools=pools_micro,
         user=user,
         tagCount=len(post.tags),
-        # kura#41: comment / post_note / post_feature / post_score は szurubooru
-        # 由来の死表 — 実測 0 行で、書き手も存在しない (唯一の書き手だった
-        # comments.py router は同 commit で削除)。以前はこの 4 つを毎ページ
-        # selectinload していたので、/api/posts の 1 ページごとに「必ず空が返る
-        # SELECT」が 4 本走っていた。API contract (szuru 互換 JSON) は保つため
-        # フィールドは残し、値は 0 定数にする。favorited_by だけは生きている
-        # (286 行) ので eager-load を残す。表そのものの drop は kura 1.0 cutover。
-        commentCount=0,
-        noteCount=0,
+        # szurubooru's comment / note / feature / score fields are gone (owner 2026-12-04 「szurubooru は捨てていい」;
+        # their tables were always empty with no writer, kura#41). Favorites are live (post_favorite).
         favoriteCount=len(post.favorited_by),
         ownFavorite=own_favorite,
-        featureCount=0,
-        score=0,
     )
 
 
@@ -287,7 +391,18 @@ def safe_mode(request: Request) -> bool:
 FAST_TOTAL_MIN = 50_000  # これ未満は従来の集計でも 100ms 以下 (実測 46k で 94ms)
 # post.status の CHECK 制約から 'ok' を除いた集合。ズレると件数が狂うので
 # tests/test_fast_total_matches_slow_total.py が DB の CHECK と一致を強制する。
-NON_OK_STATUSES = ("pending", "exact_dup", "near_dup", "corrupt", "lost")
+NON_OK_STATUSES = ("pending", "exact_dup", "pixel_dup", "near_dup", "corrupt", "lost")
+
+
+def _tag_ids_named(tl: str):
+    """The tags a plain search word names: the exact name, or its disambiguated forms (`sakura` → `sakura_(sakura_wars)`;
+    `token\\_(%`, `_` escaped). As one OR the planner could use no index and read all of tag_name (27k rows, 12.8 ms
+    for 1girl on primary, kura-cc-tagger's EXPLAIN 2026-12-05); as a UNION the exact name uses ix_tag_name_lower and the
+    prefix uses ix_tag_name_trgm (ILIKE), with the lower(name) LIKE kept as the exact condition."""
+    pattern = tl + r"\_(%"
+    return (select(TagName.tag_id).where(func.lower(TagName.name) == tl)
+            .union(select(TagName.tag_id).where(TagName.name.ilike(pattern, escape="\\"),
+                                                func.lower(TagName.name).like(pattern, escape="\\"))))
 
 
 async def _fast_total_single_tag(db: AsyncSession, query: str, safe: bool) -> int | None:
@@ -319,12 +434,7 @@ async def _fast_total_single_tag(db: AsyncSession, query: str, safe: bool) -> in
     # (primary-cc-primary の指摘、2026-09-05)。同じ式を使って非対称を作らない。
     ad_excluded = "advertisement" not in query.lower()
 
-    tag_ids = set((await db.execute(
-        select(TagName.tag_id).where(or_(
-            func.lower(TagName.name) == tl,
-            func.lower(TagName.name).like(tl + r"\_(%", escape="\\"),
-        ))
-    )).scalars().all())
+    tag_ids = set((await db.execute(_tag_ids_named(tl))).scalars().all())
     if len(tag_ids) != 1:
         return None
     tag_id = next(iter(tag_ids))
@@ -374,6 +484,96 @@ def _query_identifier(token: str) -> int:
         ) from exc
 
 
+class _Clauses(list):
+    """WHERE clauses plus, per positively named pool, its membership clause — so a listing that already joins
+    pool_post for page order can drop it (kura-cc-tagger's EXPLAIN 2026-12-04: the IN (pool_post ⋈ pool) semi-join
+    is estimated at 16 rows for a 3,912-post pool, so the planner joins the whole pool and sorts it instead of reading
+    ix_pool_post_pool_ord and stopping at the page: 38.7 ms → 1.08 ms with the join form, same rows in the same order)."""
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.pool_members: dict[int, object] = {}
+        # Positive plain-tag tokens' match-id groups, for the listing-only total counter
+        # (_pure_tag_total_counter): a list per token ([] for a token that matches no tag, whose
+        # false() clause empties the set), or None when any token is not a plain positive tag
+        # (negated or a special filter), in which case the total keeps the base-statement counter.
+        self.tag_groups: list[list[int]] | None = None
+
+
+async def _tag_match_ids(db: AsyncSession, token: str) -> list:
+    """The tag ids a plain tag term matches, as SQL literals ([] when none): the name (or a wildcard), its
+    disambiguated forms, and the tags that directly imply it. Kept on the request's session: a candidate search
+    names the same tag in its clause, each side of its page and its 候 marks (2 statements each, 12-07)."""
+    known = db.info.setdefault("tag_match_ids", {})
+    if token in known:
+        return known[token]
+    known[token] = await _tag_match_ids_read(db, token)
+    return known[token]
+
+
+async def _tag_match_ids_read(db: AsyncSession, token: str) -> list:
+    # ★ マッチする tag_id を先に Python 側で解決し、post_tag を
+    #   `tag_id IN (リテラル)` で引く。OR-LIKE を相関 EXISTS の中に置くと
+    #   プランナが選択性を見積れず post_tag_pkey を降順に全舐めして遅くなる
+    #   (レアタグで顕著)。リテラル IN なら tag_id 先頭の索引 (ix_post_tag_tag_post) を使い高速。
+    is_wildcard = "*" in token
+    if is_wildcard:
+        tag_cond = TagName.name.ilike(token.replace("*", "%"))
+    else:
+        # 完全一致 OR 曖昧名ハブ: `sakura` は `sakura_(sakura_wars)` 等の
+        # 曖昧化(disambiguation)形にも一致 (`token\_(%`、`_` は escape)。
+        tag_cond = None
+    tag_ids = (
+        await db.execute(select(TagName.tag_id).where(tag_cond) if is_wildcard
+                         else _tag_ids_named(token.lower()))
+    ).scalars().all()
+    if tag_ids:
+        # Membership is read from post_tag by integer id (no denormalized
+        # name arrays; docs/notes/tag-membership-single-source.md). The
+        # match keeps the old tags_search meaning: the tag itself, or a
+        # tag that directly implies it (tag_implication parent -> child).
+        implied_by = (
+            await db.execute(
+                select(TagImplication.parent_id)
+                .where(TagImplication.child_id.in_(tag_ids))
+            )
+        ).scalars().all()
+        # Inlined as SQL literals (ids come from the database): a bound list
+        # would let a cached generic plan ignore how rare the tag is.
+        match_ids = [literal_column(str(int(i))) for i in sorted(set(tag_ids) | set(implied_by))]
+        # Literal ids: the planner drives from post_tag (tag_id, post_id) in
+        # id order for rare tags and probes it for common ones. Measured on
+        # production 2026-10-24: 0.5-6.6 ms single tag, 0.5 ms for a 73-id
+        # implication set (GIN overlap: 68 ms), 2.4 ms for AND (GIN: 40 ms).
+        return match_ids
+    return []
+
+
+async def _candidate_matches(db: AsyncSession, query: str, post_ids: list[int]) -> dict[int, list[dict]]:
+    """For a search that reads candidates (`cand:x`, or `x` with candidates=1): the posts among `post_ids` that a
+    searched tag matched only as a candidate — no post_tag row for it — with the tag's name and score (design §3: the
+    grid marks them 候). A post the tag is confirmed on is not listed."""
+    terms = [t for t in query.split() if t.startswith((_CAND_PLUS, "cand:"))]
+    if not terms or not post_ids or not await _has_candidates(db):
+        return {}
+    ids: set[int] = set()
+    for t in terms:
+        name = t[len(_CAND_PLUS):] if t.startswith(_CAND_PLUS) else _cand_term(t)[0]
+        ids |= {int(str(i)) for i in await _tag_match_ids(db, name)}
+    if not ids:
+        return {}
+    rows = await db.execute(text(
+        "SELECT c.post_id, n.name, c.score, c.release_id FROM character_candidate c "
+        "JOIN tag_name n ON n.tag_id = c.tag_id AND n.ord = 0 "
+        "WHERE c.post_id = ANY(:posts) AND c.tag_id = ANY(:tags) "
+        "AND NOT EXISTS (SELECT 1 FROM post_tag t WHERE t.post_id = c.post_id AND t.tag_id = c.tag_id) "
+        "ORDER BY c.post_id, c.score DESC NULLS LAST"), {"posts": list(post_ids), "tags": sorted(ids)})
+    out: dict[int, list[dict]] = {}
+    for pid, name, score, release in rows.all():
+        out.setdefault(int(pid), []).append({"tag": name, "score": None if score is None else round(float(score), 3),
+                                             "release_id": release})
+    return out
+
+
 async def _build_where_clauses(db: AsyncSession, query: str) -> tuple[list, int | None]:
     """Parse query tokens into (WHERE clauses, pool_id or None).
 
@@ -382,7 +582,8 @@ async def _build_where_clauses(db: AsyncSession, query: str) -> tuple[list, int 
     branch (md5/id/type/pool/source/safety/fav/tag) supports negation
     consistently.
     """
-    clauses = []
+    clauses = _Clauses()
+    pool_members = clauses.pool_members
     pool_id_filter: int | None = None
     tokens = []
     for raw_token in query.split():
@@ -413,8 +614,13 @@ async def _build_where_clauses(db: AsyncSession, query: str) -> tuple[list, int 
             raise KuraError(422, 'invalid_search_id_set',
                             fix='ids: には1〜500件の正の画像IDをカンマで区切って指定してください。')
         id_sets[token] = list(dict.fromkeys(map(int, values)))
+    pure_groups: list[list[int]] = []
+    pure = True
     for negated, token in tokens:
         clause = None
+        if negated or token.startswith(_PURE_TAG_EXCLUDED_PREFIXES) or token in ("fav:true", "fav:false") \
+                or token.startswith(_CAND_PLUS):
+            pure = False
         if token.startswith("md5:"):
             clause = Post.checksum_md5 == token[4:]
         elif token.startswith("id:"):
@@ -432,6 +638,8 @@ async def _build_where_clauses(db: AsyncSession, query: str) -> tuple[list, int 
                 pool_id_filter = pool_id
             pool_filter = select(PoolPost.post_id).join(Pool).where(PoolPost.pool_id == pool_id, Pool.hidden.is_(False))
             clause = Post.post_id.in_(pool_filter)
+            if not negated:
+                pool_members[pool_id] = clause
         elif token.startswith("source:"):
             clause = Post.source.ilike(f"%{token[7:]}%")
         elif token.startswith("safety:"):
@@ -460,44 +668,35 @@ async def _build_where_clauses(db: AsyncSession, query: str) -> tuple[list, int 
         elif token == "fav:false":
             fav_filter = select(PostFavorite.post_id).where(PostFavorite.post_id == Post.post_id)
             clause = ~fav_filter.exists()
-        else:
-            # Plain token = tag name filter.
-            # ★ マッチする tag_id を先に Python 側で解決し、post_tag を
-            #   `tag_id IN (リテラル)` で引く。OR-LIKE を相関 EXISTS の中に置くと
-            #   プランナが選択性を見積れず post_tag_pkey を降順に全舐めして遅くなる
-            #   (レアタグで顕著)。リテラル IN なら tag_id 先頭の索引 (ix_post_tag_tag_post) を使い高速。
-            is_wildcard = "*" in token
-            if is_wildcard:
-                tag_cond = TagName.name.ilike(token.replace("*", "%"))
+        elif token.startswith("cand:"):
+            name, floor = _cand_term(token)
+            match_ids = await _tag_match_ids(db, name)
+            if not match_ids or not await _has_candidates(db):
+                clause = false()
+            elif negated:
+                cond = (_CAND_T.c.post_id == Post.post_id) & _CAND_T.c.tag_id.in_(match_ids)
+                clause = select(_CAND_T.c.post_id).where(cond if floor is None else cond & (_CAND_T.c.score >= floor)).exists()
             else:
-                # 完全一致 OR 曖昧名ハブ: `sakura` は `sakura_(sakura_wars)` 等の
-                # 曖昧化(disambiguation)形にも一致 (`token\_(%`、`_` は escape)。
-                tl = token.lower()
-                tag_cond = or_(
-                    func.lower(TagName.name) == tl,
-                    func.lower(TagName.name).like(tl + r"\_(%", escape="\\"),
-                )
-            tag_ids = (
-                await db.execute(select(TagName.tag_id).where(tag_cond))
-            ).scalars().all()
-            if tag_ids:
-                # Membership is read from post_tag by integer id (no denormalized
-                # name arrays; docs/notes/tag-membership-single-source.md). The
-                # match keeps the old tags_search meaning: the tag itself, or a
-                # tag that directly implies it (tag_implication parent -> child).
-                implied_by = (
-                    await db.execute(
-                        select(TagImplication.parent_id)
-                        .where(TagImplication.child_id.in_(tag_ids))
-                    )
-                ).scalars().all()
-                # Inlined as SQL literals (ids come from the database): a bound list
-                # would let a cached generic plan ignore how rare the tag is.
-                match_ids = [literal_column(str(int(i))) for i in sorted(set(tag_ids) | set(implied_by))]
-                # Literal ids: the planner drives from post_tag (tag_id, post_id) in
-                # id order for rare tags and probes it for common ones. Measured on
-                # production 2026-10-24: 0.5-6.6 ms single tag, 0.5 ms for a 73-id
-                # implication set (GIN overlap: 68 ms), 2.4 ms for AND (GIN: 40 ms).
+                cond = _CAND_T.c.tag_id.in_(match_ids)
+                clause = Post.post_id.in_(select(_CAND_T.c.post_id).where(
+                    cond if floor is None else cond & (_CAND_T.c.score >= floor)))
+        elif token.startswith(_CAND_PLUS):
+            match_ids = await _tag_match_ids(db, token[len(_CAND_PLUS):])
+            if not match_ids:
+                clause = false()
+            else:
+                tagged = select(PostTag.post_id).where(PostTag.tag_id.in_(match_ids))
+                clause = Post.post_id.in_(tagged)
+                if await _has_candidates(db):
+                    # one IN over the union, not an OR of two IN (EXPLAIN 12-07, a 10k-post character: the count
+                    # 507 -> 40 ms). The grid's page takes each side's top rows instead: _candidate_page_ids.
+                    clause = Post.post_id.in_(union(tagged, select(_CAND_T.c.post_id).where(_CAND_T.c.tag_id.in_(match_ids))))
+        else:
+            # Plain token = tag name filter (ids resolved first: _tag_match_ids).
+            match_ids = await _tag_match_ids(db, token)
+            if match_ids:
+                if not negated:
+                    pure_groups.append([int(str(i)) for i in match_ids])
                 members = select(PostTag.post_id).where(PostTag.tag_id.in_(match_ids))
                 if negated:
                     # NOT EXISTS, not NOT IN: an untagged post matches `-tag`.
@@ -506,98 +705,411 @@ async def _build_where_clauses(db: AsyncSession, query: str) -> tuple[list, int 
                 else:
                     clause = Post.post_id.in_(members)
             else:
+                if not negated:
+                    pure_groups.append([])     # matches no tag: the set is empty (the false() clause)
                 clause = false()  # 一致タグ無し → この語にマッチする投稿は無い
         if clause is None:
             continue
         clauses.append(~clause if negated else clause)
+    clauses.tag_groups = pure_groups if pure else None
     return clauses, pool_id_filter
 
 
 def post_list_options(localize: bool):
-    """Only the graph consumed by PostResponse; never traverse parent backrefs."""
-    tags = selectinload(Post.tags).load_only(Tag.tag_id, Tag.post_count, raiseload=True)
+    """Only the graph consumed by PostResponse; never traverse parent backrefs. Post.tags is not loaded here:
+    load_post_tags fills it after the page is read."""
     memberships = selectinload(Post._pools)
     pools = memberships.selectinload(PoolPost.pool).load_only(
         Pool.pool_id, Pool.description, Pool.hidden, raiseload=True)
     return (
-        tags.raiseload("*"),
-        tags.selectinload(Tag.names),
-        tags.selectinload(Tag.category),
-        tags.selectinload(Tag.localizations) if localize else tags.raiseload(Tag.localizations),
-        selectinload(Post.user).load_only(User.name, raiseload=True),
+        raiseload(Post.tags),
+        joinedload(Post.user).load_only(User.name, raiseload=True),
         selectinload(Post.favorited_by),
         memberships.raiseload(PoolPost.post),
         pools.raiseload("*"),
         pools.selectinload(Pool.names),
-        pools.selectinload(Pool.category),
+        pools.joinedload(Pool.category),
     )
 
 
-@router.get("/posts")
+class _TagView:
+    """What a list page shows of a tag (api/schemas/common.py MicroTag): read as rows, not ORM objects. #579 (12-07):
+    four posts by id carry 268 distinct tags, and building a Tag with its names, category and localizations for each
+    took 40-100 ms of the page while their SQL took ~20."""
+    __slots__ = ("tag_id", "post_count", "names", "category", "localizations")
+
+    def __init__(self, tag_id, post_count, names, category, localizations=()):
+        self.tag_id, self.post_count = tag_id, post_count
+        self.names = [_Named(n) for n in names]
+        self.category = _Named(category) if category is not None else None
+        self.localizations = list(localizations)
+
+
+class _Named:
+    __slots__ = ("name", "locale")
+
+    def __init__(self, name, locale=None):
+        self.name, self.locale = name, locale
+
+
+_TAG_VIEW_SQL = text("""
+    SELECT t.id, t.post_count, c.name,
+           array_remove(array_agg(n.name ORDER BY n.ord, n.tag_name_id), NULL)   -- a tag without a name keeps []
+      FROM tag t
+      LEFT JOIN tag_category c ON c.id = t.category_id
+      LEFT JOIN tag_name n ON n.tag_id = t.id
+     WHERE t.id = ANY(:ids)
+     GROUP BY t.id, t.post_count, c.name""")
+_TAG_LOCALE_SQL = text("SELECT tag_id, locale, name FROM tag_localization WHERE tag_id = ANY(:ids)")
+
+
+async def load_post_tags(db: AsyncSession, posts, localize: bool) -> None:
+    """Fill each post's tags (ordered by tag id) in two indexed reads: post_tag for the page's posts, then those tags by
+    id. selectinload(Post.tags) read them in one join the planner got wrong — post_tag ⋈ tag as a hash join over a
+    sequential scan of all of tag (23k rows), estimating 2,764 rows for 785: 6.2 ms of each /api/posts page on primary
+    (kura-cc-tagger's EXPLAIN 2026-12-05). The tags are read as rows into _TagView (#579), not as ORM objects: the
+    page only shows them."""
+    from collections import defaultdict
+    from sqlalchemy.orm.attributes import set_committed_value
+    if not posts:
+        return
+    # Effective tags are the exact group's union (dup_content.CONTENT_TAGS_SQL:
+    # an exact_dup shows its root's tags too, and vice versa; posts outside
+    # any exact group resolve to their own rows, unchanged).
+    from api.services.dup_content import CONTENT_TAGS_SQL
+    pairs = (await db.execute(
+        text(CONTENT_TAGS_SQL), {"ids": [p.post_id for p in posts]})).all()
+    tags = {}
+    if pairs:
+        ids = sorted({t for _, t in pairs})
+        locales = defaultdict(list)
+        if localize:
+            for tag_id, locale, name in (await db.execute(_TAG_LOCALE_SQL, {"ids": ids})).all():
+                locales[tag_id].append(_Named(name, locale))
+        for tag_id, post_count, category, names in (await db.execute(_TAG_VIEW_SQL, {"ids": ids})).all():
+            tags[tag_id] = _TagView(tag_id, post_count, names, category, locales.get(tag_id, ()))
+    by_post = defaultdict(list)
+    for post_id, tag_id in pairs:
+        if tag_id in tags:
+            by_post[post_id].append(tags[tag_id])
+    for post in posts:
+        set_committed_value(post, "tags", by_post.get(post.post_id, []))
+
+
+def _total_counter(base_stmt):
+    """count(db) -> (count, bytes) of a listing's set, for the search totals snapshot."""
+    sq = base_stmt.subquery()
+    stmt = select(func.count(), func.coalesce(func.sum(sq.c.file_size), 0)).select_from(sq)
+
+    async def count(session):
+        row = (await session.execute(stmt)).first()
+        return row[0] or 0, int(row[1] or 0)
+    return count
+
+
+def _pure_tag_total_counter(tag_groups, safe, query):
+    """count(db) -> (count, bytes) for a query of positive plain tags only, from post_listing alone.
+
+    post_listing holds exactly the status='ok' posts (rebuilt from post, kept by triggers) with their
+    file_size and safety, so for these queries the listing-only set is the base statement's set:
+    status/flags/safe mirror _listing_parts (advertisement included), and each token is one post_tag
+    IN semi-join, as _build_where_clauses builds it. The base-statement count probes post per matched
+    row; this shape streams the listing in parallel instead (primary EXPLAIN ANALYZE 2026-12-10:
+    1girl+sitting 580 -> 135 ms at parallel_workers=8, migration 0304). The degree is raised for this
+    statement's slice of the transaction only (the previous value is restored after)."""
+    if any(not group for group in tag_groups):
+        async def empty(session):
+            return 0, 0
+        return empty
+    where = ["l.hidden_only IS false", "l.archived IS false"]
+    if "advertisement" not in query.lower():
+        where.append("l.hidden_by_tag IS false")
+    if safe:
+        where.append("l.safety = 'safe'")
+    for group in tag_groups:
+        ids = ",".join(str(int(i)) for i in group)
+        where.append(f"l.post_id IN (SELECT post_tag.post_id FROM post_tag WHERE post_tag.tag_id IN ({ids}))")
+    stmt = text("SELECT count(*), coalesce(sum(l.file_size), 0) FROM public.post_listing l WHERE "
+                + " AND ".join(where))
+
+    async def count(session):
+        previous = (await session.execute(
+            text("SELECT current_setting('max_parallel_workers_per_gather')"))).scalar()
+        await session.execute(
+            text("SELECT set_config('max_parallel_workers_per_gather', '8', true)"))
+        try:
+            row = (await session.execute(stmt)).first()
+        finally:
+            await session.execute(
+                text("SELECT set_config('max_parallel_workers_per_gather', :previous, true)"),
+                {"previous": previous})
+        return row[0] or 0, int(row[1] or 0)
+    return count
+
+
+# ── the largest tags' totals, counted before anyone searches (kuralead 2026-12-05) ─────────────────────────────────
+# The first search of a query counts in the request (1girl ~0.9 s on primary). The WARM_TAGS largest tags (by post_count,
+# searched by their first name, with and without safe mode) get their snapshot at start and every WARM_EVERY_S: missing
+# ones are counted, and one older than WARM_STALE_S whose tables moved is counted again; a request in between serves the
+# snapshot (「約」 when moved) and refreshes it in the background as before. One API worker warms at a time (a file lock);
+# the others skip that round.
+WARM_TAGS = 50
+WARM_EVERY_S = 600
+WARM_STALE_S = 3600
+WARM_START_DELAY_S = 20
+
+
+async def warm_search_totals(session_factory, limit: int = WARM_TAGS, directory=None) -> dict:
+    import fcntl
+    import time
+    from api.read_models import post_listing as L
+    directory = directory or L.QUERY_TOTALS_DIR
+    directory.mkdir(parents=True, exist_ok=True)
+    out = {"counted": 0, "kept": 0, "skipped": False}
+    with open(directory / "warm.lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            out["skipped"] = True
+            return out
+        async with session_factory() as db:
+            first_name = (select(TagName.name).where(TagName.tag_id == Tag.tag_id)
+                          .order_by(TagName.order, TagName.tag_name_id).limit(1).scalar_subquery())
+            names = [n for n in (await db.execute(
+                select(first_name).select_from(Tag).order_by(Tag.post_count.desc().nulls_last(), Tag.tag_id)
+                .limit(limit))).scalars().all() if n]
+            changes = (await db.execute(L._SEARCH_CHANGES_SQL)).scalar() or 0
+        for name in names:
+            for safe in (False, True):
+                value = L._read_totals(L._query_path(directory, name, safe))
+                if value is not None and (value["changes"] == changes or time.time() - value["written_at"] < WARM_STALE_S):
+                    out["kept"] += 1
+                    continue
+                async with session_factory() as db:
+                    base_stmt, _, _, _ = await _listing_parts(db, name, safe)
+                    fresh = await L._scan_query(db, _total_counter(base_stmt))
+                L._write_query(L._query_path(directory, name, safe), fresh)
+                out["counted"] += 1
+    return out
+
+
+async def warm_search_totals_forever(session_factory):
+    import logging
+    log = logging.getLogger("kura.search_totals")
+    await asyncio.sleep(WARM_START_DELAY_S)
+    while True:
+        try:
+            result = await warm_search_totals(session_factory)
+            if result["counted"]:
+                log.info("search totals warmed: %s", result)
+        except Exception as exc:     # a failed round leaves the snapshots as they were; the next round tries again
+            log.warning("search totals warm-up failed: %s", type(exc).__name__)
+        await asyncio.sleep(WARM_EVERY_S)
+
+
+def _cursor_ctx(query: str, sort: str, dir_: str, safe, candidates) -> str:
+    """Binds a cursor to the listing shape it was issued for (docs/notes/list-posts-keyset-design-20261210.md)."""
+    material = f"{query}|{sort}|{dir_}|{int(bool(safe))}|{int(bool(candidates))}"
+    return _hashlib.sha256(material.encode()).hexdigest()[:8]
+
+
+def _encode_cursor(post_id: int, ctx: str) -> str:
+    raw = _json.dumps({"v": 1, "k": [post_id], "ctx": ctx}, separators=(",", ":")).encode()
+    return _b64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _decode_cursor(cursor: str, ctx: str) -> int:
+    def invalid() -> KuraError:
+        return KuraError(422, "cursor_invalid",
+                         fix="omit the cursor to restart from the first page, or pass a nextCursor from a previous response")
+    if len(cursor) > 1024:
+        raise invalid()
+    try:
+        raw = _b64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+    except Exception:
+        raise invalid()
+    if len(raw) > 512:
+        raise invalid()
+    try:
+        obj = _json.loads(raw)
+    except Exception:
+        raise invalid()
+    if not isinstance(obj, dict) or set(obj) != {"v", "k", "ctx"} or obj.get("v") != 1 or not isinstance(obj.get("ctx"), str):
+        raise invalid()
+    k = obj.get("k")
+    if not (isinstance(k, list) and len(k) == 1 and isinstance(k[0], int)
+            and not isinstance(k[0], bool) and k[0] > 0):
+        raise invalid()
+    if obj["ctx"] != ctx:
+        raise KuraError(422, "cursor_context_mismatch",
+                        fix="restart from the first page (omit cursor): the query, sort, dir, safe mode or candidates flag changed")
+    return k[0]
+
+
+@router.get("/posts", response_model=PagedResult[PostResponse])
 async def list_posts(
     localize: bool = False,
     query: str = Query("", alias="query"),
+    candidates: bool = Query(False, description="1: a bare tag term also finds the tag as a character candidate (#403)"),
     offset: int = Query(0),
     limit: int = Query(40),
+    cursor: str = Query("", description="keyset position from a previous nextCursor; when given, offset is ignored"),
     sort: str = Query("", description="id|updated — override default order"),
     dir: str = Query("desc", pattern="^(asc|desc)$"),
     db: AsyncSession = Depends(get_db),
     auth_user: Optional[User] = Depends(get_optional_user),
     safe: bool = Depends(safe_mode),
+    response: Response = None,
 ) -> PagedResult[PostResponse]:
+    from api.server_timing import Stages, sql_counter
+    stage = Stages(sql=sql_counter(db))
     limit = min(limit, 1000)
+    total_approx = False
+    if candidates:
+        query = await _with_candidates(db, query)
 
-    base_stmt, pool_id_filter = await _listing_set(db, query, safe)
+    base_stmt, pool_id_filter, page_stmt, tag_groups = await _listing_parts(db, query, safe)
+    stage("listing_set")
 
     # 単一タグ検索は post_count から正確な件数を O(1) で導く (上の docstring)。
     # totalBytes は post_count からは出せないので 0 を返す —
     # GridControls.svelte は sizeBytes=0 のとき容量表示を隠す作りなので、
     # UI 改修なしで「件数は正確・容量は非表示」に落ちる。小さい集合 (< 5 万) は
     # この経路を使わないので、そちらでは容量表示が残る。
-    _fast = await _fast_total_single_tag(db, query, safe) if query else None
+    # The fast count ignores hidden pools, so it is used only while no pool is hidden — asked first, so it is not
+    # computed (40-77 ms for 1girl on primary) just to be thrown away (kuralead 2026-12-05).
     any_hidden = await db.scalar(select(select(Pool.pool_id).where(Pool.hidden.is_(True)).exists()))
+    _fast = await _fast_total_single_tag(db, query, safe) if query and not any_hidden else None
+    stage("fast_total_and_hidden")
     if not query.strip():
-        from api.read_models.post_listing import totals
-        total, total_bytes = await totals(db,safe, apply_visibility=any_hidden)
+        from api.read_models.post_listing import totals_cached
+        from api.db.session import async_session
+        total, total_bytes, total_approx = await totals_cached(db, safe, session_factory=async_session)
     elif _fast is not None and not any_hidden:
         total, total_bytes = _fast, 0
     else:
-        _sq = base_stmt.subquery()
-        _agg = (await db.execute(
-            select(func.count(), func.coalesce(func.sum(_sq.c.file_size), 0)).select_from(_sq)
-        )).first()
-        total = _agg[0] or 0
-        total_bytes = int(_agg[1] or 0)
+        from api.read_models.post_listing import query_totals_cached
+        from api.db.session import async_session
+        counter = _pure_tag_total_counter(tag_groups, safe, query) \
+            if tag_groups is not None else _total_counter(base_stmt)
+        total, total_bytes, total_approx = await query_totals_cached(
+            db, query, safe, counter, session_factory=async_session)
+    stage("total")
 
-    base_stmt, keys, ascending = _listing_order(base_stmt, pool_id_filter, sort, dir)
+    base_stmt, keys, ascending = _listing_order(base_stmt, pool_id_filter, sort, dir, page_stmt)
     order_by = tuple(k.asc() if ascending else k.desc() for k in keys)
 
+    # Keyset position (Phase 1: post_id-only orders). A cursor names the last row of the
+    # previous page; the predicate below replaces OFFSET's scan-and-discard. Without a
+    # cursor the request is the offset path, byte for byte as before — but a post_id-order
+    # page still reads one probe row so the response can offer nextCursor for chaining.
+    ctx = _cursor_ctx(query, sort, dir, safe, candidates)
+    cursor_id = _decode_cursor(cursor, ctx) if cursor else None
+    post_id_only = len(keys) == 1 and keys[0] is Post.post_id
+    if cursor_id is not None and not post_id_only:
+        raise KuraError(422, "cursor_unsupported_order",
+                        fix="cursor paging needs the default order or sort=id; omit cursor for sort=updated and pool page order")
+    probe_limit = limit + 1 if post_id_only else limit
+
+    page_ids = await _candidate_page_ids(db, query, safe, sort, dir, pool_id_filter, offset, probe_limit,
+                                         cursor_id=cursor_id)
+    if page_ids is None and cursor_id is not None:
+        base_stmt = base_stmt.where(Post.post_id > cursor_id if ascending else Post.post_id < cursor_id)
     stmt = (
         base_stmt
         .options(*post_list_options(localize))
         .order_by(*order_by)
-        .offset(offset)
-        .limit(limit)
+        .limit(probe_limit)
+    ) if page_ids is None else (
+        # the ids already passed the listing's filters on their own side: read the rows by id, without the set's
+        # clause (its UNION would be gathered whole again for 40 ids — rows 35 ms against the tag alone's 18, 12-07)
+        select(Post).where(Post.post_id.in_(page_ids)).options(*post_list_options(localize)).order_by(*order_by)
     )
+    if page_ids is None and cursor_id is None:
+        stmt = stmt.offset(offset)
 
     result = await db.execute(stmt)
     posts = result.scalars().unique().all()
+    next_cursor = None
+    if post_id_only and len(posts) > limit:
+        next_cursor = _encode_cursor(posts[limit - 1].post_id, ctx)
+        posts = posts[:limit]
+    stage("rows_posts")     # #579: the page's posts and their eager relations, apart from the tags
+    await load_post_tags(db, posts, localize)
+    stage("rows_tags")
     pool_counts = await _pool_post_counts(db, posts)
-
-    return PagedResult(
+    stage("pool_counts")
+    results = [_serialize_post(p, auth_user, pool_counts, localize=localize) for p in posts]
+    stage("serialize")
+    ages = await _age_states(db, [p.post_id for p in posts])
+    problems = await _original_problems(db, [p.post_id for p in posts])
+    matched = await _candidate_matches(db, query, [p.post_id for p in posts])
+    for r in results:
+        r.age = ages.get(r.id)
+        r.originalProblem = problems.get(r.id, "")
+        r.candidateMatch = matched.get(r.id, [])
+    stage("marks")          # age, original problems, candidate matches
+    page = PagedResult[PostResponse](
         query=query,
-        offset=offset,
+        offset=0 if cursor_id is not None else offset,
         limit=limit,
         total=total,
         totalBytes=total_bytes,
-        results=[_serialize_post(p, auth_user, pool_counts, localize=localize) for p in posts],
+        totalApprox=total_approx,
+        nextCursor=next_cursor,
+        results=results,
     )
+    # Built and checked once here; handing FastAPI the model made it validate and serialize it again (≈13 ms of a
+    # pool page outside the handler, kuralead 2026-12-04). The declared response_model keeps the schema.
+    body = page.model_dump_json(by_alias=True)
+    stage("json")
+    return Response(content=body, media_type="application/json",
+                    headers={"Server-Timing": stage.header()})
 
 
 async def _listing_set(db: AsyncSession, query: str, safe: bool):
+    """(statement, pool_id_filter) — see _listing_parts."""
+    base_stmt, pool_id_filter, _page, _ = await _listing_parts(db, query, safe)
+    return base_stmt, pool_id_filter
+
+
+async def _candidate_page_ids(db: AsyncSession, query: str, safe: bool, sort: str, dir: str, pool_id_filter,
+                              offset: int, limit: int, cursor_id: int | None = None) -> list[int] | None:
+    """The page of a search that is one character with its candidates (`tag+cand:x`, the grid's 「候補も含める」) in
+    id order: the first offset+limit of the tag's listing and of the candidates' listing, each read down its own
+    index, merged. The union as one set must be gathered whole before it is ordered (61 ms for a 10k-post character
+    against 1 ms for the tag alone, EXPLAIN 12-07). None for any other search: it takes the set's own order.
+
+    Keyset form (cursor_id given): each arm stops at the cursor and reads `limit` down its own index; the merged
+    page lies within that union, so no arm needs more. The caller passes limit+1 to probe for a further page."""
+    terms = query.split()
+    if (len(terms) != 1 or not terms[0].startswith(_CAND_PLUS) or sort not in ("", "id") or pool_id_filter is not None
+            or not await _has_candidates(db)):
+        return None
+    name = terms[0][len(_CAND_PLUS):]
+    ascending = dir == "asc"
+    key = Post.post_id.asc() if ascending else Post.post_id.desc()
+    arms = []
+    for side in (name, "cand:" + name):    # the same listing filters as the whole set: the tag, then its candidates
+        arm, _, _, _ = await _listing_parts(db, side, safe)
+        page = arm.with_only_columns(Post.post_id).order_by(key)
+        if cursor_id is not None:
+            page = page.where(Post.post_id > cursor_id if ascending else Post.post_id < cursor_id)
+            arms.append(select(page.limit(limit).subquery()))
+        else:
+            arms.append(select(page.limit(offset + limit).subquery()))
+    merged = union(*arms).subquery()
+    order = merged.c.post_id.asc() if ascending else merged.c.post_id.desc()
+    stmt = select(merged.c.post_id).order_by(order).limit(limit)
+    if cursor_id is None:
+        stmt = stmt.offset(offset)
+    return list((await db.execute(stmt)).scalars())
+
+
+async def _listing_parts(db: AsyncSession, query: str, safe: bool):
     """The posts a listing shows, before any ordering: list_posts and get_post_index both
     take their set from here, so the index counts exactly what the grid shows (#148)."""
-    where_clauses, pool_id_filter = (await _build_where_clauses(db, query)) if query else ([], None)
+    where_clauses, pool_id_filter = (await _build_where_clauses(db, query)) if query else (_Clauses(), None)
     if safe:
         # AND safety=='safe' onto whatever the query asked for. It can only
         # narrow, so a stray `safety:unsafe` token cannot widen past the gate.
@@ -606,9 +1118,22 @@ async def _listing_set(db: AsyncSession, query: str, safe: bool):
     # pg-native (Phase 4b): browse only the displayable curated set. near_dup /
     # exact_dup / corrupt / lost / not-yet-materialized rows are hidden (they have
     # no post.data). Matches the post_displayable view used by the mockup.
-    base_stmt = select(Post).where(Post.status == "ok", post_visible(Post.post_id))
+    # The listing row carries visibility (0218, #150): a post in the listing (status ok) whose pools are not all
+    # hidden, and — unless the query names one — that carries no tag hidden from listings by tag_policy.
+    from api.read_models.post_listing import listing
+    base_stmt = (select(Post).join(listing, listing.c.post_id == Post.post_id)
+                 .where(Post.status == "ok", listing.c.hidden_only.is_(False), listing.c.archived.is_(False)))
+    # The page of a pool in page order joins pool_post (_listing_order), which already says the post is a member;
+    # there only "the pool is not hidden" is left of the membership clause. Counting keeps the clause.
+    member = getattr(where_clauses, "pool_members", {}).get(pool_id_filter) if pool_id_filter is not None else None
+    page_stmt = base_stmt
     for clause in where_clauses:
         base_stmt = base_stmt.where(clause)
+        if clause is member:
+            page_stmt = page_stmt.where(select(Pool.pool_id).where(Pool.pool_id == pool_id_filter,
+                                                                   Pool.hidden.is_(False)).exists())
+        else:
+            page_stmt = page_stmt.where(clause)
 
     # user 報告 (2026-07-23, pool 822 / post 289615): グラビア/宣伝チャート等、
     # 本編と無関係な広告ページが混入している。`advertisement` タグを新設し、
@@ -616,16 +1141,12 @@ async def _listing_set(db: AsyncSession, query: str, safe: bool):
     # post は残る。他タグの通常のブロックリストと同じ「明示検索すれば出る」
     # パターン)。
     if "advertisement" not in query.lower():
-        _ad_exists = (
-            select(PostTag.post_id)
-            .join(TagName, TagName.tag_id == PostTag.tag_id)
-            .where(PostTag.post_id == Post.post_id, TagName.name == "advertisement")
-        )
-        base_stmt = base_stmt.where(~_ad_exists.exists())
-    return base_stmt, pool_id_filter
+        base_stmt = base_stmt.where(listing.c.hidden_by_tag.is_(False))
+        page_stmt = page_stmt.where(listing.c.hidden_by_tag.is_(False))
+    return base_stmt, pool_id_filter, (page_stmt if member is not None else None), where_clauses.tag_groups
 
 
-def _listing_order(base_stmt, pool_id_filter, sort: str, dir: str):
+def _listing_order(base_stmt, pool_id_filter, sort: str, dir: str, page_stmt=None):
     """A listing's total order: (statement with any join it needs, sort keys, ascending).
     Every order ends in post_id and runs all its keys the same way, so a position is the
     count of rows whose key tuple comes before the post's — get_post_index uses exactly
@@ -644,10 +1165,20 @@ def _listing_order(base_stmt, pool_id_filter, sort: str, dir: str):
     # pagination discipline (see the pool branches' comment for why this
     # matters: a bare non-unique sort key makes LIMIT/OFFSET pagination
     # order-unstable for ties across separate query executions).
+    if pool_id_filter is not None and page_stmt is not None and sort in ("id", "updated"):
+        # #579 (12-07, pool:823 sort=updated 1.6-8 s): ordered by a post column, the planner walked the post index in
+        # that order and asked pool_post "a member?" per row — 588k rows for a 9.5k-post pool's first 40. The page
+        # starts from the pool's own members instead (OFFSET 0 keeps the subquery from being flattened back into the
+        # walk), then takes the top of a few thousand rows. Same set, same keys: get_post_index agrees (#148).
+        members = (select(PoolPost.post_id).where(PoolPost.pool_id == pool_id_filter)
+                   .offset(0).subquery("pool_members"))
+        base_stmt = page_stmt.join(members, members.c.post_id == Post.post_id)
     if sort == "id":
         return base_stmt, (Post.post_id,), ascending
     if sort == "updated":
         return base_stmt, (func.coalesce(Post.last_edit_time, Post.creation_time), Post.post_id), ascending
+    if pool_id_filter is not None and page_stmt is not None and sort not in ("id", "updated"):
+        base_stmt = page_stmt   # joined below: membership comes from the join
     if sort == "page" and pool_id_filter is not None:
         # Explicit page sort — same column as the pool default below, but dir
         # is honoured (the grid's ページ↑↓ toggle used to be a silent no-op:
@@ -675,6 +1206,7 @@ def _listing_order(base_stmt, pool_id_filter, sort: str, dir: str):
 async def get_post_index(
     post_id: int,
     query: str = Query("", alias="query"),
+    candidates: bool = Query(False, description="as /posts: the grid's 「候補も含める」"),
     sort: str = Query("", description="id|updated|page — must match the grid's sort"),
     dir: str = Query("desc", pattern="^(asc|desc)$"),
     db: AsyncSession = Depends(get_db),
@@ -688,8 +1220,10 @@ async def get_post_index(
     Safe mode must filter the SAME way list_posts does, or the index points into a
     different set than the grid and the viewer opens on the wrong neighbours.
     """
-    base_stmt, pool_id_filter = await _listing_set(db, query, safe)
-    stmt, keys, ascending = _listing_order(base_stmt, pool_id_filter, sort, dir)
+    if candidates:
+        query = await _with_candidates(db, query)
+    base_stmt, pool_id_filter, page_stmt, _ = await _listing_parts(db, query, safe)
+    stmt, keys, ascending = _listing_order(base_stmt, pool_id_filter, sort, dir, page_stmt)
     target = (await db.execute(
         stmt.with_only_columns(*keys).where(Post.post_id == post_id).limit(1))).first()
     if target is None:
@@ -753,7 +1287,16 @@ async def get_post_content(post_id: int, request: Request, db: AsyncSession = De
                 "content", post_id, request.headers.get("x-kura-census-probe"))
             return Response(bytes(data), media_type="image/webp",
                             headers={"Cache-Control": "private, no-cache"})
+    # #309: the original answered in place of a viewing copy — outside the speed guarantee; counted, an alarm
+    viewing_copy.record_fallthrough(post_id)
     return RedirectResponse(_legacy_fs_content_url(post), status_code=307)
+
+
+# A thumbnail may be kept 5 minutes (#432, 12-06): a grid page asked again for all ~40 of them on every
+# render (no-cache), and 40 at once queue behind the API's workers (p95 52-308 ms measured). The URL carries ?v=version,
+# which hiding or showing a pool raises for its posts (pools.set_pool_visibility); a hidden post leaves the listing, so
+# no new screen asks for it; a miss still checks visibility here. The full image (content) stays no-cache.
+THUMB_CACHE = "private, max-age=300"
 
 
 @router.get("/post/{post_id}/thumbnail")
@@ -761,33 +1304,42 @@ async def get_post_thumbnail(post_id: int, request: Request, db: AsyncSession = 
     if media_role.MEDIA_ROLE == "replica_redirect":
         return RedirectResponse(
             media_role.redirect_target(f"/api/post/{post_id}/thumbnail"), status_code=307)
-    post = (await db.execute(select(Post).where(Post.post_id == post_id, post_visible(Post.post_id)))).scalar_one_or_none()
-    if post is None:
-        raise KuraError(404, "post_not_found", fix="Check the post id: the post does not exist, was deleted, or is hidden in safe mode.")
-    # Rendition tables are canonical-only: a replica has neither the rows nor the files.
-    if media_role.MEDIA_ROLE == "authority":
-        stored = await renditions.response_for(db, request, post_id, "thumb")
-        if stored is not None:
-            stored.headers["Cache-Control"] = "private, no-cache"
-            return stored
-    # Post.thumbnail is deferred; fetch just this row's blob explicitly.
-    thumb = (await db.execute(
-        select(Post.thumbnail).where(Post.post_id == post_id)
-    )).scalar_one_or_none()
-    if thumb is not None:
+    # The session is closed in the finally below, before the response is sent: get_db's
+    # yield scope would otherwise hold the pooled connection until FastAPI has written the
+    # response out, and thumbnail workers run a pool of 5 — concurrent screens then queue
+    # on checkout (trainer measurement 2026-12-10). Everything the response needs is
+    # materialized inside (the rendition FileResponse streams from disk, the legacy blob is
+    # read into memory, the redirect target from loaded attributes); get_db's own close on
+    # teardown is then a no-op.
+    try:
+        post = (await db.execute(select(Post).where(Post.post_id == post_id, post_visible(Post.post_id)))).scalar_one_or_none()
+        if post is None:
+            raise KuraError(404, "post_not_found", fix="Check the post id: the post does not exist, was deleted, or is hidden in safe mode.")
+        # Rendition tables are canonical-only: a replica has neither the rows nor the files.
+        if media_role.MEDIA_ROLE == "authority":
+            stored = await renditions.response_for(db, request, post_id, "thumb")
+            if stored is not None:
+                stored.headers["Cache-Control"] = THUMB_CACHE
+                return stored
+        # Post.thumbnail is deferred; fetch just this row's blob explicitly.
+        thumb = (await db.execute(
+            select(Post.thumbnail).where(Post.post_id == post_id)
+        )).scalar_one_or_none()
+        if thumb is None:
+            # kura#56: a 307 to a file that is not there is a lie followed by a 404 on the
+            # second hop — invisible to the redirect's caller, surfacing only as a blank
+            # image. Measured 2026-09-05: 1,691 rows 307'd to a missing FS thumbnail, none
+            # regenerable (no PG data, no FS original — 1,669 status=corrupt images, 22
+            # documents). So look before pointing: if the FS thumbnail is not there, say
+            # 404 here instead of redirecting to one.
+            if not files.exists(files.names("thumbnail", post.post_id)[0]):
+                raise KuraError(404, "thumbnail_not_found", fix="Regenerate the thumbnail, or wait for the media backfill to write it.")
+            return RedirectResponse(_legacy_fs_thumbnail_url(post), status_code=307)
         media_role.note_local_media_serve(
             "thumbnail", post_id, request.headers.get("x-kura-census-probe"))
-        return Response(bytes(thumb), media_type="image/webp",
-                        headers={"Cache-Control": "private, no-cache"})
-    # kura#56: a 307 to a file that is not there is a lie followed by a 404 on the
-    # second hop — invisible to the redirect's caller, surfacing only as a blank
-    # image. Measured 2026-09-05: 1,691 rows 307'd to a missing FS thumbnail, none
-    # regenerable (no PG data, no FS original — 1,669 status=corrupt images, 22
-    # documents). So look before pointing: if the FS thumbnail is not there, say
-    # 404 here instead of redirecting to one.
-    if not files.exists(files.names("thumbnail", post.post_id)[0]):
-        raise KuraError(404, "thumbnail_not_found", fix="Regenerate the thumbnail, or wait for the media backfill to write it.")
-    return RedirectResponse(_legacy_fs_thumbnail_url(post), status_code=307)
+        return Response(bytes(thumb), media_type="image/webp", headers={"Cache-Control": THUMB_CACHE})
+    finally:
+        await db.close()
 
 
 @router.get("/post-pin-states")
@@ -806,15 +1358,68 @@ async def get_post_pin_states(
         raise KuraError(422, "invalid_ids", fix="Send ids as comma-separated integers, e.g. ?ids=1,2,3.")
     if not id_list:
         return {"states": {}}
-    rows = await db.execute(text(
-        "SELECT ptp.post_id, tn.name, ptp.state FROM post_tag_pin ptp "
-        "JOIN tag_name tn ON tn.tag_id = ptp.tag_id AND tn.ord = 0 "
-        "WHERE ptp.post_id = ANY(:ids)"),
-        {"ids": id_list})
+    # Exact-duplicate content resolution (api/services/dup_content.py, the
+    # age_pending precedent): a dup's effective pins include its exact
+    # group's pins, own pin first, present before absent. Non-dup posts
+    # resolve to their own rows only, so the shape is unchanged for them.
+    from api.services.dup_content import CONTENT_PINS_SQL, resolve_pins
+    rows = await db.execute(text(CONTENT_PINS_SQL), {"ids": id_list})
+    effective, _carried = resolve_pins(rows.all())
     out: dict[int, dict[str, str]] = {}
-    for pid, name, state in rows.all():
+    for (pid, name), state in effective.items():
         out.setdefault(pid, {})[name] = state
     return {"states": out}
+
+
+@router.put("/post/{post_id}/generation")
+async def put_generation(
+    post_id: int,
+    body: dict = Body(...),
+    db: AsyncSession = Depends(get_db),
+    auth_user: User = Depends(get_current_user),
+) -> dict:
+    """#298: how a self-made image was made, written after its upload (a maker's spool, the owner's output intake) —
+    the same record and checks as /api/upload's generation field (docs/notes/upload-generation.md). A record the
+    maker already wrote is not replaced: a different one is refused with 409."""
+    from sqlalchemy import text as _text
+    from api.services import post_generation
+    record = post_generation.parse(body)
+    if record is None:
+        raise KuraError(422, "generation_empty", fix="send at least one key", context={"accepted": list(post_generation.KEYS)})
+    if (await db.execute(_text("SELECT 1 FROM post WHERE id = :p"), {"p": post_id})).first() is None:
+        raise KuraError(404, "post_not_found", fix="Check the post id: the post does not exist.")
+    outcome = await post_generation.write(db, post_id, record)
+    if outcome == "kept":
+        await db.rollback()
+        raise KuraError(409, "generation_already_written", context={"post_id": post_id},
+                        fix="the maker's record is how the image was made and is not replaced; nothing was changed")
+    await db.commit()
+    return {"post_id": post_id, "generation": outcome}
+
+
+async def _tag_effectively_on_post(db: AsyncSession, post_id: int, tag_id: int) -> bool:
+    """Effective-tag membership across the exact group (dup_content.CONTENT_TAGS_SQL is the
+    display rule): an exact_dup shows its root's tags, so a tag only its root carries is on
+    this post too. Pin eligibility must use the set the viewer sees — keying on the post's own
+    post_tag rows alone refused locking a visible tag on a duplicate (409, post 569964) while
+    letting an absent pin contradict the root's copy of the same bytes."""
+    from api.services.dup_content import CONTENT_TAGS_SQL
+    rows = (await db.execute(text(CONTENT_TAGS_SQL), {"ids": [post_id]})).all()
+    return any(t == tag_id for _, t in rows)
+
+
+async def _effective_tag_ids(db: AsyncSession, post_id: int) -> set[int]:
+    """The post's effective tag ids: the exact-group union (see _tag_effectively_on_post)."""
+    from api.services.dup_content import CONTENT_TAGS_SQL
+    rows = (await db.execute(text(CONTENT_TAGS_SQL), {"ids": [post_id]})).all()
+    return {t for _, t in rows}
+
+
+async def _effectively_tagged(db: AsyncSession, post_ids, tag_id: int) -> set[int]:
+    """The subset of post_ids whose effective (exact-group union) tags include tag_id."""
+    from api.services.dup_content import CONTENT_TAGS_SQL
+    rows = (await db.execute(text(CONTENT_TAGS_SQL), {"ids": list(post_ids)})).all()
+    return {pid for pid, t in rows if t == tag_id}
 
 
 @router.put("/post/{post_id}/tag-pin")
@@ -830,7 +1435,10 @@ async def put_tag_pin(
     state=present を upsert し、01_post_tag_pin_guard_ins trigger がタガーの
     上書きを拒否、gt_sync の pin sync (migration 0121) が pool-free の
     positive GT (human_correction) に変換する。タグが post に付いていることが
-    前提 (無いタグの肯定は不整合なので 409)。
+    前提 (無いタグの肯定は不整合なので 409)。「付いている」は exact group の合併集合で判定する
+    (_tag_effectively_on_post): dup は root のタグも表示され施錠できるが、pin 行は対象 post
+    自身にだけ書き、group の他メンバーのタグには触らない。absent も同じ集合で判定する
+    (root にあるタグへの absent 確定は同一バイトへの矛盾になるため 409)。
     state=null = 解錠 — pin 行を削除し「意見なし」に戻す。整合性不変条件
     (user 2026-08-02「スキーマに矛盾が出ないように」): pool-free の
     human_correction GT 行は pin の写像なので、pin を消すときは同じ (tag,
@@ -857,10 +1465,7 @@ async def put_tag_pin(
         raise KuraError(404, "tag_not_found", context={"tag": tag_name}, fix="Check the spelling, or create the tag first.")
 
     if state == "absent":
-        on_post = (await db.execute(text(
-            "SELECT 1 FROM post_tag WHERE post_id = :pid AND tag_id = :tid"),
-            {"pid": post_id, "tid": tag_id})).scalar_one_or_none()
-        if on_post is not None:
+        if await _tag_effectively_on_post(db, post_id, tag_id):
             raise KuraError(409, "tag_on_post", context={"tag": tag_name, "post_id": post_id},
                             fix="「無い」の確定は付いていないタグにのみ可能です。付いているタグは外してください (外すと同じ確定になります)。")
         exists = (await db.execute(text("SELECT 1 FROM post WHERE id = :pid"), {"pid": post_id})).scalar_one_or_none()
@@ -882,10 +1487,7 @@ async def put_tag_pin(
         return {"post_id": post_id, "tag": tag_name, "pinned": "absent"}
 
     if state == "present":
-        on_post = (await db.execute(text(
-            "SELECT 1 FROM post_tag WHERE post_id = :pid AND tag_id = :tid"),
-            {"pid": post_id, "tid": tag_id})).scalar_one_or_none()
-        if on_post is None:
+        if not await _tag_effectively_on_post(db, post_id, tag_id):
             raise KuraError(409, "tag_not_on_post", context={"tag": tag_name, "post_id": post_id},
                             fix="施錠は付いているタグにのみ可能です。先にタグを付けてください。")
         await db.execute(text(
@@ -896,9 +1498,14 @@ async def put_tag_pin(
             "audit_id = NULL, pinned_at = now()"),
             {"pid": post_id, "tid": tag_id, "by": auth_user.name})
     else:
-        await db.execute(text(
+        cleared = (await db.execute(text(
             "DELETE FROM post_tag_pin WHERE post_id = :pid AND tag_id = :tid"),
-            {"pid": post_id, "tid": tag_id})
+            {"pid": post_id, "tid": tag_id})).rowcount
+        if cleared:   # a person taking a lock off is a judgement too (0250, the lead 12-05)
+            await db.execute(text(
+                "INSERT INTO post_tag_audit (post_id, actor_type, actor_id, source, added_tags, removed_tags) "
+                "VALUES (:pid, 'human', :actor, :src, '{}', '{}')"),
+                {"pid": post_id, "actor": auth_user.name, "src": f"pin_clear:{tag_name}"})
         # 不変条件: pool-free human_correction GT = 現存 pin の写像。pin を
         # 消したら pin 由来 GT も撤回 (pool 由来/implicit は対象外)。直接
         # DELETE は trg_tagger_gt_label_governed が拒否する (BUG-2, bc9787f8)
@@ -953,9 +1560,7 @@ async def put_tag_pin_bulk(
         raise KuraError(404, "tag_not_found", context={"tag": tag_name}, fix="Check the spelling, or create the tag first.")
 
     if state == "present":
-        tagged = {r[0] for r in (await db.execute(text(
-            "SELECT post_id FROM post_tag WHERE tag_id = :tid AND post_id = ANY(:ids)"),
-            {"tid": tag_id, "ids": post_ids})).all()}
+        tagged = await _effectively_tagged(db, post_ids, tag_id)
         done = 0
         for pid in post_ids:
             if pid not in tagged:
@@ -980,10 +1585,11 @@ async def put_tag_pin_bulk(
     if state == "absent":
         # 実在し、かつこのタグを持たない post だけ。audit と pin は 1 文で
         # (tag-remove-bulk と同じ形: pin が audit の id を要る)。
-        targets = [r[0] for r in (await db.execute(text(
-            "SELECT p.id FROM post p WHERE p.id = ANY(:ids) AND NOT EXISTS "
-            "(SELECT 1 FROM post_tag pt WHERE pt.post_id = p.id AND pt.tag_id = :tid)"),
-            {"tid": tag_id, "ids": post_ids})).all()]
+        existing = {r[0] for r in (await db.execute(text(
+            "SELECT p.id FROM post p WHERE p.id = ANY(:ids)"),
+            {"ids": post_ids})).all()}
+        tagged = await _effectively_tagged(db, post_ids, tag_id)
+        targets = [pid for pid in dict.fromkeys(post_ids) if pid in existing and pid not in tagged]
         if targets:
             await db.execute(text(
                 "WITH aud AS ("
@@ -1009,6 +1615,10 @@ async def put_tag_pin_bulk(
             "DELETE FROM post_tag_pin WHERE post_id = :pid AND tag_id = :tid"),
             {"pid": pid, "tid": tag_id})).rowcount
         if n:
+            await db.execute(text(
+                "INSERT INTO post_tag_audit (post_id, actor_type, actor_id, source, added_tags, removed_tags) "
+                "VALUES (:pid, 'human', :actor, :src, '{}', '{}')"),
+                {"pid": pid, "actor": auth_user.name, "src": f"pin_clear:{tag_name}"})
             await db.execute(text(
                 "SELECT tagger_governed_retract_pin_gt(:tag, :pid)"),
                 {"tag": tag_name, "pid": pid})
@@ -1142,10 +1752,26 @@ async def get_post(
         raise KuraError(404, "post_not_found", fix="Check the post id: the post does not exist, was deleted, or is hidden in safe mode.")
     pool_counts = await _pool_post_counts(db, [post])
     latest_tagging = await _latest_auto_tag_provenance(db, post_id)
-    pin_rows = await db.execute(text(
-        "SELECT tag_id, state FROM post_tag_pin WHERE post_id = :pid"), {"pid": post_id})
-    pin_states = {tid: state for tid, state in pin_rows.all()}
-    return _serialize_post(post, auth_user, pool_counts, latest_tagging, pin_states, localize=localize)
+    # Effective tags/pins for an exact-duplicate group (dup_content): the
+    # detail view must agree with the list paths (load_post_tags /
+    # get_post_pin_states), which already resolve through the group root.
+    await load_post_tags(db, [post], localize)
+    from api.services.dup_content import CONTENT_PINS_SQL, resolve_pins
+    pin_rows = (await db.execute(text(CONTENT_PINS_SQL), {"ids": [post_id]})).all()
+    effective_pins, _carried = resolve_pins(pin_rows)
+    pin_names = {tag: state for (pid, tag), state in effective_pins.items() if pid == post_id}
+    pin_states = {}
+    if pin_names:
+        id_rows = (await db.execute(
+            text("SELECT tag_id, name FROM tag_name WHERE ord = 0 AND name = ANY(:names)"),
+            {"names": sorted(pin_names)})).all()
+        pin_states = {tid: pin_names[name] for tid, name in id_rows}
+    origin_rows = await db.execute(text("SELECT tag_id, origin, origin_unit FROM post_tag WHERE post_id = :p"), {"p": post_id})
+    tag_origins = {tid: (origin, unit) for tid, origin, unit in origin_rows.all()}
+    out = _serialize_post(post, auth_user, pool_counts, latest_tagging, pin_states, localize=localize,
+                          tag_origins=tag_origins)
+    out.originalProblem = (await _original_problems(db, [post_id])).get(post_id, "")
+    return out
 
 
 async def _get_or_create_tag(db: AsyncSession, name: str) -> Tag:
@@ -1196,6 +1822,16 @@ async def update_post(
     auth_user: User = Depends(get_current_user),
     localize: bool = False,
 ) -> PostResponse:
+    # One edit of a post at a time (owner 2026-11-29: the same PATCH twice in one second, on
+    # two workers, both read version N, both inserted the added tag, and the second failed on
+    # post_tag_pkey as a 500). The row lock comes before the version is read, so the later
+    # request waits, then reads N+1 and is told 409. FOR NO KEY UPDATE is the tagger's own
+    # lock (services/tagging.py), which serializes it against machine completions too, and
+    # leaves FK key-share checks on the post free.
+    locked = await db.execute(
+        select(Post.post_id).where(Post.post_id == post_id).with_for_update(key_share=True))
+    if locked.scalar_one_or_none() is None:
+        raise KuraError(404, "post_not_found", fix="Check the post id: the post does not exist, was deleted, or is hidden in safe mode.")
     stmt = (
         select(Post)
         .where(Post.post_id == post_id)
@@ -1238,7 +1874,17 @@ async def update_post(
     new_tags: list[Tag] = await get_or_create_tags(
         db, [n.strip() for n in body.tags if n.strip()])
 
-    post.tags = new_tags
+    # Diff against the EFFECTIVE set (exact-group union, dup_content): the body a client sends
+    # back is the displayed union, so root-only tags are neither newly added (materializing them
+    # as this duplicate's own rows would freeze them here when the root later removes them, and
+    # would pin decisions the human never made) nor removable from here — removing one records
+    # an absent pin on this post only; the root's own row is another member's tag and stays.
+    new_by_id: dict[int, Tag] = {t.tag_id: t for t in new_tags}
+    effective_ids = await _effective_tag_ids(db, post_id)
+    added_ids = [tid for tid in new_by_id if tid not in effective_ids]
+    removed_ids = [tid for tid in effective_ids if tid not in new_by_id]
+    post.tags = [t for tid, t in old_by_id.items() if tid in new_by_id] \
+        + [new_by_id[tid] for tid in added_ids]
 
     if body.safety is not None:
         post.safety = body.safety
@@ -1255,9 +1901,6 @@ async def update_post(
     # edit reverses the earlier decision (ON CONFLICT DO UPDATE — safe here:
     # post_tag_pin is deliberately outside the replication mesh, so the
     # 00_*_dup_skip insert-swallowing trigger pattern does not apply to it).
-    new_by_id: dict[int, Tag] = {t.tag_id: t for t in new_tags}
-    added_ids = [tid for tid in new_by_id if tid not in old_by_id]
-    removed_ids = [tid for tid in old_by_id if tid not in new_by_id]
     if added_ids or removed_ids:
         # Primary names via a direct tag_name query, NOT tag.names. 元の理由は
         # 「_get_or_create_tag が names を eager load しない → 触ると lazy-load で
@@ -1302,7 +1945,16 @@ async def update_post(
                  "by": auth_user.name, "aid": audit_id},
             )
 
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as e:
+        # A writer that does not take the post lock added the same tag meanwhile: the
+        # edit was made against a post that changed, which is the version conflict.
+        if "post_tag_pkey" not in str(e.orig):
+            raise
+        await db.rollback()
+        raise KuraError(409, "version_conflict", context={"sent": body.version},
+                        fix="Reload the post and retry with its current version.") from e
 
     # Re-query with full eager loading (db.refresh doesn't load nested relationships)
     stmt2 = (
@@ -1320,6 +1972,9 @@ async def update_post(
     )
     result2 = await db.execute(stmt2)
     post = result2.scalar_one()
+    # The response shows the same effective (exact-group union) tags as the detail view;
+    # the edit above no longer materializes a duplicate's group tags as its own rows.
+    await load_post_tags(db, [post], localize)
 
     return _serialize_post(post, auth_user, localize=localize)
 
@@ -1430,7 +2085,7 @@ async def toggle_favorite(
         row = (await db.execute(
             select(Post.status, Post.duplicate_of).where(Post.post_id == post_id)
             .with_for_update(read=True))).first()
-        if row is None or row.status != "exact_dup" or row.duplicate_of is None:
+        if row is None or row.status not in ("exact_dup", "pixel_dup") or row.duplicate_of is None:
             break
         followed.append(post_id)
         if row.duplicate_of in followed or len(followed) >= MAX_DUPLICATE_HOPS:

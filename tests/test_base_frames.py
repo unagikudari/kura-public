@@ -102,6 +102,9 @@ def test_frames_and_training_share_one_exclusion_list():
     from api.tagger_core import post_exclusion
 
     assert base_frames.YOUTH_TAGS is post_exclusion.YOUTH_TAGS
-    sql = post_exclusion.not_excluded("p.id")
+    # training reads the exclusion set (0219), whose name rules are seeded from this same list
+    from api.read_models.learning_exclusion import SCHEMA
+    assert "post_learning_exclusion" in post_exclusion.not_excluded("p.id")
+    rules = SCHEMA.read_text()
     for name in post_exclusion.YOUTH_TAGS + post_exclusion.YOUTH_NAMED_TAGS + (post_exclusion.OPT_OUT_TAG,):
-        assert f"'{name}'" in sql
+        assert f"'{name}'" in rules

@@ -49,7 +49,7 @@ async def apply(db, owner: int, key: UUID, targets: list[tuple[int, int]], add: 
         return {**await operation(db, owner, key), "replayed": True}
     locked = (await db.execute(text("""
         SELECT a.id,b.byte_size FROM collector_next.asset a JOIN collector_next.blob b ON b.id=a.blob_id
-        WHERE a.owner_id=:o AND a.id=ANY(CAST(:ids AS bigint[])) ORDER BY a.id FOR UPDATE OF a
+        WHERE a.owner_id=:o AND a.id=ANY(CAST(:ids AS bigint[])) ORDER BY a.id FOR NO KEY UPDATE OF a
     """), {"o": owner, "ids": asset_ids})).mappings().all()
     byte_sizes = {r["id"]: r["byte_size"] for r in locked}
     if len(locked) != len(asset_ids):
@@ -197,6 +197,13 @@ async def history(db, owner, asset, limit=30):
     """), {"o": owner, "a": asset, "lim": limit})).mappings()]
 
 
+# An edit serializes on its assets, but never changes their key: FOR NO KEY UPDATE, not FOR UPDATE. FOR UPDATE also
+# blocks the FOR KEY SHARE that a foreign-key check takes — tag_usage's cover (owner_id, representative_asset_id)
+# references asset — so two edits on different assets sharing a tag could each hold its asset, update the tag's
+# cover to the other's asset and wait on it: a deadlock (#323, seen under the parallel suite 12-06).
+REBUILD_ASSET_LOCK = "SELECT id FROM collector_next.asset WHERE owner_id=:o AND id=:a FOR NO KEY UPDATE"
+
+
 async def rebuild_asset(db, owner, asset):
     """Explicit maintenance path: rebuild one asset from immutable evidence.
 
@@ -205,7 +212,7 @@ async def rebuild_asset(db, owner, asset):
     assets can safely apply their deltas after this transaction commits.
     """
     params = {"o": owner, "a": asset}
-    if not (await db.execute(text("SELECT id FROM collector_next.asset WHERE owner_id=:o AND id=:a FOR UPDATE"), params)).first():
+    if not (await db.execute(text(REBUILD_ASSET_LOCK), params)).first():
         raise NotFound("メディアが見つかりません。")
     if (await db.execute(text("""
         SELECT 1 FROM collector_next.label_observation e JOIN collector_next.label_operation o

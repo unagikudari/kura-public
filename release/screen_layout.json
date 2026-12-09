@@ -1,0 +1,27 @@
+{
+ "about": "Layout declarations written in screens (#385, docs/notes/ui-layout-scroll.md): each may only shrink; tighten with scripts/devtools/screen_layout.py --tighten",
+ "debts": {
+  "web/src/routes/+layout.svelte": 8,
+  "web/src/routes/+page.svelte": 39,
+  "web/src/routes/artists/+page.svelte": 22,
+  "web/src/routes/dashboards/age/+page.svelte": 13,
+  "web/src/routes/dashboards/tasks/+page.svelte": 2,
+  "web/src/routes/lab/collector/+page.svelte": 10,
+  "web/src/routes/lab/collector/existing/+page.svelte": 4,
+  "web/src/routes/login/+page.svelte": 4,
+  "web/src/routes/post/[id]/+page.svelte": 43,
+  "web/src/routes/post/[id]/censor/+page.svelte": 7,
+  "web/src/routes/settings/+page.svelte": 3,
+  "web/src/routes/settings/backup/+page.svelte": 4,
+  "web/src/routes/settings/censored-twins/+page.svelte": 3,
+  "web/src/routes/settings/operator/+page.svelte": 1,
+  "web/src/routes/similar/+page.svelte": 14,
+  "web/src/routes/status/+page.svelte": 2,
+  "web/src/routes/tagger-dashboard/+page.svelte": 6,
+  "web/src/routes/tagger-release-review/[registration]/+page.svelte": 1,
+  "web/src/routes/tagger-review/[queue]/+page.svelte": 36,
+  "web/src/routes/tags/+page.svelte": 20,
+  "web/src/routes/tags/edit/+page.svelte": 10,
+  "web/src/routes/tags/manage/+page.svelte": 19
+ }
+}

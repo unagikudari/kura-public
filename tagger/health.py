@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-# Description: tagger lifecycle health check — reports anomalies to the broker via report_signal, re-flags regressed tags as head_candidate
+# Description: tagger lifecycle health check — reports anomalies to the journal, re-flags regressed tags as head_candidate
 # Kind: tool
-# Effects: mostly read-only (kura DB) + reports to broker; one governed write path for regression re-flagging
+# Effects: mostly read-only (kura DB) + one journal line per anomaly; one governed write path for regression re-flagging
 # Runs-on: primary
 """tagger/health.py — continuous health check for the tagger lifecycle
 (plan:kura-tagger-lifecycle-redesign Step 18).
 
 Read-only against kura's own DB (0078's tagger_lifecycle/tagger_fleet
 views + tagger_reconciler_state/tagger_lifecycle_lock) -- never mutates
-anything. Reports anomalies to the broker via report_signal_cli.py
-(fire-and-forget, matches that script's own non-fatal-on-broker-down
-contract) so they show up wherever the fleet already watches signals,
-instead of requiring someone to know to poll kura specifically.
+anything. Reports each anomaly as one ``[health] signal`` line on stderr (the timer's
+journal). 2026-11-29: it used to hand them to broker's report_signal_cli.py, which
+the broker's retirement left absent -- every anomaly spawned a process that failed. The
+lifecycle health panel (api/services/lifecycle_health.py) is where they are shown.
 
 Checks implemented this pass:
   - lifecycle consistency violations (tagger_lifecycle.consistency IS NOT
@@ -50,7 +50,6 @@ rejection logging would require log scanning, not a DB query.
 from __future__ import annotations
 
 import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -69,23 +68,9 @@ STALE_LEASE_GRACE_SECONDS = 3600
 # regression_accuracy_threshold/regression_min_gt_labels: dashboard-
 # editable via tagger_config (migration 0098, api/tagger_core/config.py) -- were
 # hardcoded constants here, moved per the same directive.
-REPORT_SIGNAL_CLI = os.environ.get(
-    "KURA_REPORT_SIGNAL_CLI",
-    os.path.expanduser("~/broker/scripts/report_signal_cli.py"),
-)
-
-
 def _report(key: str, urgency: int, detail: str) -> None:
-    """Fire-and-forget, matches report_signal_cli.py's own non-fatal
-    contract -- a health-check script must never crash the timer unit
-    because the broker happened to be unreachable."""
-    try:
-        subprocess.run(
-            [sys.executable, REPORT_SIGNAL_CLI, "tagger-health", key, str(urgency), detail],
-            timeout=15, check=False,
-        )
-    except Exception as e:  # noqa: BLE001
-        print(f"[health] report_signal failed (non-fatal): {e}", file=sys.stderr)
+    """One journal line per anomaly (the broker these went to is retired)."""
+    print(f"[health] signal tagger-health/{key} urgency={urgency}: {detail}", file=sys.stderr, flush=True)
 
 
 async def check_consistency(db) -> list[dict]:

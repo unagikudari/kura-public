@@ -9,6 +9,7 @@ Perf note: the GROUP BY scans the whole ``post`` table per page (~0.5 M rows).
 Fine for a low-QPS browse page; if it grows hot, back it with a materialized
 view refreshed on ingest.
 """
+from api.services.image_formats import open_image
 import asyncio
 import io
 
@@ -25,8 +26,8 @@ def _change_pct(ta: bytes, tb: bytes):
     32px grayscale thumbnails, as a percent. ~0% = identical repost, a few % = a
     localized edit (censor/text). Cheap enough to compute per page render."""
     try:
-        a = Image.open(io.BytesIO(ta)).convert("L").resize((32, 32))
-        b = Image.open(io.BytesIO(tb)).convert("L").resize((32, 32))
+        a = open_image(io.BytesIO(ta)).convert("L").resize((32, 32))
+        b = open_image(io.BytesIO(tb)).convert("L").resize((32, 32))
         return round(ImageStat.Stat(ImageChops.difference(a, b)).mean[0] / 255 * 100, 1)
     except Exception:
         return None
@@ -42,7 +43,48 @@ def _thumb(post_id: int, version: int) -> str:
     return f"/api/post/{post_id}/thumbnail?v={version}"
 
 
-@router.get("/similar")
+def canonical():
+    """similar_cluster is canonical-only (0248): a replica answers 503 and names the canonical API, as /api/age does."""
+    import os
+    from api.errors import KuraError
+    if os.environ.get("KURA_DB_ROLE", "canonical").lower() != "canonical":
+        raise KuraError(503, "similar_canonical_required", fix="Use the canonical Kura API for /api/similar.")
+
+
+async def _from_table(db, offset: int, limit: int, pairs_only: bool, untrained_only: bool):
+    """(rows like the old grouping's (h, ids, c, mx, change), total) from similar_cluster, or None before its first full
+    pass completed. Visibility is decided here, per member: a cluster with fewer than two visible members is left out
+    (the page may then hold fewer than `limit`; total counts the table's clusters)."""
+    from types import SimpleNamespace
+    from api.services.pool_visibility import post_visible_sql
+    ready = (await db.execute(text(
+        "SELECT to_regclass('public.similar_cluster_pass') IS NOT NULL"))).scalar()
+    if not ready or (await db.execute(text(
+            "SELECT completed_at FROM similar_cluster_pass WHERE id = 1"))).scalar() is None:
+        return None
+    where = ["true"]
+    if pairs_only:
+        where.append("has_censored AND has_uncensored")
+        if untrained_only:
+            where.append("NOT trained")
+    w = " AND ".join(where)
+    rows = (await db.execute(text(
+        f"SELECT encode(perceptual_hash, 'hex') AS h, members, n, max_post_id, change_pct FROM similar_cluster "
+        f"WHERE {w} ORDER BY max_post_id DESC LIMIT :lim OFFSET :off"), {"lim": limit, "off": offset})).mappings().all()
+    total = (await db.execute(text(f"SELECT count(*) FROM similar_cluster WHERE {w}"))).scalar() or 0
+    ids = [pid for r in rows for pid in r["members"]]
+    visible = {r[0] for r in await db.execute(text(
+        f"SELECT p.id FROM post p WHERE p.id = ANY(:ids) AND p.status = 'ok' AND {post_visible_sql('p.id')}"),
+        {"ids": ids})} if ids else set()
+    out = []
+    for r in rows:
+        seen = [pid for pid in r["members"] if pid in visible]
+        if len(seen) >= 2:
+            out.append(SimpleNamespace(h=r["h"], ids=seen, c=len(seen), mx=max(seen), change=r["change_pct"]))
+    return out, total
+
+
+@router.get("/similar", dependencies=[Depends(canonical)])
 async def list_similar(
     offset: int = Query(0, ge=0),
     limit: int = Query(24, ge=1, le=100),
@@ -57,7 +99,11 @@ async def list_similar(
     from api.services.pool_visibility import post_visible_sql
     visible = post_visible_sql("p.id")
 
-    if pairs_only:
+    from_table = await _from_table(db, offset, limit, pairs_only, untrained_only)
+    table_rows = from_table[0] if from_table is not None else None
+    if from_table is not None:
+        rows, table_total = from_table
+    elif pairs_only:
         # Only clusters holding BOTH a censored and an uncensored member — the
         # censored↔uncensored pairs used as decensor / detector training teachers.
         # untrained=1 → drop clusters that already fed the detector training set
@@ -99,7 +145,7 @@ async def list_similar(
         """)
         rows = (await db.execute(sql, {"lim": limit, "off": offset})).all()
 
-    total = rows[0].total if rows else 0
+    total = table_total if from_table is not None else (rows[0].total if rows else 0)
 
     ids = [pid for r in rows for pid in r.ids]
     detail: dict[int, tuple] = {}
@@ -117,8 +163,9 @@ async def list_similar(
         for (pid,) in (await db.execute(cstmt, {"ids": ids, "ctags": list(CENSOR_TAGS)})).all():
             censored.add(pid)
 
-    # lightweight per-cluster change-rate: diff the first two members' thumbnails
-    pair_ids = [pid for r in rows for pid in r.ids[:2]]
+    # lightweight per-cluster change-rate: diff the first two members' thumbnails (kept in similar_cluster once
+    # its pass completed; computed here only on the old path)
+    pair_ids = [] if table_rows is not None else [pid for r in rows for pid in r.ids[:2]]
     thumbs: dict[int, bytes] = {}
     if pair_ids:
         tstmt = text("select id, thumbnail from post where id in :ids").bindparams(
@@ -134,7 +181,8 @@ async def list_similar(
             out[r.h] = (_change_pct(thumbs[two[0]], thumbs[two[1]])
                         if len(two) >= 2 and two[0] in thumbs and two[1] in thumbs else None)
         return out
-    changes = await asyncio.get_event_loop().run_in_executor(None, _calc_changes)
+    changes = ({r.h: r.change for r in rows} if table_rows is not None
+               else await asyncio.get_event_loop().run_in_executor(None, _calc_changes))
 
     clusters = []
     for r in rows:

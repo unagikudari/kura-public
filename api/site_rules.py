@@ -40,6 +40,10 @@ _WALK_DOMAINS: set[str] = set()
 _PLATFORM_UNCENSORED: dict[str, bool] = {}
 _SEARCH_SOURCE_PATTERNS: list[tuple[str, bool]] = []  # (regex, feed のみか)
 _NO_PRECREATE_DOMAINS: set[str] = set()
+_GALLERY_HOST_PATTERNS: list[str] = []              # gallery site の host を指す SQL 正規表現片
+_DECLARATIONS: dict[str, dict] = {}                # site -> 値表・source pattern・work_ref pattern
+_STATE_GUARDS: list[tuple] = []                    # (key, label, reader, renderer) 拡張の state file を読む health fact
+_POOL_CHANNEL_PATTERNS: list[str] = []             # pool URL から channel id を抜く SQL 正規表現 (group 1)
 
 _loaded = False
 
@@ -115,6 +119,37 @@ def register_search_source_pattern(regex: str, *, feed: bool = False) -> None:
     _SEARCH_SOURCE_PATTERNS.append((regex, feed))
 
 
+def register_gallery_host_pattern(regex: str) -> None:
+    """gallery site の host を指す SQL (POSIX) 正規表現片。author 抽出 (pool 名の
+    先頭 [artist]) が「gallery の pool か」を判定するのに使う。"""
+    _GALLERY_HOST_PATTERNS.append(regex)
+
+
+def register_source_declaration(site: str, *, values, source_pattern: str,
+                                work_ref_pattern) -> None:
+    """取得元の自己宣言を登録する: key ごとの値表 (raw → 正規化値)、その site の
+    post を source URL でrecognise する SQL pattern、そして work id を抜く正規表現。"""
+    _DECLARATIONS[site] = {
+        "values": values,
+        "source_pattern": source_pattern,
+        "work_ref": (re.compile(work_ref_pattern) if isinstance(work_ref_pattern, str)
+                     else work_ref_pattern),
+    }
+
+
+def register_state_guard(key: str, *, label: str, reader, renderer=None) -> None:
+    """拡張が書く state file を読む health fact を登録する。reader は fact dict か
+    None (この node に consumer がいない) を返す無引数 callable、renderer は
+    (fact, escape) -> str の描画 callable。core は組み立てと描画の呼び出しだけを持つ。"""
+    _STATE_GUARDS.append((key, label, reader, renderer))
+
+
+def register_pool_channel_pattern(regex: str) -> None:
+    """pool URL から channel id を抜く SQL 正規表現 (group 1 が channel id)。
+    宣言された channel の pool への author 帰属に使う。"""
+    _POOL_CHANNEL_PATTERNS.append(regex)
+
+
 def platform_uncensored_default(platform: str | None) -> bool | None:
     _ensure_loaded()
     return _PLATFORM_UNCENSORED.get((platform or "").lower())
@@ -131,6 +166,61 @@ def search_source_regex(*, include_feeds: bool = False) -> str:
     if not pats:
         return "$^"          # POSIX ERE で決して一致しない
     return "|".join(f"({p})" for p in pats)
+
+
+def gallery_host_regex() -> str:
+    """gallery site の host を指す SQL 正規表現。登録が無ければ**何にも一致しない**
+    (gallery でない pool は author 抽出の対象にならないだけのはずが、全部に一致
+    させると無関係な pool 名から author を捏造する)。"""
+    _ensure_loaded()
+    if not _GALLERY_HOST_PATTERNS:
+        return "$^"
+    return "|".join(f"({p})" for p in _GALLERY_HOST_PATTERNS)
+
+
+def declaration_sites() -> list[str]:
+    _ensure_loaded()
+    return sorted(_DECLARATIONS)
+
+
+def declaration_values(site: str) -> dict:
+    _ensure_loaded()
+    return _DECLARATIONS.get(site, {}).get("values", {})
+
+
+def normalise_declaration(site: str, key: str, raw: str) -> str:
+    """宣言の raw 値を正規化値へ。未知の site/key/raw は KeyError (呼ぶ側が 422 へ)。"""
+    _ensure_loaded()
+    return _DECLARATIONS[site]["values"][key][raw.strip()]
+
+
+def declaration_source_pattern(site: str) -> str | None:
+    _ensure_loaded()
+    return _DECLARATIONS.get(site, {}).get("source_pattern")
+
+
+def declaration_work_ref(site: str, source: str | None) -> str | None:
+    _ensure_loaded()
+    decl = _DECLARATIONS.get(site)
+    if decl is None:
+        return None
+    m = decl["work_ref"].search(source or "")
+    return next((g for g in m.groups() if g), None) if m else None
+
+
+def state_guards() -> list[tuple]:
+    """登録された state guard (key, label, reader, renderer) の一覧。"""
+    _ensure_loaded()
+    return list(_STATE_GUARDS)
+
+
+def pool_channel_regex() -> str:
+    """宣言 channel の pool URL を指す SQL 正規表現 (group 1 = channel id)。
+    登録が無ければ**何にも一致しない** (帰属は宣言がある場合だけ付く)。"""
+    _ensure_loaded()
+    if not _POOL_CHANNEL_PATTERNS:
+        return "$^"
+    return "|".join(_POOL_CHANNEL_PATTERNS)
 
 
 def _ensure_loaded() -> None:

@@ -308,7 +308,7 @@ def test_non_upload_sha256_race_reapplies_losing_request(harness, monkeypatch):
     async def scenario():
         async with harness() as h:
             winner_id = None
-            async def competing_writer(db_, post, data, thumb):
+            async def competing_writer(db_, post, data, thumb, rendition=None):
                 nonlocal winner_id
                 # This writer intentionally bypasses the upload advisory lock.
                 async with h.sessions() as db:
@@ -323,7 +323,7 @@ def test_non_upload_sha256_race_reapplies_losing_request(harness, monkeypatch):
                     await db.execute(sa.text("INSERT INTO test_tag_membership VALUES (:id, 'winner')"), {"id": winner_id})
                     h.names("content", winner_id, "image/png")[0].write_bytes(data)
                     await db.commit()
-                return await materialize(db_, post, data, thumb)
+                return await materialize(db_, post, data, thumb, rendition)
             monkeypatch.setattr(U, "_synchronous_materialize", competing_writer)
             result = await h.send(png("red"), "loser", "pool-loser")
             assert result["duplicate"] and result["id"] == winner_id
@@ -444,8 +444,12 @@ def test_a_commit_with_an_unknown_outcome_keeps_the_original(harness):
             async with h.sessions() as db:
                 commit = db.commit
                 async def committed_then_lost():
+                    # The upload's own commit (the post is in this transaction),
+                    # not the one that hands back the auth read's connection.
+                    wrote = (await db.execute(sa.text("SELECT count(*) FROM post"))).scalar()
                     await commit()
-                    raise ConnectionResetError("connection lost after COMMIT")
+                    if wrote:
+                        raise ConnectionResetError("connection lost after COMMIT")
                 db.commit = committed_then_lost
                 with pytest.raises(ConnectionResetError):
                     await U.store(db, png("red"), filename="a.png", tags="a")
@@ -494,4 +498,75 @@ def test_legacy_duplicate_identity_backfill_preserves_existing_view(harness):
             async with h.sessions() as db:
                 assert bytes((await db.execute(query, {'id': first['id']})).scalar_one()) == original_view
                 assert (await db.execute(sa.select(Post.sha256).where(Post.post_id == first['id']))).scalar_one() == hashlib.sha256(data).digest()
+    asyncio.run(scenario())
+
+
+def test_decoding_and_transcoding_hold_no_db_connection(harness, monkeypatch):
+    """2026-11-29 19:14: uploads ran over 60 s ten at a time, each holding a pool
+    connection the whole time (the auth lookup opened the transaction; hashing,
+    decoding and the WebP transcode ran inside it) — the pool emptied and other
+    requests 500'd. The CPU half now runs with the connection handed back."""
+    media_of = U._media_of
+    seen = []
+    async def scenario():
+        async with harness() as h:
+            pool = h.sessions.kw["bind"].pool
+            def watched(data, filename):
+                seen.append(pool.checkedout())
+                return media_of(data, filename)
+            monkeypatch.setattr(U, "_media_of", watched)
+            async with h.sessions() as db:
+                # What get_current_user does first: a read that opens the transaction.
+                await db.execute(sa.text("SELECT 1"))
+                assert db.in_transaction()
+                result = await U.upload_post(
+                    file=UploadFile(io.BytesIO(png("navy")), filename="a.png"), tags="a",
+                    source="", safety="safe", pool="", pool_source_url="", collection_url="",
+                    artist_tags="", db=db, user=None)
+            assert json.loads(result.body)["status"] == "ok" if hasattr(result, "body") else result["status"] == "ok"
+            assert seen == [0]
+    asyncio.run(scenario())
+
+
+def test_a_stored_original_is_not_transcoded_again(harness, monkeypatch):
+    """Most re-ingested pages are stored already: the duplicate costs a hash, not a transcode."""
+    calls = []
+    media_of = U._media_of
+    def counted(data, filename):
+        calls.append(filename)
+        return media_of(data, filename)
+    monkeypatch.setattr(U, "_media_of", counted)
+    async def scenario():
+        async with harness() as h:
+            first = await h.send(png("teal"), "a", "pool-a")
+            again = await h.send(png("teal"), "b", "pool-b")
+            assert again["id"] == first["id"] and again["duplicate"]
+            assert len(calls) == 1
+    asyncio.run(scenario())
+
+
+def test_a_slow_upload_is_logged_with_where_its_time_went(harness, monkeypatch, caplog):
+    monkeypatch.setattr(U, "UPLOAD_SLOW_S", 0.0)
+    async def scenario():
+        async with harness() as h:
+            await h.send(png("olive"))
+    with caplog.at_level("WARNING", logger="kura.upload"):
+        asyncio.run(scenario())
+    assert any("slow upload" in r.getMessage() and "without a connection" in r.getMessage()
+               for r in caplog.records)
+
+
+def test_the_write_transaction_carries_its_own_time_limits(harness):
+    """A stuck holder is ended by PostgreSQL instead of keeping its connection."""
+    async def scenario():
+        async with harness() as h:
+            async with h.sessions() as db:
+                captured = {}
+                async def record(db, ingested):
+                    captured["idle"] = (await db.execute(sa.text("SHOW idle_in_transaction_session_timeout"))).scalar()
+                    captured["lock"] = (await db.execute(sa.text("SHOW lock_timeout"))).scalar()
+                from api import extension_api
+                await extension_api.upload(db, UploadFile(io.BytesIO(png("maroon")), filename="a.png"),
+                                           record=record)
+            assert captured == {"idle": "30s", "lock": "30s"}
     asyncio.run(scenario())

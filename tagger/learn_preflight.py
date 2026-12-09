@@ -7,7 +7,11 @@ import json
 DEPENDENCIES = {'numpy':'numpy', 'Pillow':'PIL.Image', 'onnxruntime':'onnxruntime',
                 'huggingface-hub':'huggingface_hub', 'av':'av', 'requests':'requests',
                 'timm':'timm', 'torchvision':'torchvision', 'psycopg2-binary':'psycopg2',
-                'torch':'torch'}
+                'torch':'torch',
+                # the patched floors tagger/requirements.txt pins (2026-11-11); a worker below one is not the declared
+                # environment, so the preflight imports them like the rest
+                'anyio':'anyio', 'certifi':'certifi', 'filelock':'filelock', 'setuptools':'setuptools',
+                'urllib3':'urllib3'}
 
 
 def probe(tag, event):

@@ -34,6 +34,8 @@ from PIL import Image
 from api.config import DATABASE_URL_SYNC, ORIGINAL_ARCHIVE_ROOT
 from api.services import files, renditions
 from api.services.media_materialize import motion_signature
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from api.node_declaration import path as declaration_path  # noqa: E402  (the delivered copy, #192)
 
 NAME = re.compile(r'^(\d+)_([0-9a-f]{16})\.(jpg|jpeg|png|webp)$')
 MAX_SIZE = 32*1024**2
@@ -86,21 +88,30 @@ class MountGuard:
                     source_device=self.source_dev,archive_id=self.identity,format=1)
 
 
+def _flock(lock,mode,wait_s):
+    deadline=time.monotonic()+wait_s
+    while True:
+        try:return fcntl.flock(lock,mode|fcntl.LOCK_NB)
+        except BlockingIOError:
+            if time.monotonic()>=deadline:raise
+            time.sleep(1)
+
+
 @contextmanager
-def archive_lock(guard):
+def archive_lock(guard,wait_s=0):
     guard.check()
     with (guard.root/'.lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        _flock(lock,fcntl.LOCK_EX,wait_s)
         if guard.source is None:      # run-remote: the aliases are switched on the source node
             yield
             return
         # Do not race an fs-name migration while changing its legacy aliases.
         with (guard.source.parent/'.fs_salt_migrate.lock').open('a') as migration:
-            fcntl.flock(migration,fcntl.LOCK_SH|fcntl.LOCK_NB)
+            _flock(migration,fcntl.LOCK_SH,wait_s)
             yield
 
 
-DECLARATION=Path(__file__).resolve().parents[1]/'tagger'/'deploy'/'nodes.json'   # per-node declarations; KURA_NODES_DECLARATION overrides, as in tagger/kura_db.py
+DECLARATION=declaration_path()   # the delivered per-node declarations (api/node_declaration.py, #192)
 
 
 def _header_digest(path):
@@ -114,7 +125,7 @@ def declared_plan(node=None):
     the per-node declarations every deploy reads, reviewed in git): its path and the sha256 of
     its header, so a plan re-made at the same path is not mistaken for the declared one."""
     node=node or socket.gethostname().split('.')[0]
-    path=Path((os.environ.get('KURA_NODES_DECLARATION') or '').strip() or DECLARATION)
+    path=declaration_path()
     entry=(json.loads(path.read_text()).get('nodes',{}).get(node) or {}).get('original_archive')
     if not entry:raise RuntimeError(f'no original archive plan is declared for {node} (nodes.{node}.original_archive in tagger/deploy/nodes.json)')
     return Path(entry['plan']),entry['header_sha256']
@@ -182,7 +193,13 @@ def _inventory_local(path,guard):
                   (st.st_dev,st.st_ino,int(match[1]),match[3],st.st_size,st.st_mtime_ns,st.st_nlink,st.st_blocks*512))
                 plan.execute('INSERT INTO aliases VALUES(?,?,?)',(entry.name,st.st_dev,st.st_ino))
     pg=psycopg2.connect(DATABASE_URL_SYNC);pg.set_session(readonly=True)
-    cursor=plan.execute('SELECT * FROM objects')
+    classify(plan,pg,plan.execute('SELECT * FROM objects'))
+    pg.close();out=summary(plan);plan.execute('PRAGMA wal_checkpoint(TRUNCATE)');plan.close();fsync_dir(path.parent)
+    return out
+
+
+def classify(plan,pg,cursor):
+    """Mark rows pending or excluded (with the reason) against the database — inventory and extend."""
     while batch:=cursor.fetchmany(1000):
         ids=list({r['pid'] for r in batch})
         with pg.cursor(cursor_factory=RealDictCursor) as db:
@@ -214,8 +231,6 @@ def _inventory_local(path,guard):
                     else:reason=None
                     plan.execute('UPDATE objects SET sha=?,md5=? WHERE dev=? AND ino=?',(sha,md5,row['dev'],row['ino']))
                 plan.execute('UPDATE objects SET status=?,reason=? WHERE dev=? AND ino=?',('pending' if reason is None else 'excluded',reason,row['dev'],row['ino']))
-    pg.close();out=summary(plan);plan.execute('PRAGMA wal_checkpoint(TRUNCATE)');plan.close();fsync_dir(path.parent)
-    return out
 
 
 def inventory(path,guard):
@@ -237,6 +252,79 @@ def inventory(path,guard):
             guard.check();os.link(temp,path);fsync_dir(path.parent)
         finally:temp.unlink(missing_ok=True)
     return out
+
+
+RETIRED_SCHEMA="""CREATE TABLE IF NOT EXISTS objects_retired (rid integer PRIMARY KEY AUTOINCREMENT,retired_at text,
+    dev int,ino int,pid int,ext text,size int,mtime int,nlink int,allocated int,status text,reason text,
+    sha text,md5 text,archive_sha text);
+  CREATE INDEX IF NOT EXISTS objects_retired_pid ON objects_retired(pid);
+  CREATE TABLE IF NOT EXISTS aliases_retired (rid int,name text);
+  CREATE INDEX IF NOT EXISTS aliases_retired_rid ON aliases_retired(rid);"""
+RETIREABLE=('done','excluded','refused','restored')
+
+
+def _points_at(path,dev,ino):
+    try:st=os.lstat(path)
+    except FileNotFoundError:return False
+    return (st.st_dev,st.st_ino)==(dev,ino)
+
+
+def extend(path=None,wait_s=600):
+    """Add the originals that arrived after the declared plan's inventory to that same plan.
+
+    kuralead 2026-11-29 (owner: originals go to the external disk, automatically): the plan's
+    header, and so its declaration in nodes.json, is unchanged; only rows are added, each
+    classified by the inventory's own rules (classify). Nothing is moved here: every added row
+    still passes run's checks at move time (database identity, aliases, mount, free space, hash
+    read-back). An inode number reused by a new file (archiving frees the original's inode)
+    retires the old row into objects_retired / aliases_retired, only when that row is finished
+    and none of its names still point at the inode; restore reads the retired rows."""
+    path=current_plan(path)
+    plan=connect_plan(path);header=json.loads(plan.execute('SELECT header FROM meta').fetchone()[0])
+    guard=MountGuard(header['mount'],header['root'],header['source'],header)
+    if ORIGINAL_ARCHIVE_ROOT is None or ORIGINAL_ARCHIVE_ROOT.resolve()!=guard.root.resolve():raise RuntimeError('Application archive policy differs')
+    counts=dict(added=0,retired=0,inode_in_use=0,name_in_use=0)
+    with archive_lock(guard,wait_s):
+        plan.executescript(RETIRED_SCHEMA)
+        known={r[0]:(r[1],r[2]) for r in plan.execute('SELECT name,dev,ino FROM aliases')}
+        found={}
+        with os.scandir(guard.source) as entries:
+            for entry in entries:
+                match=NAME.fullmatch(entry.name)
+                if not match or entry.is_symlink() or not entry.is_file(follow_symlinks=False):continue
+                st=entry.stat(follow_symlinks=False)
+                if known.get(entry.name)==(st.st_dev,st.st_ino):continue
+                found.setdefault((st.st_dev,st.st_ino),(st,int(match[1]),match[3],[]))[3].append(entry.name)
+        now=datetime.now(timezone.utc).isoformat()
+        for (dev,ino),(st,pid,ext,names) in found.items():
+            guard.check()
+            owners={(dev,ino)}|{known[n] for n in names if n in known}
+            rows=[plan.execute('SELECT * FROM objects WHERE dev=? AND ino=?',k).fetchone() for k in owners]
+            rows=[r for r in rows if r is not None]
+            def blocked(r):
+                if r['status'] not in RETIREABLE:return 'inode_in_use'
+                held=[a[0] for a in plan.execute('SELECT name FROM aliases WHERE dev=? AND ino=?',(r['dev'],r['ino']))]
+                return 'name_in_use' if any(_points_at(guard.source/n,r['dev'],r['ino']) for n in held) else None
+            why=next((b for b in map(blocked,rows) if b),None)
+            if why:counts[why]+=1;continue
+            with plan:
+                for r in rows:
+                    cur=plan.execute('INSERT INTO objects_retired(retired_at,dev,ino,pid,ext,size,mtime,nlink,allocated,status,reason,sha,md5,archive_sha) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                                     (now,r['dev'],r['ino'],r['pid'],r['ext'],r['size'],r['mtime'],r['nlink'],r['allocated'],r['status'],r['reason'],r['sha'],r['md5'],r['archive_sha']))
+                    plan.execute('INSERT INTO aliases_retired(rid,name) SELECT ?,name FROM aliases WHERE dev=? AND ino=?',(cur.lastrowid,r['dev'],r['ino']))
+                    plan.execute('DELETE FROM aliases WHERE dev=? AND ino=?',(r['dev'],r['ino']))
+                    plan.execute('DELETE FROM objects WHERE dev=? AND ino=?',(r['dev'],r['ino']))
+                    counts['retired']+=1
+                plan.execute('INSERT INTO objects(dev,ino,pid,ext,size,mtime,nlink,allocated) VALUES(?,?,?,?,?,?,?,?)',
+                             (dev,ino,pid,ext,st.st_size,st.st_mtime_ns,st.st_nlink,st.st_blocks*512))
+                for n in names:plan.execute('INSERT INTO aliases VALUES(?,?,?)',(n,dev,ino))
+            counts['added']+=1
+        pg=psycopg2.connect(DATABASE_URL_SYNC);pg.set_session(readonly=True)
+        new=plan.execute("SELECT * FROM objects WHERE status='unclassified'").fetchall()   # read first: classify updates them
+        batches=iter([new[i:i+1000] for i in range(0,len(new),1000)])
+        try:classify(plan,pg,type('Rows',(),{'fetchmany':staticmethod(lambda n:next(batches,[]))})())
+        finally:pg.close()
+    out=dict(extended=counts,plan=summary(plan));plan.close();return out
 
 
 def signature(st):return st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns
@@ -567,7 +655,10 @@ def restore(path,post_id):
     plan=connect_plan(path);header=json.loads(plan.execute('SELECT header FROM meta').fetchone()[0])
     guard=MountGuard(header['mount'],header['root'],header['source'],header)
     runtime_attestation()()
-    rows=plan.execute("SELECT * FROM objects WHERE pid=? AND status='done'",(post_id,)).fetchall()
+    rows=plan.execute("SELECT *,NULL AS rid FROM objects WHERE pid=? AND status='done'",(post_id,)).fetchall()
+    if not rows and plan.execute("SELECT 1 FROM sqlite_master WHERE name='objects_retired'").fetchone():
+        # Its inode number was reused by a later original (extend): the row moved, the record stays.
+        rows=plan.execute("SELECT * FROM objects_retired WHERE pid=? AND status='done'",(post_id,)).fetchall()
     if len(rows)!=1:raise RuntimeError('Exactly one completed original is required')
     row=rows[0];sha=row['archive_sha']
     if not re.fullmatch('[0-9a-f]{64}',sha or ''):raise RuntimeError('Invalid archive digest')
@@ -580,7 +671,8 @@ def restore(path,post_id):
             current_sha=bytes(post['sha256']).hex() if post['sha256'] else None
             current_md5=post['checksum_md5'] or (post['checksum'] if re.fullmatch('[0-9a-f]{32}',post['checksum'] or '') else None)
             if current_sha!=row['sha'] or current_md5!=row['md5']:raise RuntimeError('Post identity changed')
-            aliases=[r[0] for r in plan.execute('SELECT name FROM aliases WHERE dev=? AND ino=?',(row['dev'],row['ino']))]
+            aliases=([r[0] for r in plan.execute('SELECT name FROM aliases WHERE dev=? AND ino=?',(row['dev'],row['ino']))]
+                     if row['rid'] is None else [r[0] for r in plan.execute('SELECT name FROM aliases_retired WHERE rid=?',(row['rid'],))])
             expected={p.stem for p in files.names('content',post_id,post['mime'])}
             if not aliases or any(not NAME.fullmatch(n) or Path(n).stem not in expected for n in aliases):
                 raise RuntimeError('Current filename policy differs')
@@ -597,7 +689,9 @@ def restore(path,post_id):
                 files.write_all_names(names,target.read_bytes())
             if any(p.is_symlink() or p.stat().st_size!=row['size'] for p in names):raise RuntimeError('Local restore incomplete')
             fsync_dir(names[0].parent)
-    with plan:plan.execute("UPDATE objects SET status='restored' WHERE dev=? AND ino=?",(row['dev'],row['ino']))
+    with plan:
+        if row['rid'] is None:plan.execute("UPDATE objects SET status='restored' WHERE dev=? AND ino=?",(row['dev'],row['ino']))
+        else:plan.execute("UPDATE objects_retired SET status='restored' WHERE rid=?",(row['rid'],))
     return summary(plan)
 
 
@@ -1053,6 +1147,8 @@ def main():
     p=sub.add_parser('run');p.add_argument('--plan',type=Path,help='default: the declared plan');p.add_argument('--workers',type=int,default=8,help='processes checking animations ahead of the serial loop (0: none)');p.add_argument('--limit',type=int,default=500);p.add_argument('--seconds',type=int,default=120)
     p=sub.add_parser('restore');p.add_argument('--plan',type=Path,help='default: the declared plan');p.add_argument('--post-id',type=int,required=True)
     p=sub.add_parser('status');p.add_argument('--plan',type=Path,help='default: the declared plan')
+    p=sub.add_parser('extend',help='add originals that arrived since the inventory to the declared plan (header unchanged)')
+    p.add_argument('--wait',type=int,default=600,help='seconds to wait for a running batch')
     sub.add_parser('declared',help='the plan tagger/deploy/nodes.json declares for this node, and whether the disk holds it')
     # The archive on another host (see the section above).
     p=sub.add_parser('inventory-remote');p.add_argument('--plan',type=Path,required=True);p.add_argument('--source',type=Path,default=files.storage_directory('content'))
@@ -1078,6 +1174,7 @@ def main():
         with archive_lock(guard):out=inventory(args.plan,guard)
     elif args.command=='run':out=run_plan(args.plan,args.limit,args.seconds,args.workers)
     elif args.command=='restore':out=restore(args.plan,args.post_id)
+    elif args.command=='extend':out=extend(None,args.wait)
     elif args.command=='orphans':out=orphans(args.mount,args.archive_root,args.source,limit=args.limit)
     elif args.command=='inventory-remote':
         from api.config import ARCHIVE_ID

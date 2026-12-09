@@ -37,6 +37,11 @@ html, body {
 button, input, select, textarea { font-family: inherit; }
 /* Keep viewport/media geometry local: these tokens also serve compact viewers. */
 button, a, input, select, textarea { -webkit-tap-highlight-color: #e2c58c22; }
+/* no double-tap zoom on controls (owner 12-06, iPhone: a second tap on the next card zoomed); pinch zoom stays */
+button, a, input, select, textarea, label, summary, [role='button'] { touch-action: manipulation; }
+/* A screen that scrolls inside itself holds the page still only through ViewportLock (owner 12-06); nothing else may
+   set html/body overflow — a screen's :global rule stayed in the document and froze every other page. */
+html[data-viewport-lock], html[data-viewport-lock] body { overflow: hidden; height: 100%; max-width: 100%; }
 input, textarea, select { accent-color: var(--accent); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
@@ -53,7 +58,7 @@ input, textarea, select { accent-color: var(--accent); }
   scrollbar-width: thin;
   scrollbar-color: #3a3a3a transparent;
 }
-::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar { width: .5rem; height: 8px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb {
   background: #3a3a3a;
@@ -66,7 +71,7 @@ input, textarea, select { accent-color: var(--accent); }
 
 /* Keep mobile text sizing predictable without disabling browser/user zoom. */
 html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
-@media (max-width: 600px), (pointer: coarse) {
+@media (max-width: 37.5em), (pointer: coarse) {
   body { font-size: 14px; }
 }
 /* iOS zooms the page in when a form control under 16px takes focus, and the zoom stays after

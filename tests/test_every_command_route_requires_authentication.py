@@ -70,7 +70,45 @@ def test_the_app_mounts_no_surface_the_gate_cannot_see():
         if isinstance(inner, Mount):
             # The optional static media mount exists only when DATA_DIR exists.
             # Still probe it below, and reject a writable app at the same path.
-            assert path in MOUNTS or (path == "/data" and type(inner.app) is StaticFiles), path
+            # /data became pool_visibility.VisibleMediaFiles on 2026-11-26 (ea6d7b93): the same public static
+            # media, refusing any file of a post that only hidden pools hold (test below).
+            from api.services.pool_visibility import VisibleMediaFiles
+            assert path in MOUNTS or (path == "/data" and type(inner.app) in (StaticFiles, VisibleMediaFiles)), path
+
+
+def test_the_media_mount_refuses_files_of_hidden_posts(tmp_path, monkeypatch):
+    """Probed live on primary 2026-12-04 (kuralead): /data/posts/<file> of a post held only by hidden pools answers 404
+    without a token and with one; a visible post's file answers 200 without a token, as the plain StaticFiles mount
+    did before (media is not behind the command gate). Fixed here so the mount cannot quietly lose the check."""
+    import asyncio
+    from contextlib import asynccontextmanager
+    from api.errors import KuraError
+    from api.services import pool_visibility as pv
+    import api.db.session as session
+
+    (tmp_path / "posts").mkdir()
+    (tmp_path / "posts" / "7_hidden.jpg").write_bytes(b"x")
+    (tmp_path / "posts" / "8_visible.jpg").write_bytes(b"y")
+
+    @asynccontextmanager
+    async def no_db():
+        yield None
+    monkeypatch.setattr(session, "async_session", no_db)
+
+    async def visible(db, post_id):
+        if post_id == 7:
+            raise KuraError(404, "post_not_found", fix="")
+    monkeypatch.setattr(pv, "require_visible_post", visible)
+    media = pv.VisibleMediaFiles(directory=str(tmp_path))
+    scope = {"type": "http", "method": "GET", "headers": []}
+    try:
+        asyncio.run(media.get_response("posts/7_hidden.jpg", scope))
+        refused = False
+    except KuraError:
+        refused = True
+    assert refused
+    shown = asyncio.run(media.get_response("posts/8_visible.jpg", scope))
+    assert shown.status_code == 200 and shown.headers["Cache-Control"] == "private, no-cache"
 
 
 def test_nested_routes_keep_their_kind_and_prefix():

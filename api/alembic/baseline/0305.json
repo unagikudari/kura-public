@@ -1,0 +1,34 @@
+{
+ "revision": "0305",
+ "generator": 2,
+ "sha256": "082452a74a8a42d7cfb8bb0132da4c9851cb13e14b1c72bf9652ea40616203cb",
+ "extensions": [
+  "fuzzystrmatch",
+  "pg_trgm",
+  "vector"
+ ],
+ "roles": [
+  "kura",
+  "kura_audit",
+  "kura_reconciler"
+ ],
+ "reference_tables": [
+  "tag_category",
+  "tagger_config",
+  "tagger_stage",
+  "tagger_stage_transition",
+  "tagger_tag_condition",
+  "tagger_allowed_executor",
+  "tagger_producer_threshold",
+  "collector_next.schema_version",
+  "collector_next.label_producer_kind",
+  "collector_next.label_policy",
+  "link_kind",
+  "kura_task_cause",
+  "kura_switch",
+  "post_category_count_pass",
+  "similar_cluster_pass",
+  "tag_representative_pass",
+  "work_pass"
+ ]
+}

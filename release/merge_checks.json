@@ -1,0 +1,5 @@
+{
+  "schema": "merge-checks/1",
+  "about": "What a branch may require before it merges (#235). A commit says `Merge-Requires: <id>`; scripts/merge_local.sh runs this file's command for <id> — read from main, never from the branch — and refuses the merge unless it exits 0. A CHANGELOG line that says MERGE ONLY AFTER without such a trailer is refused too. Add an id here (a reviewed commit of its own) before a branch names it.",
+  "checks": {}
+}

@@ -116,6 +116,10 @@ def list_undescribed(limit: int = 120) -> int:
 
 
 def main():
+    # retired 12-06 (0280): descriptions are written with their source and writer by scripts/tag_description_write.py;
+    # this dispatcher asked an agent to fill empty rows with no source (docs/notes/tag-description-provenance.md)
+    print("tag_desc_reconciler.py is retired: see scripts/tag_description_write.py", file=sys.stderr)
+    return 2
     if "--list" in sys.argv:
         limit = 120
         if "--limit" in sys.argv:

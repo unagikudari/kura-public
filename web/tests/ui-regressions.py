@@ -286,7 +286,7 @@ def run():
     outcomes=[]
     for offset in [0,6000]:
      page.locator('.vscroll').evaluate('(el,y)=>el.scrollTop=y',offset);page.wait_for_timeout(500);before=visible_anchor()
-     button=page.locator('.vscroll').evaluate("""el=>[...el.querySelectorAll('button.thumb[id]')].find(x=>{const r=x.getBoundingClientRect(),v=el.getBoundingClientRect();return r.top>=v.top&&r.bottom<=v.bottom})?.id""")
+     button=page.locator('.vscroll').evaluate("""el=>[...el.querySelectorAll('.thumb[id]')].find(x=>{const r=x.getBoundingClientRect(),v=el.getBoundingClientRect();return r.top>=v.top&&r.bottom<=v.bottom})?.id""")
      page.locator('#'+button).click();page.wait_for_url('**/post/**');page.wait_for_timeout(200);page.go_back();page.wait_for_timeout(800);after=visible_anchor()
      ids=page.locator('.vscroll [data-history-id]').evaluate_all('es=>es.map(e=>Number(e.dataset.historyId))')
      outcomes.append(dict(before=before,after=after,only_sorted=bool(ids) and min(ids)>=11000))
@@ -300,7 +300,7 @@ def run():
     go('/login');page.evaluate("localStorage.setItem('kura_open_mode','lightbox');localStorage.setItem('kura_cols','5')")
     go('/?q=old');page.locator('.vscroll').evaluate('el=>el.scrollTop=3000');page.wait_for_timeout(400)
     before=visible_anchor()
-    button=page.locator('.vscroll').evaluate("""el=>[...el.querySelectorAll('button.thumb[id]')].find(x=>{const r=x.getBoundingClientRect(),v=el.getBoundingClientRect();return r.top>=v.top&&r.bottom<=v.bottom})?.id""")
+    button=page.locator('.vscroll').evaluate("""el=>[...el.querySelectorAll('.thumb[id]')].find(x=>{const r=x.getBoundingClientRect(),v=el.getBoundingClientRect();return r.top>=v.top&&r.bottom<=v.bottom})?.id""")
     page.locator('#'+button).click();page.wait_for_selector('.lb-backdrop');page.wait_for_url('**/post/**')
     page.keyboard.press('ArrowRight');page.wait_for_timeout(350);shown=page.locator('.lb-id').inner_text();url=page.url
     page.get_by_role('button',name='詳細',exact=True).click();page.wait_for_selector('.image-details');details=page.locator('.image-details').inner_text();panel=page.locator('.image-details').bounding_box();toolbar=page.locator('.lb-top').bounding_box();assert panel['y']>=toolbar['y']+toolbar['height'];page.screenshot(path='/tmp/kura-unified-details-mobile.png')

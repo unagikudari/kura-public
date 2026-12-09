@@ -8,7 +8,17 @@
 
 検知点は canonical の lifespan (deploy 経路は必ずここを通る — issue #52 の提案
 どおり)。`alembic upgrade head` の前後で `kura_alembic_version` を比較し、進んで
-いれば新 revision を列挙して 1 つの task にまとめ、broker 経由で trainer へ送る。
+いれば新 revision を列挙する。
+
+2026-11-29 (kuralead, 案 a): 依頼先だった broker は退役しており、依頼は毎回
+失敗して誰にも届いていなかった (0221 の台帳は手で進めた)。いまは:
+  * 全 revision が `REPLICA_DDL = None` なら、canonical が replica の台帳を ssh で
+    自分で進める。進める前に replica の現在値が区間の始点 (pre_head) であることを
+    確かめ、終点に既に居れば何もしない (replica の self-stamp 済み)。それ以外の位置
+    なら止める。
+  * DDL を持つ / 未宣言の revision があれば何も当てず、「要手動伝播」として記録する。
+結果は ~/.local/state/kura/replica-propagation.json に残り、fleet health
+(api/services/lifecycle_health.py) が読む。
 
 REPLICA_DDL の宣言契約 (0153 以降は pre-commit が宣言必須を強制):
     REPLICA_DDL: str | None
@@ -18,22 +28,27 @@ REPLICA_DDL の宣言契約 (0153 以降は pre-commit が宣言必須を強制)
     未宣言 (属性なし) = 0153 より前の世代。**黙って stamp 扱いにしない** —
     task 本文に手動分類の必要を明記する (fail-loud)。
 
-fail 方針: broker 不達で kura-api の起動は止めない (replication 自体は
-publisher-only なら安全)。ただし REPLICA_DDL が実 DDL を持つ revision を配れな
-かったときだけ ERROR で残す — その窓は apply crash-loop になりうる (#52)。
+fail 方針: replica に届かなくても kura-api の起動は止めない (replication 自体は
+publisher-only なら安全)。stamp は起動とは別の thread で走る。DDL を持つ revision は
+ERROR で残す — その窓は apply crash-loop になりうる (#52)。
 """
 from __future__ import annotations
 
 import logging
 import re
 import subprocess
-import sys
 from pathlib import Path
 
 _log = logging.getLogger("kura.replica_propagation")
 
-BROKER_DISPATCH_CLI = str(Path.home() / "broker" / "scripts" / "broker_dispatch_task.py")
-TARGET_AGENT = "trainer-cc-primary"
+import json
+import os
+import shlex
+import threading
+import time
+
+STATE_FILE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "kura" / "replica-propagation.json"
+RUNBOOK = "docs/notes/replica-ddl-propagation.md"
 
 _UNDECLARED = object()
 
@@ -132,90 +147,150 @@ def all_publisher_only(revisions: list[tuple[str, object]]) -> bool:
     return bool(revisions) and all(decl is None for _, decl in revisions)
 
 
-def build_task_content(pre_head: str, post_head: str,
-                       revisions: list[tuple[str, object]]) -> tuple[str, bool]:
-    """runbook テンプレどおりの task 本文を組む。returns (content, has_ddl)。
+def stamp_sql(pre_head: str, post_head: str) -> str:
+    """Advance the replica's ledger from pre_head to post_head, or confirm it is already there.
 
-    台帳段は生成側が必ず含める — 人間の記憶に運ばせない (0151 の根治点)。
-    """
-    ddl_parts: list[str] = []
-    has_ddl = False
-    for rev, decl in revisions:
-        if decl is _UNDECLARED:
-            has_ddl = True  # 分類不能は危険側に倒す
-            ddl_parts.append(
-                f"-- mig {rev}: ⚠ REPLICA_DDL 未宣言 (0153 より前の世代)。"
-                f"docs/notes/replica-ddl-propagation.md の強制クラス定義"
-                f" (apply が tuple 単位で強制するか) で手動分類してから適用すること。")
-        elif decl is None:
-            ddl_parts.append(f"-- mig {rev}: publisher-only — replica への DDL は不要 (stamp のみ)")
-        else:
-            has_ddl = True
-            ddl_parts.append(f"-- mig {rev}:\n{str(decl).strip()}")
-    body = "\n\n".join(ddl_parts)
-    content = f"""kura replica schema DDL 伝播 (mig {pre_head} -> {post_head}, 自動生成 — issue #52 層 2, api/replica_propagation.py):
-primary canonical は適用済み。trainer のローカル kura DB に以下を適用してください (psql -v ON_ERROR_STOP=1 で 1 トランザクション推奨)。
+    Anywhere else (an intermediate revision self-stamped by the replica's own checkout, or a
+    ledger ahead) raises: a bare `UPDATE ... WHERE version_num = pre` would match 0 rows and
+    psql would still exit 0 (issue #60)."""
+    for rev in (pre_head, post_head):
+        if not re.fullmatch(r"[0-9]{4}", rev or ""):
+            raise ValueError(f"revision must be 4 digits: {rev!r}")
+    return f"""DO $$
+DECLARE cur text;
+BEGIN
+  SELECT version_num INTO cur FROM kura_alembic_version;
+  IF cur = '{post_head}' THEN RETURN; END IF;
+  IF cur IS DISTINCT FROM '{pre_head}' THEN
+    RAISE EXCEPTION 'replica ledger is at %, expected {pre_head} (or already {post_head})', cur;
+  END IF;
+  UPDATE kura_alembic_version SET version_num = '{post_head}' WHERE version_num = '{pre_head}';
+END $$;"""
 
-{body}
 
-続けて台帳を進めてください (**この段が 0148/0151 の依頼で抜けて CRIT ×41 + vnext 全停止になった** — fleet invariant と vnext の schema drift 判定が読む)。
-この段は自分で検算します — 素の UPDATE は台帳が中間値に居ると 0 行で黙って通り、
-psql も exit 0 を返すため (#60 self-stamp が replica 自身の checkout head まで
-進めるので、checkout が遅れていると中間値は通常状態):
+# Runs on the replica: splits api/env's DATABASE_URL into libpq's PG* environment and runs psql, so no connection
+# string — and no password — is ever in a command line (`ps` shows argv to every user; kura#43 item 3,
+# tests/test_no_dsn_on_a_command_line.py). A password still in the URL (until #224 moves every node to ~/.pgpass) goes
+# into a private temporary pgpass file named by PGPASSFILE and is removed afterwards; without one, psql reads ~/.pgpass.
+_REMOTE_PSQL = r"""
+import os, subprocess, sys, tempfile, urllib.parse
+url = next(l.split("=", 1)[1].strip().strip('"').strip("'") for l in open("api/env") if l.startswith("DATABASE_URL="))
+u = urllib.parse.urlsplit(url.replace("+asyncpg", ""))
+host, port, user, db = u.hostname or "", str(u.port or 5432), urllib.parse.unquote(u.username or ""), u.path.lstrip("/")
+env = dict(os.environ, PGHOST=host, PGPORT=port, PGUSER=user, PGDATABASE=db)
+secret = urllib.parse.unquote(u.password or "")
+fd, passfile = tempfile.mkstemp(prefix="kura-pgpass-")
+try:
+    if secret:
+        os.write(fd, ":".join([host, port, db, user, secret]).encode() + b"\n")
+        env["PGPASSFILE"] = passfile
+    os.close(fd)
+    sys.exit(subprocess.run(["psql", "-v", "ON_ERROR_STOP=1", "-XAtq", "-c", sys.argv[1],
+                             "-c", "SELECT version_num FROM kura_alembic_version"], env=env).returncode)
+finally:
+    os.unlink(passfile)
+"""
 
-  DO $$
-  DECLARE n int; cur text;
-  BEGIN
-    UPDATE kura_alembic_version SET version_num = '{post_head}' WHERE version_num = '{pre_head}';
-    GET DIAGNOSTICS n = ROW_COUNT;
-    SELECT version_num INTO cur FROM kura_alembic_version;
-    IF n = 0 AND cur IS DISTINCT FROM '{post_head}' THEN
-      RAISE EXCEPTION '台帳が想定外の位置にあります: % (期待: {pre_head} から進める、または既に {post_head})。'
-        'checkout が中間 revision で self-stamp された可能性 — この task の DDL 区間と'
-        ' 台帳の現在地を突き合わせてから手で進めること', cur;
-    END IF;
-  END $$;
 
-(publisher-only のみの区間は replica の kura-api が再起動時に self-stamp している
-ことがある (#60) — 台帳が既に '{post_head}' なら上の DO は何もせず正常終了する。
-中間値なら**上の DO が止める** ので、確認だけで complete しないこと)
+def remote_command(sql: str) -> str:
+    """Run on the replica as its own kura user: psql against its api/env DATABASE_URL, the URL passed in the environment
+    (never argv)."""
+    return f"cd ~/kura && python3 -c {shlex.quote(_REMOTE_PSQL)} {shlex.quote(sql)}"
 
-確認: SELECT version_num FROM kura_alembic_version;  (= {post_head})
-適用後、manage_task complete で報告を。手順の SoT: kura docs/notes/replica-ddl-propagation.md"""
-    return content, has_ddl
+
+def replica_hosts(path: Path | None = None) -> list[str]:
+    if path is None:
+        from api.node_declaration import path as _declaration_path
+        path = _declaration_path()
+    try:
+        return list(json.loads(path.read_text())["canonical"].get("read_replicas") or [])
+    except (OSError, ValueError, KeyError):
+        return []
+
+
+def _record(state_path: Path, doc: dict) -> None:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = state_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=1))
+    os.replace(tmp, state_path)
+
+
+def _replicas_at(post_head: str, hosts, run) -> bool:
+    """Every replica's ledger already reads post_head (False when there is none or one is unreadable)."""
+    hosts = replica_hosts() if hosts is None else hosts
+    if not hosts:
+        return False
+    for host in hosts:
+        try:
+            out = run(["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, remote_command("SELECT 1")],
+                      capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        lines = (getattr(out, "stdout", None) or "").strip().splitlines()
+        if getattr(out, "returncode", 1) or not lines or lines[-1] != post_head:
+            return False
+    return True
+
+
+def propagate(pre_head: str, post_head: str, *, revisions=None, hosts=None, run=subprocess.run,
+              state_path: Path = STATE_FILE, now=time.time) -> dict:
+    """Stamp the replica ledger for a publisher-only range; record what needs a person otherwise."""
+    revisions = collect_new_revisions(pre_head, post_head) if revisions is None else revisions
+    doc = {"schema": "kura-replica-propagation/1", "at": int(now()), "pre": pre_head, "post": post_head,
+           "revisions": [rev for rev, _ in revisions], "runbook": RUNBOOK, "replicas": []}
+    if not revisions:
+        return doc
+    manual = [rev for rev, decl in revisions if decl is not None]
+    if manual and _replicas_at(post_head, hosts, run):
+        # The runbook's order was kept (replica DDL, its ledger, then primary): nothing is left to do.
+        # kura_api_reload.py only restarts the canonical API for such a range after checking this.
+        doc.update(state="stamped", manual_revisions=manual, applied_ahead=True,
+                   replicas=[{"host": h, "state": "stamped"} for h in (replica_hosts() if hosts is None else hosts)])
+        _record(state_path, doc)
+        return doc
+    if manual:
+        doc["state"] = "needs_manual"
+        doc["manual_revisions"] = manual
+        _log.error("replica propagation NEEDS A PERSON (%s -> %s): revisions %s carry replica DDL or are "
+                   "undeclared — apply them on the replica first, then the ledger (%s)",
+                   pre_head, post_head, manual, RUNBOOK)
+        _record(state_path, doc)
+        return doc
+    sql = stamp_sql(pre_head, post_head)
+    for host in (replica_hosts() if hosts is None else hosts):
+        row = {"host": host}
+        try:
+            out = run(["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, remote_command(sql)],
+                      capture_output=True, text=True, timeout=60)
+            ledger = (out.stdout or "").strip().splitlines()[-1:] or [""]
+            if out.returncode == 0 and ledger[0] == post_head:
+                row["state"] = "stamped"
+            else:
+                row.update(state="refused", detail=((out.stderr or "") + (out.stdout or "")).strip()[-300:])
+        except (OSError, subprocess.SubprocessError) as exc:
+            row.update(state="unreachable", detail=f"{type(exc).__name__}: {exc}"[:300])
+        doc["replicas"].append(row)
+        (_log.warning if row["state"] == "stamped" else _log.error)(
+            "replica ledger %s on %s (%s -> %s)%s", row["state"], host, pre_head, post_head,
+            "" if row["state"] == "stamped" else f": {row.get('detail')}")
+    states = {r["state"] for r in doc["replicas"]}
+    doc["state"] = "stamped" if states == {"stamped"} else ("no_replica" if not states else "attention")
+    _record(state_path, doc)
+    return doc
 
 
 def dispatch_propagation(pre_head: str, post_head: str) -> bool:
-    """新 head 検知時に 1 つの propagation task を broker へ送る。fail-soft。"""
-    try:
-        revisions = collect_new_revisions(pre_head, post_head)
-        if not revisions:
-            return True
-        content, has_ddl = build_task_content(pre_head, post_head, revisions)
-        result = subprocess.run(
-            [sys.executable, BROKER_DISPATCH_CLI,
-             "--content", content,
-             "--kind", "deploy",
-             "--agent", TARGET_AGENT,
-             "--dedup-key", f"replica-ddl:{pre_head}->{post_head}",
-             "--importance", "high" if has_ddl else "medium",
-             "--source-executor", "cc",
-             "--allow-stale"],
-            capture_output=True, text=True, timeout=30,
-        )
-        if result.returncode == 0:
-            _log.info("replica propagation task dispatched (%s -> %s, %d revision(s), has_ddl=%s)",
-                      pre_head, post_head, len(revisions), has_ddl)
-            return True
-        _log.log(
-            logging.ERROR if has_ddl else logging.WARNING,
-            "replica propagation dispatch FAILED (%s -> %s, has_ddl=%s): rc=%d %s — "
-            "trainer の apply worker が crash-loop しうる窓が開いている (has_ddl 時)。"
-            "手動で runbook の手順を dispatch すること",
-            pre_head, post_head, has_ddl, result.returncode,
-            (result.stderr or result.stdout).strip()[:300])
-        return False
-    except Exception as e:  # noqa: BLE001 — 起動は止めない (docstring の fail 方針)
-        _log.error("replica propagation generation failed (%s -> %s): %s — "
-                   "手動で runbook の手順を dispatch すること", pre_head, post_head, e)
-        return False
+    """Called from the lifespan after an upgrade; runs beside startup, never blocks it."""
+    def work():
+        try:
+            propagate(pre_head, post_head)
+        except Exception as e:  # noqa: BLE001 — never stops kura-api; recorded for fleet health
+            _log.error("replica propagation failed (%s -> %s): %s — see %s", pre_head, post_head, e, RUNBOOK)
+            try:
+                _record(STATE_FILE, {"schema": "kura-replica-propagation/1", "at": int(time.time()),
+                                     "pre": pre_head, "post": post_head, "state": "failed",
+                                     "detail": f"{type(e).__name__}: {e}"[:300], "runbook": RUNBOOK})
+            except OSError:
+                pass
+    threading.Thread(target=work, name="replica-propagation", daemon=True).start()
+    return True

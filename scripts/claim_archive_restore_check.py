@@ -55,7 +55,7 @@ def save_state(root,state):
 
 
 async def fill_parents(socket,posts,tags):
-    connection=await asyncpg.connect(user='claim_restore',database='postgres',host=str(socket),port=65443)
+    connection=await asyncpg.connect(user='claim_restore',database='postgres',host=str(socket),port=65443, server_settings={"application_name": __import__("os").environ.get("PGAPPNAME") or "kura:claim_archive_restore_check"})
     try:
         await connection.execute('CREATE TABLE IF NOT EXISTS public.post(id int PRIMARY KEY);CREATE TABLE IF NOT EXISTS public.tag(id int PRIMARY KEY);CREATE TEMP TABLE restore_identity(id int)')
         for table,values in (('post',posts),('tag',tags)):
@@ -87,7 +87,10 @@ def check(archive,work_root,*,resume=None,scratch_root=None):
             cache=Path(state['cache_root'])
             if scratch_root is None or cache.parent!=scratch_root.resolve() or not cache.name.startswith('restore-cache-') or cache.stat().st_uid!=os.getuid():raise ValueError('Unexpected private scratch directory')
             (cache/'sort').mkdir(exist_ok=True)
-    socket=root/'socket';socket.mkdir(exist_ok=True)
+    # The socket path must stay under the ~107-byte sun_path limit however deep the
+    # operator's work root is; a short private temp dir (the server is stopped before
+    # any resume, so the path need not persist with the job).
+    socket=Path(tempfile.mkdtemp(prefix='kcr-'))
     env={k:v for k,v in os.environ.items() if not k.startswith('PG')}
     env.update(PGHOST=str(socket),PGPORT='65443',PGUSER='claim_restore',PGDATABASE='postgres')
     def call(name,*args):return subprocess.run([str(BINARY/name),*map(str,args)],env=env,check=True,capture_output=True)
@@ -139,6 +142,7 @@ def check(archive,work_root,*,resume=None,scratch_root=None):
         success=True;return result
     finally:
         if running:call('pg_ctl','-D',root/'data','-m','fast','-w','stop')
+        shutil.rmtree(socket,ignore_errors=True)
         if success:
             shutil.rmtree(root)
             if cache is not None:shutil.rmtree(cache)

@@ -60,7 +60,7 @@ async def content_head_coverage(db, *, release_id, tag, artifact_sha256, thresho
         ) AS confirmed
         FROM tagger_expected_worker e
         WHERE NOT e.opportunistic
-        ORDER BY e.host
+        ORDER BY e.host, e.profile
     """), {"release": release_id, "tag": tag, "artifact": artifact_sha256,
            "threshold": threshold, "mode": apply_mode, "published": published_at, "epoch": policy_epoch})).mappings().all()
     workers = [dict(row) for row in rows]

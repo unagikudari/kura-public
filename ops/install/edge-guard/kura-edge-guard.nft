@@ -1,0 +1,12 @@
+# kura-edge (nginx on 8443/8446) answers only what arrives over the tailnet or from primary itself.
+# nginx cannot bind to tailscale0 the way tailscale serve did; this restores that boundary.
+add table inet kura_edge_guard
+delete table inet kura_edge_guard
+table inet kura_edge_guard {
+    chain input {
+        type filter hook input priority -150; policy accept;
+        iifname { "lo", "tailscale0" } accept
+        tcp dport { 8443, 8446 } drop
+        udp dport { 8443, 8446 } drop
+    }
+}

@@ -1,0 +1,354 @@
+{
+ "schema": 2,
+ "about": "What the lead's watch looks at, as data (kura #180; design: the operations repository's docs/flow-design.md §2). Kura declares each check; Review's watcher runs them on their interval and sends only changes of red, on its delivery queue (12-05 boundary; Review's lead 12-06). A check never carries a command line: it names a probe of scripts/watch_probe.py (read-only, typed arguments, a number, flag or short token out) at the Kura commit the machine runs, or a typed task-table query. A new check is a new row; a new kind of observation is a new probe, reviewed in Git.",
+ "probe_entry": "scripts/watch_probe.py",
+ "source_kinds": {
+  "probe": "{\"probe\": NAME, \"args\": {…}} — run on `machine` as `python3 <checkout>/scripts/watch_probe.py NAME --arg value …`, within timeout_seconds; one JSON value",
+  "task_query": "{\"query\": NAME, \"args\": {…}} — the canonical task table; value: a count, or a short list of {task, owner}"
+ },
+ "task_queries": {
+  "waits_unchanged": {
+   "args": {
+    "minutes": "int"
+   },
+   "value": "the waiting (待ち) tasks with no change for longer than minutes: [{task, owner}] (at most 50)"
+  }
+ },
+ "red_rules": {
+  "gt": "value (a number, or a list's length) above n",
+  "lt": "value below n",
+  "is": "value equals the given flag or number",
+  "increased": "value is larger than at the watcher's last look",
+  "ne_ref": "value differs from the value of `ref` (a source of the same typed form)",
+  "any": "a list of rules, one is enough",
+  "all": "a list of rules, all must hold"
+ },
+ "interval_floor_seconds": 60,
+ "checks": [
+  {
+   "id": "herdr-lead-name",
+   "item": 1,
+   "what": "The lead's pane answers to its name in the message switchboard (others address it by name)",
+   "machine": "nodeb",
+   "source": {
+    "probe": "herdr_agent_present",
+    "args": {
+     "session": "review",
+     "agent": "kuralead"
+    }
+   },
+   "red_rule": {
+    "is": false
+   },
+   "hold": "0m",
+   "interval_seconds": 300,
+   "timeout_seconds": 30,
+   "notify": "nodeb-cc-kuralead",
+   "judgment": false,
+   "owner_lane": "nodeb-cc-kuralead"
+  },
+  {
+   "id": "notice-undelivered-queue",
+   "item": 2,
+   "what": "Notices from the LoRA work queue to the lead that still wait for resend (resent every 5 minutes)",
+   "machine": "primary",
+   "source": {
+    "probe": "pending_count",
+    "args": {
+     "which": "lora-queue-outbox"
+    }
+   },
+   "red_rule": {
+    "gt": 0
+   },
+   "hold": "60m",
+   "interval_seconds": 300,
+   "timeout_seconds": 10,
+   "notify": "primary-cc-kura-ops",
+   "judgment": false,
+   "owner_lane": "primary-cc-kura-ops"
+  },
+  {
+   "id": "notice-undelivered-lead",
+   "item": 2,
+   "what": "The lead's sends the receiver refused that still wait for resend (resent every 5 minutes)",
+   "machine": "nodeb",
+   "source": {
+    "probe": "pending_count",
+    "args": {
+     "which": "lead-send"
+    }
+   },
+   "red_rule": {
+    "gt": 0
+   },
+   "hold": "60m",
+   "interval_seconds": 300,
+   "timeout_seconds": 10,
+   "notify": "nodeb-cc-kuralead",
+   "judgment": false,
+   "owner_lane": "primary-cc-kura-ops"
+  },
+  {
+   "id": "lora-slot-idle",
+   "item": 3,
+   "what": "The LoRA work queue has no job in training",
+   "machine": "primary",
+   "source": {
+    "probe": "lora_training",
+    "args": {}
+   },
+   "red_rule": {
+    "lt": 1
+   },
+   "hold": "30m",
+   "interval_seconds": 300,
+   "timeout_seconds": 10,
+   "notify": "primary-cc-2",
+   "judgment": false,
+   "owner_lane": "primary-cc-2"
+  },
+  {
+   "id": "lora-run-truth",
+   "item": 4,
+   "what": "What the queue says started or runs is backed by a process (marks with no process or unit, processes with no mark)",
+   "machine": "primary",
+   "source": {
+    "probe": "lora_unbacked",
+    "args": {}
+   },
+   "red_rule": {
+    "gt": 0
+   },
+   "hold": "5m",
+   "interval_seconds": 300,
+   "timeout_seconds": 20,
+   "notify": "primary-cc-2",
+   "judgment": false,
+   "owner_lane": "primary-cc-2"
+  },
+  {
+   "id": "owner-scripts-new",
+   "item": 5,
+   "what": "A new script for the owner to run appeared: the lead decides when to put it to the owner",
+   "machine": "primary",
+   "source": {
+    "probe": "owner_scripts",
+    "args": {}
+   },
+   "red_rule": {
+    "increased": true
+   },
+   "hold": "0m",
+   "interval_seconds": 600,
+   "timeout_seconds": 10,
+   "notify": "nodeb-cc-kuralead",
+   "judgment": true,
+   "owner_lane": "nodeb-cc-kuralead"
+  },
+  {
+   "id": "api-commit-primary",
+   "item": 5,
+   "what": "The canonical API serves main's head",
+   "machine": "primary",
+   "source": {
+    "probe": "api_commit",
+    "args": {
+     "port": 8001
+    },
+    "ref": {
+     "machine": "primary",
+     "probe": "git_ref",
+     "args": {
+      "ref": "origin/main"
+     }
+    }
+   },
+   "red_rule": {
+    "ne_ref": true
+   },
+   "hold": "15m",
+   "interval_seconds": 300,
+   "timeout_seconds": 20,
+   "notify": "primary-cc-kura-ops",
+   "judgment": false,
+   "owner_lane": "primary-cc-kura-ops"
+  },
+  {
+   "id": "api-commit-trainer",
+   "item": 5,
+   "what": "The replica API serves the same commit as the canonical one",
+   "machine": "trainer",
+   "source": {
+    "probe": "api_commit",
+    "args": {
+     "port": 8001
+    },
+    "ref": {
+     "machine": "primary",
+     "probe": "api_commit",
+     "args": {
+      "port": 8001
+     }
+    }
+   },
+   "red_rule": {
+    "ne_ref": true
+   },
+   "hold": "15m",
+   "interval_seconds": 300,
+   "timeout_seconds": 20,
+   "notify": "primary-cc-kura-ops",
+   "judgment": false,
+   "owner_lane": "primary-cc-kura-ops"
+  },
+  {
+   "id": "task-wait-still",
+   "item": 6,
+   "what": "A waiting task has not moved for an hour: its wait is checked by nobody",
+   "machine": "primary",
+   "source": {
+    "query": "waits_unchanged",
+    "args": {
+     "minutes": 60
+    }
+   },
+   "red_rule": {
+    "gt": 0
+   },
+   "hold": "0m",
+   "interval_seconds": 900,
+   "timeout_seconds": 20,
+   "notify": "$row.owner",
+   "judgment": false,
+   "owner_lane": "primary-cc-kura-ops"
+  },
+  {
+   "id": "backup-library-recovery-age",
+   "item": 7,
+   "what": "The hand-run library recovery backup (independent copy of the library, verified on the other host) last succeeded more than 30 days ago (kura #460)",
+   "machine": "primary",
+   "source": {
+    "probe": "backup_age_days",
+    "args": {
+     "which": "library-recovery"
+    }
+   },
+   "red_rule": {
+    "gt": 30
+   },
+   "hold": "0m",
+   "interval_seconds": 3600,
+   "timeout_seconds": 10,
+   "notify": "primary-cc-kura-ops",
+   "judgment": false,
+   "owner_lane": "primary-cc-kura-ops"
+  },
+  {
+   "id": "backup-claim-storage-age",
+   "item": 7,
+   "what": "The hand-run claim storage backup last succeeded more than 30 days ago (kura #460)",
+   "machine": "primary",
+   "source": {
+    "probe": "backup_age_days",
+    "args": {
+     "which": "claim-storage"
+    }
+   },
+   "red_rule": {
+    "gt": 30
+   },
+   "hold": "0m",
+   "interval_seconds": 3600,
+   "timeout_seconds": 10,
+   "notify": "primary-cc-kura-ops",
+   "judgment": false,
+   "owner_lane": "primary-cc-kura-ops"
+  },
+  {
+   "id": "tmpfs-tmp-over-half",
+   "item": 8,
+   "what": "/tmp (tmpfs, RAM) is more than half full: big temporaries belong on disk under /var/tmp/kura-<uid> (kura #528)",
+   "machine": "primary",
+   "source": {
+    "probe": "tmpfs_used_pct",
+    "args": {
+     "which": "tmp"
+    }
+   },
+   "red_rule": {
+    "gt": 50
+   },
+   "hold": "30m",
+   "interval_seconds": 600,
+   "timeout_seconds": 10,
+   "notify": "primary-cc-kura-ops",
+   "judgment": false,
+   "owner_lane": "primary-cc-kura-ops"
+  },
+  {
+   "id": "tmpfs-run-user-over-half",
+   "item": 8,
+   "what": "/run/user/<uid> (tmpfs, RAM) is more than half full: big temporaries belong on disk under /var/tmp/kura-<uid> (kura #528)",
+   "machine": "primary",
+   "source": {
+    "probe": "tmpfs_used_pct",
+    "args": {
+     "which": "run-user"
+    }
+   },
+   "red_rule": {
+    "gt": 50
+   },
+   "hold": "30m",
+   "interval_seconds": 600,
+   "timeout_seconds": 10,
+   "notify": "primary-cc-kura-ops",
+   "judgment": false,
+   "owner_lane": "primary-cc-kura-ops"
+  },
+  {
+   "id": "learning-measurement-stalled",
+   "item": 9,
+   "what": "The tagger's learning measurement is stalled: a job turned away for the same reason learning_refusal_streak times in a row, or measuring longer than learning_measuring_max_hours (the count; the tags are on the lifecycle page) (#180)",
+   "machine": "primary",
+   "source": {
+    "probe": "learning_alarm_jobs",
+    "args": {
+     "port": 8001
+    }
+   },
+   "red_rule": {
+    "gt": 0
+   },
+   "hold": "0m",
+   "interval_seconds": 600,
+   "timeout_seconds": 40,
+   "notify": "nodeb-cc-kuralead",
+   "judgment": false,
+   "owner_lane": "primary-cc-kura-tagger"
+  },
+  {
+   "id": "live-db-checks-failing",
+   "item": 10,
+   "what": "The tests that read the production database on purpose (marked live_db, out of the suite since #436) failed in their daily run, or did not run in 36 h (scripts/live_db_checks.py, kura-live-db-checks.timer)",
+   "machine": "primary",
+   "source": {
+    "probe": "live_db_failures",
+    "args": {
+     "which": "daily"
+    }
+   },
+   "red_rule": {
+    "gt": 0
+   },
+   "hold": "0m",
+   "interval_seconds": 3600,
+   "timeout_seconds": 20,
+   "notify": "nodeb-cc-kuralead",
+   "judgment": false,
+   "owner_lane": "primary-cc-kura-ops"
+  }
+ ],
+ "reading_provenance": "Every reading records the commit of the Kura checkout whose scripts/watch_probe.py ran it. A checkout that is dirty or not at the commit the machine is declared to run gives no value: the reading is unreadable, with the reason (Review's lead 12-06) — a value can always be traced to the probe that measured it."
+}

@@ -79,33 +79,12 @@ def counts(locator):
     return sizes
 
 
-def dashboard_table_checks(page, frame, width, evidence):
-    table=frame.locator('#tt')
-    first=table.locator('thead th').first
-    first.scroll_into_view_if_needed()
-    measurements=table.evaluate("""e=>{
-      const textShape=n=>{const lines=new Set();let width=0;const walk=document.createTreeWalker(n,NodeFilter.SHOW_TEXT);let t;
-        while(t=walk.nextNode()){if(!t.textContent.trim())continue;const r=document.createRange();r.selectNodeContents(t);for(const b of r.getClientRects()){if(b.width){lines.add(Math.round(b.top*10)/10);width=Math.max(width,b.width)}}}
-        const s=getComputedStyle(n);return {text:n.textContent.trim(),lines:lines.size,textWidth:width,cellWidth:n.getBoundingClientRect().width,height:n.getBoundingClientRect().height,lineHeight:parseFloat(s.lineHeight)};};
-      const w=e.closest('.wrap');w.scrollLeft=0;
-      return {headers:[...e.querySelectorAll('thead th')].map(textShape),tag:textShape(e.querySelector('tbody tr[data-tag=fixture_tag] td')),wrapWidth:w.clientWidth,scrollWidth:w.scrollWidth,overflowX:getComputedStyle(w).overflowX,pageWidth:innerWidth,pageScroll:document.documentElement.scrollWidth};
-    }""")
-    assert len(measurements['headers'])>=10, measurements
-    assert all(h['lines']==1 for h in measurements['headers']), measurements
-    assert measurements['tag']['lines']==1 and measurements['tag']['text']=='fixture_tag',measurements
-    assert measurements['pageScroll']<=measurements['pageWidth'],measurements
-    assert measurements['overflowX'] in ('auto','scroll'),measurements
-    if width<=390:
-        assert measurements['scrollWidth']>measurements['wrapWidth']+100,measurements
-    if evidence:page.screenshot(path=str(evidence/f'dashboard-table-{width}-start.png'))
-    end=table.evaluate("""e=>{const w=e.closest('.wrap');w.scrollLeft=w.scrollWidth;const a=w.getBoundingClientRect(),b=e.querySelector('thead th:last-child').getBoundingClientRect();return {scrollLeft:w.scrollLeft,wrapLeft:a.left,wrapRight:a.right,lastLeft:b.left,lastRight:b.right}}""")
-    if measurements['scrollWidth']>measurements['wrapWidth']+1:
-        assert end['scrollLeft']>0,end
-    assert end['lastRight']<=end['wrapRight']+1 and end['lastRight']-max(end['wrapLeft'],end['lastLeft'])>20,end
-    if evidence:page.screenshot(path=str(evidence/f'dashboard-table-{width}-end.png'))
-    table.evaluate("e=>e.closest('.wrap').scrollLeft=0")
-    return dict(**measurements,end=end)
-
+DASH_TAGS = {'count': 1, 'css': '', 'groups': [{'key': 'serving', 'label': '配備設定のみ確認', 'color': '#71b58b', 'next': ''}],
+             'rows': [{'tag': 'fixture_tag', 'role': '', 'group': 'serving', 'group_label': '配備設定のみ確認', 'serving': True,
+                       'st': ['live'], 'precision': None, 'corrections': 0, 'violations': 0, 'unwanted_present': 0,
+                       'wanted_missing': 0, 'pos': 0, 'neg': 0, 'auto_add': 0, 'auto_rm': 0, 'man_add': 0, 'man_rm': 0,
+                       'rounds': 0, 'round_pct': -1, 'reap': -1, 'task': None,
+                       'html': {'state': '', 'reap': '', 'eval': '', 'rounds': '', 'drive': ''}}]}
 
 def exercise(context,base,width,phone,evidence):
     page=context.new_page();page.on('pageerror',lambda e:g.ERRORS.append(str(e)))
@@ -181,28 +160,19 @@ def exercise(context,base,width,phone,evidence):
     no_overflow(page)
     if evidence:page.screenshot(path=str(evidence/f'density-{width}-settings.png'))
 
-    page.goto(base+'/tagger-dashboard',wait_until='networkidle')
-    iframe_box=page.locator('iframe.dash-frame').bounding_box()
-    assert abs(iframe_box['y']+iframe_box['height']-page.viewport_size['height'])<=1,iframe_box
-    assert iframe_box['height']>=page.viewport_size['height']-100,iframe_box
-    frame=page.frame_locator('iframe.dash-frame')
-    search=frame.locator('#tf');expect(search).to_be_visible()
+    # the tagger tag table on the dashboards' build (#94): a DataTable from JSON, no iframe
+    page.route('**/api/tagger-dashboard?*', lambda route: route.fulfill(json=DASH_TAGS))
+    page.goto(base+'/tagger-dashboard#tags',wait_until='networkidle')
+    expect(page.locator('iframe')).to_have_count(0)
+    table=page.get_by_role('region',name='タグ状況')
+    search=table.get_by_role('searchbox');expect(search).to_be_visible()
     measured['dashboard_search']=dense(search,phone,text_input=True)
-    chip=frame.locator('.chip[data-st="live"]')
-    measured['dashboard_chip']=dense(chip,phone,compact=True)
-    fixture_row=frame.locator('#tb tr[data-tag=fixture_tag]')
-    search.fill('no_such_density_fixture');expect(fixture_row).not_to_be_visible()
+    fixture_row=table.get_by_role('link',name='fixture_tag')
+    search.fill('no_such_density_fixture');expect(fixture_row).to_have_count(0)
     search.fill('fixture_tag');expect(fixture_row).to_be_visible()
-    chip.click();expect(chip).to_have_class(re.compile(r'\bon\b'))
-    chip.click();expect(chip).not_to_have_class(re.compile(r'\bon\b'))
-    measured['dashboard_table']=dashboard_table_checks(page,frame,width,evidence)
-    number=frame.locator('input[type=number]').first
-    measured['dashboard_number']=dense(number,phone,text_input=True)
-    overflow=frame.locator('html').evaluate("e=>({width:innerWidth,scroll:e.scrollWidth,wide:[...document.querySelectorAll('body>*')].map(e=>({tag:e.tagName,cls:e.className,width:e.getBoundingClientRect().width,scroll:e.scrollWidth})).filter(e=>e.scroll>innerWidth)})")
-    if evidence:page.screenshot(path=str(evidence/f'density-{width}-dashboard-measurement.png'))
-    assert overflow['scroll']<=overflow['width'],overflow
-    search.scroll_into_view_if_needed()
+    no_overflow(page)
     if evidence:page.screenshot(path=str(evidence/f'density-{width}-dashboard.png'))
+    page.unroute('**/api/tagger-dashboard?*')
 
     page.goto(base+'/?q=',wait_until='networkidle')
     page.locator('header').get_by_role('button',name='絞り込み',exact=True).click()

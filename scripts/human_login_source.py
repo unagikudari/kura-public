@@ -89,7 +89,9 @@ def check_writers(config):
 
 
 def main():
-    import psycopg
+    # psycopg2 is the driver api/requirements.txt installs; psycopg 3 was never in the venv, so every custody run
+    # failed with ModuleNotFoundError (tests/test_human_login.py, 13 failures, 2026-12-04).
+    import psycopg2
     config = json.loads(sys.stdin.readline())
     check_writers(config)
     denies, files = check_files(config["denylist_files"])
@@ -97,31 +99,35 @@ def main():
     dsn = env.get("DATABASE_URL")
     if not dsn:
         raise CustodyRefused("source_database_not_configured")
-    with psycopg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://"), connect_timeout=5) as db:
-        db.execute("SET TIME ZONE 'UTC'")
-        db.execute("SET lock_timeout='5s'")
-        db.execute("SET statement_timeout='15s'")
-        db.execute("LOCK TABLE human_account IN SHARE MODE")
-        rows = db.execute("SELECT email,key_hash,key_issued_at,retired_at FROM human_account ORDER BY email").fetchall()
+    db = psycopg2.connect(dsn.replace("postgresql+asyncpg://", "postgresql://"), connect_timeout=5)
+    try:
+        cur = db.cursor()   # one transaction (autocommit off) holds the share lock until the rollback below
+        cur.execute("SET TIME ZONE 'UTC'")
+        cur.execute("SET lock_timeout='5s'")
+        cur.execute("SET statement_timeout='15s'")
+        cur.execute("LOCK TABLE human_account IN SHARE MODE")
+        cur.execute("SELECT email,key_hash,key_issued_at,retired_at FROM human_account ORDER BY email")
         rows = [[email, digest, issued.isoformat() if issued else None,
-                 retired.isoformat() if retired else None] for email, digest, issued, retired in rows]
+                 retired.isoformat() if retired else None] for email, digest, issued, retired in cur.fetchall()]
         writers = check_writers(config)
         if check_files(config["denylist_files"]) != (denies, files):
             raise CustodyRefused("source_denylist_changed")
         print(json.dumps({"accounts": rows, "denials": denies, "files": files,
-                          "backend_pid": db.info.backend_pid, "writers": writers}), flush=True)
+                          "backend_pid": db.get_backend_pid(), "writers": writers}), flush=True)
         for line in sys.stdin:
             if line.strip() != "check":
                 raise CustodyRefused("unknown_custody_command")
             check_writers(config)
             if check_files(config["denylist_files"]) != (denies, files):
                 raise CustodyRefused("source_denylist_changed")
-            held = db.execute("SELECT count(*) FROM pg_locks WHERE pid=pg_backend_pid() "
-                              "AND relation='human_account'::regclass AND mode='ShareLock' AND granted").fetchone()[0]
-            if held != 1:
+            cur.execute("SELECT count(*) FROM pg_locks WHERE pid=pg_backend_pid() "
+                        "AND relation='human_account'::regclass AND mode='ShareLock' AND granted")
+            if cur.fetchone()[0] != 1:
                 raise CustodyRefused("source_lock_lost")
             print('{"held":true}', flush=True)
         db.rollback()
+    finally:
+        db.close()
 
 
 if __name__ == "__main__":

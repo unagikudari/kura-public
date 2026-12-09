@@ -29,21 +29,20 @@ INSERT INTO collector_next.tag_usage(tag_id,owner_id,positive_count,logical_byte
  SELECT tag_id,1,count(*),count(*)*100,min(asset_id),1 FROM corpus_tags GROUP BY tag_id;
 INSERT INTO public."user"(id,creation_time,version,name,password_revision,rank,avatar_style)
  VALUES(1,'2026-01-01',1,'synthetic',0,'regular','gravatar');
-INSERT INTO public.tag_category(id,version,name,color,"default","order") VALUES(1,1,'default','#888',true,1);
+INSERT INTO public.tag_category(id,version,name,color,"default","order") VALUES(1,1,'default','#888',true,1) ON CONFLICT (id) DO NOTHING;
 INSERT INTO public.tag(id,category_id,version,creation_time,post_count)
  SELECT i,1,1,'2026-01-01',(SELECT count(*) FROM corpus_tags WHERE tag_id=i) FROM generate_series(1,11) i;
 INSERT INTO public.tag_name(tag_id,name,ord) SELECT i,'tag_'||i,0 FROM generate_series(1,11) i;
-INSERT INTO public.post(id,user_id,version,creation_time,safety,original_filename,type,checksum,file_size,image_width,image_height,"mime-type",tagging_status,tagging_attempts,status,media_location,flags,sha256)
- SELECT id,1,1,'2026-01-01','safe','synthetic-'||id||'.png','image',encode(sha256(id::text::bytea),'hex'),100,512,512,'image/png','done',0,'ok','pg','',sha256(id::text::bytea)
+INSERT INTO public.post(id,user_id,version,creation_time,safety,original_filename,type,checksum,file_size,image_width,image_height,"mime-type",status,media_location,flags,sha256)
+ SELECT id,1,1,'2026-01-01','safe','synthetic-'||id||'.png','image',encode(sha256(id::text::bytea),'hex'),100,512,512,'image/png','ok','pg','',sha256(id::text::bytea)
  FROM collector_next.asset;
 INSERT INTO public.post_tag(post_id,tag_id,locked) SELECT asset_id,tag_id,false FROM corpus_tags;
-UPDATE public.post p SET tags=t.names,tags_search=t.names FROM
- (SELECT asset_id,array_agg('tag_'||tag_id ORDER BY tag_id) names FROM corpus_tags GROUP BY asset_id) t WHERE p.id=t.asset_id;
+-- (post.tags/tags_search maintenance removed: 0180 retired the arrays and the
+-- current ORM no longer maps those columns; post_tag above is the read source.)
 -- Relevant live read indexes, including the covering count path. No deliberate
 -- omission of the current index-only aggregate optimization.
 CREATE INDEX IF NOT EXISTS ix_post_ok_file_size ON public.post(id) INCLUDE(file_size) WHERE status='ok';
 CREATE INDEX IF NOT EXISTS ix_post_safe_ok_file_size ON public.post(id) INCLUDE(file_size) WHERE status='ok' AND safety='safe';
 CREATE INDEX IF NOT EXISTS ix_post_status ON public.post(status) WHERE status IS NOT NULL;
-CREATE INDEX IF NOT EXISTS ix_post_tags_search_gin ON public.post USING gin(tags_search);
 CREATE INDEX IF NOT EXISTS ix_post_tag_tag_post ON public.post_tag(tag_id,post_id);
 CREATE INDEX IF NOT EXISTS ix_tag_name_lower ON public.tag_name(lower(name));

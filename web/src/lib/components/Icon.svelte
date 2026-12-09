@@ -1,13 +1,14 @@
 <script lang="ts" module>
   export type IconName = 'info' | 'artist' | 'character' | 'archive' | 'search' | 'menu' | 'filter' | 'manga' | 'image'
     | 'shield' | 'pool' | 'sort' | 'select' | 'tag' | 'list' | 'grid' | 'columns' | 'pointer' | 'expand' | 'shrink'
-    | 'tagger' | 'lora' | 'pencil' | 'images' | 'download' | 'eye' | 'eyeOff' | 'move';
+    | 'tagger' | 'lora' | 'pencil' | 'images' | 'download' | 'eye' | 'eyeOff' | 'move' | 'dashboards';
 </script>
 
 <script lang="ts">
   // Decorative only: the surrounding control supplies its accessible name.
   const paths: Record<IconName, string> = {
     lora: 'M12 3l9 5-9 5-9-5z M3 12l9 5 9-5 M3 16l9 5 9-5',
+    dashboards: 'M4 20h16 M6 16v-5 M10 16V6 M14 16v-8 M18 16v-3',
     tagger: 'M6 6h12v12H6z M9 9h6v6H9z M9 3v3 M15 3v3 M9 18v3 M15 18v3 M3 9h3 M3 15h3 M18 9h3 M18 15h3',
     info: 'M12 8h.01 M11 12h1v5 M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0',
     artist: 'M4 20l4-1L20 7l-3-3L5 16z M14 7l3 3',

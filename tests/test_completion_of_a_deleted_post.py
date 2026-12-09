@@ -81,10 +81,10 @@ def test_the_wd14_worker_drops_the_item_without_reporting_it_failed(monkeypatch)
     # process_item: the ok completion meets the 404, and no failed completion follows.
     sent.clear()
     monkeypatch.setattr(w, "fetch_image", lambda H, url: object())
-    monkeypatch.setattr(w, "apply_pixai_chars", lambda img: {})
+    monkeypatch.setattr(w, "apply_pixai_chars", lambda img, *a: {})
     monkeypatch.setattr(w, "PIXAI_CHARS", {"chars": {}})
     monkeypatch.setattr(w, "infer", lambda *a, **k: ([], "general", {}))
-    monkeypatch.setattr(w, "apply_content_heads", lambda c, img, heads: c)
+    monkeypatch.setattr(w, "apply_content_heads", lambda c, img, heads, **kw: c)   # evaluated_tags= since 12-02
     monkeypatch.setattr(w, "apply_skin_model", lambda c, img, model: c)
     monkeypatch.setattr(w, "build_tags", lambda *a: [])
     assert w.process_item({}, None, [], [], 448, {"id": 7}) == (False, 0, None)

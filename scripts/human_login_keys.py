@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from api.db.appname import server_settings  # noqa: E402  (kura #437)
 from scripts.human_login_source import environment
 
 
@@ -108,7 +109,7 @@ async def run(args):
     from api.human_login import change_key, import_keys, key_digest
     from api.human_login_cut import SourceCut
     url = config["DATABASE_URL"].replace("postgresql://", "postgresql+asyncpg://", 1)
-    engine = create_async_engine(url, hide_parameters=True)
+    engine = create_async_engine(url, hide_parameters=True, connect_args={"server_settings": server_settings()})
     factory = async_sessionmaker(engine, expire_on_commit=False)
     try:
         if args.operation == "import":

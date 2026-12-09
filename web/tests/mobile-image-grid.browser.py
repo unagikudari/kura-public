@@ -108,6 +108,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def reject_write(self):
+        if self.command == 'POST' and self.path.split('?')[0].endswith('/client-timing'):
+            self.send_response(204); self.end_headers(); return   # load-timing telemetry (a beacon), not a write
         WRITES.append((self.command, self.path))
         self.send_error(405, 'Fixture forbids mutations')
 

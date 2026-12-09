@@ -11,8 +11,12 @@ DB に届かない環境では skip する (このテストの対象は informat
 あり、ファイルの静的解析ではない — green は「検証した」を意味する必要がある)。
 """
 from __future__ import annotations
+import os
 
 import pytest
+
+# #436 (the lead 12-07): reads the production database on purpose — not in the suite; run daily by kura-live-db-checks
+pytestmark = pytest.mark.live_db
 
 psycopg2 = pytest.importorskip("psycopg2")
 
@@ -30,7 +34,8 @@ LEDGERS = [
 @pytest.fixture(scope="module")
 def db():
     try:
-        conn = psycopg2.connect(host="127.0.0.1", dbname="kura", user="kura",
+        _slot_dsn = os.environ.get("KURA_TEST_DSN")  # slot mode (tests/isolated_dsn.py); unset keeps the live entrance
+        conn = psycopg2.connect(_slot_dsn, connect_timeout=5) if _slot_dsn else psycopg2.connect(host="127.0.0.1", dbname="kura", user="kura",
                                 password="kura", connect_timeout=5)
     except Exception:  # noqa: BLE001
         pytest.skip("kura DB not reachable — conformance runs where the schema lives")

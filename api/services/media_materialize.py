@@ -15,6 +15,7 @@ Origin: broker task 3faa322a (kura /api/upload visibility contract —
 """
 
 from __future__ import annotations
+from api.services.image_formats import open_image
 
 import hashlib
 import io
@@ -49,7 +50,7 @@ def materialize_image_bytes(data: bytes) -> dict:
     (caller's job to fall back — leave status='pending' for the backstop
     cull to retry from the on-disk original)."""
     sha256 = hashlib.sha256(data).digest()
-    with Image.open(io.BytesIO(data)) as im:
+    with open_image(io.BytesIO(data)) as im:
         im = im.convert("RGB")
         full = webp_bytes(im, CAP, WEBP_Q)
         thumb = webp_bytes(im, THUMB, THUMB_Q)
@@ -157,7 +158,7 @@ def materialize_animation_bytes(data: bytes) -> dict:
     thumbnail + a "GIF" badge overlay, not an animating grid tile — see
     web/src/routes/+page.svelte's `.media-ind.gif` badge)."""
     sha256 = hashlib.sha256(data).digest()
-    with Image.open(io.BytesIO(data)) as im:
+    with open_image(io.BytesIO(data)) as im:
         full = animated_webp_bytes(im, CAP, WEBP_Q)
         im.seek(0)
         thumb = webp_bytes(im.convert("RGB"), THUMB, THUMB_Q)
@@ -175,7 +176,7 @@ def materialize_other_bytes(data: bytes, poster_bytes: bytes | None) -> dict:
     thumb = None
     if poster_bytes:
         try:
-            with Image.open(io.BytesIO(poster_bytes)) as tim:
+            with open_image(io.BytesIO(poster_bytes)) as tim:
                 thumb = webp_bytes(tim.convert("RGB"), THUMB, THUMB_Q)
         except Exception:
             thumb = None

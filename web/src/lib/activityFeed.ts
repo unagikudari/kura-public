@@ -1,9 +1,25 @@
 /** What finished elsewhere — posts added by an extension or another upload, an extension's
- *  failures — polled from /api/activity every 20 s while the tab is visible, turned into
- *  notifications once each (api/routers/activity.py). */
+ *  failures — polled from /api/activity every 20 s while the tab is visible, each heard
+ *  once (api/routers/activity.py).
+ *
+ *  Only what the reader is looking at becomes a notification (owner 2026-11-30: "閲覧中、
+ *  右下の通知がいつまでたっても消えない" while imports ran without a break): posts added
+ *  to the pool this tab shows. Every other import, and what an extension reports about its
+ *  own background work (an extension's needs_fix, which as an error never faded), is counted
+ *  quietly on the header (notifications.svelte.ts `background`). What this tab uploads
+ *  itself is reported by its import panel (DropImport), not here. */
 import type { Messages } from './i18n/index.ts';
 
-export type Toast = { key: string; level: 'info' | 'error'; text: string; href?: string | null };
+/** `count` and `textFor` let a later toast with the same key add to this one instead of
+ *  stacking a second (posts added to one pool, one batch after another). */
+export type Toast = { key: string; level: 'info' | 'error'; text: string; href?: string | null;
+  count?: number; textFor?: (count: number) => string };
+/** What one event means for this tab: a notification, a quiet count, or nothing new. */
+export type Notice = { toast: Toast } | { background: number } | { problem: string } | null;
+/** Where the reader is: the pool its grid shows, if any. */
+export type Listener = { show: (toast: Toast) => void; viewingPool: () => number | null;
+  /** Posts added elsewhere, and extension reports (with where to read them), counted per answer. */
+  quiet: (count: number, problems?: { count: number; href: string }) => void };
 export type ActivityEvent = { key: string; kind: string; level: 'info' | 'error'; text?: string; href?: string | null;
   pool_id?: number | null; pool_name?: string | null; post_ids?: number[] };
 
@@ -26,24 +42,27 @@ function remember<T>(seen: Map<T, number>, value: T) {
 /** Posts this tab added itself are reported where they were added, not again here. */
 export function ownPosts(ids: number[]) { for (const id of ids) { seenPosts.delete(id); remember(seenPosts, id); } }
 
-/** What to show for one event, or null when there is nothing new in it. */
-export function toastFor(event: ActivityEvent, m: Messages): Toast | null {
+/** What one event means while the reader looks at `viewingPool`, or null when nothing in it is new. */
+export function noticeFor(event: ActivityEvent, m: Messages, viewingPool: number | null): Notice {
   if (shownKeys.has(event.key)) { shownKeys.delete(event.key); remember(shownKeys, event.key); return null; }
   if (event.kind === 'posts_added') {
     const fresh = (event.post_ids ?? []).filter(id => !seenPosts.has(id));
     ownPosts(event.post_ids ?? []);
     if (!fresh.length) return null;
-    const pool = event.pool_id ? (event.pool_name || `#${event.pool_id}`) : null;
-    return { key: `posts:${event.pool_id ?? 0}:${fresh.at(-1)}`, level: 'info',
-      text: pool ? m.common.notify.postsAdded(fresh.length, pool) : m.common.notify.postsAddedLoose(fresh.length),
-      href: event.pool_id ? `/?q=pool:${event.pool_id}` : '/' };
+    if (!event.pool_id || event.pool_id !== viewingPool) return { background: fresh.length };
+    const pool = event.pool_name || `#${event.pool_id}`;
+    const textFor = (n: number) => m.common.notify.postsAdded(n, pool);
+    // One key per pool: the next batch adds to this notification (notify) rather than stacking.
+    return { toast: { key: `posts:${event.pool_id}`, level: 'info', text: textFor(fresh.length),
+      count: fresh.length, textFor, href: `/?q=pool:${event.pool_id}` } };
   }
   remember(shownKeys, event.key);
-  return event.text ? { key: event.key, level: event.level, text: event.text, href: event.href } : null;
+  // An extension's report is about work in the background: read where it points, not in the corner.
+  return event.text ? { problem: event.href || '/' } : null;
 }
 
 /** Start polling once per tab, from the root layout; returns the stop function. */
-export function installActivityFeed(base: string, m: Messages, show: (toast: Toast) => void, fetchFn: typeof fetch = fetch) {
+export function installActivityFeed(base: string, m: Messages, listener: Listener, fetchFn: typeof fetch = fetch) {
   let start: number | null = null;   // the first answer's time: nothing before it is news
   let since: string | null = null;
   let more = false;
@@ -76,7 +95,16 @@ export function installActivityFeed(base: string, m: Messages, show: (toast: Toa
       if (Number.isNaN(at)) throw new Error('activity: now is not a time');
       if (stopped) return;               // signed out or torn down while asking
       if (start === null) start = at;   // the first answer (no since) has no events
-      for (const event of body.events) { const toast = toastFor(event, m); if (toast) show(toast); }
+      const viewing = listener.viewingPool();
+      let quiet = 0, problems = 0, problemHref = '/';
+      for (const event of body.events) {
+        const notice = noticeFor(event, m, viewing);
+        if (!notice) continue;
+        if ('toast' in notice) listener.show(notice.toast);
+        else if ('background' in notice) quiet += notice.background;
+        else { if (!problems) problemHref = notice.problem; problems++; }
+      }
+      if (quiet || problems) listener.quiet(quiet, problems ? { count: problems, href: problemHref } : undefined);
       // A continuation that did not move on would ask again at once forever.
       const moved = body.now !== since || body.after_id !== afterId;
       more = Boolean(body.more) && Boolean(body.after_id) && moved;

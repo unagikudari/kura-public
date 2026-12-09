@@ -13,6 +13,10 @@
 #   apply が発火させない (FK / trigger) の差 = 整列推奨だが非常事態ではない
 # 既知の意図的差: tagger_gt_exclude (trainer ローカル作業表) は除外する。
 set -uo pipefail
+# sort and comm must collate alike, or comm skips lines it thinks are out of order and the
+# audit prints (なし) for a difference it never compared (2026-11-29: the timer ran under ja_JP,
+# `comm: file 1 is not in sorted order` on every section). Byte order everywhere.
+export LC_ALL=C
 
 REPLICA_HOST="${1:-trainer}"
 

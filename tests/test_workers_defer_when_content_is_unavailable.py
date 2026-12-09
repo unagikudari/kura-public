@@ -107,7 +107,7 @@ def test_the_full_worker_loop_defers_before_reporting_failures():
     loop = src[src.index("for item in items:"):]
     handlers = re.findall(r"except (\w+)", loop)
     assert handlers.index("ContentUnavailable") < handlers.index("Exception")
-    block = loop[loop.index("except ContentUnavailable"):loop.index("except RequiredCharacterComponentError")]
+    block = loop[loop.index("except ContentUnavailable"):loop.index("except (RequiredCharacterComponentError")]
     assert "complete(" not in block and "break" in block
 
 
@@ -121,6 +121,7 @@ def test_wd14_defers_on_a_real_mid_body_disconnect_and_completes_nothing(server,
     monkeypatch.setattr(w, "claim", lambda H, limit, lease, state: [
         {"id": 7, "content_url": server}, {"id": 8, "content_url": server}])
     monkeypatch.setattr(w, "SLEEP_POST", 0)
+    monkeypatch.setattr(w, "_CHARACTER_RELEASE_POLICY", {"release_id": 1})   # process_batch checks the loaded release
     state = SimpleNamespace(model=None, names=[], cats=[], img_size=448, release_id=1,
                             veto_heads=None, reap_gates=None, release_reap=())
     with pytest.raises(content_fetch.ContentUnavailable):

@@ -1,0 +1,127 @@
+{
+ "_doc": "Tags the tagger assigns too broadly, checked against the partners that should not carry them. Each stratum is its own slice of the tag's images (in order: an image belongs to the first stratum it matches); the refill asks the owner present/absent on up to per_stratum images of each, mixed, as needed sets (付けすぎの確認). Added on the owner's or kuralead's decision; api/tagger_core/review_refill.py reads this file.",
+ "checks": {
+  "bestiality": {
+   "decided": "kuralead 2026-11-30 (owner 「それか獣姦タグ」): 22,781 images, all machine-assigned, no human pin; bestiality = the act (a human with a non-anthropomorphic animal). Its human labels are the base for the shared LoRA teacher.",
+   "per_stratum": 24,
+   "strata": [
+    {
+     "name": "monster",
+     "any": [
+      "monster",
+      "monster_girl"
+     ]
+    },
+    {
+     "name": "tentacles",
+     "any": [
+      "tentacles"
+     ]
+    },
+    {
+     "name": "goblin_orc_slime",
+     "any": [
+      "goblin",
+      "orc",
+      "slime"
+     ]
+    },
+    {
+     "name": "anthro",
+     "any": [
+      "furry",
+      "anthro"
+     ]
+    },
+    {
+     "name": "1boy_only",
+     "any": [
+      "1boy"
+     ],
+     "none": [
+      "animal",
+      "dog",
+      "horse",
+      "pig",
+      "cow",
+      "wolf",
+      "sheep",
+      "goat",
+      "cat",
+      "dragon",
+      "canine",
+      "fox"
+     ]
+    }
+   ]
+  },
+  "ass-to-ass": {
+   "decided": "kuralead 2026-11-30: primary-cc-2 looked at 25 feral teacher images tagged ass-to-ass — none joined rear to rear, all were a dog mounting from behind (doggystyle). 1,896 images, all machine-assigned, no human pin. Owner's definition: partners facing away from each other, joined at the rear, whatever each one's posture (both on all fours, one or both on the back, one or both on the side, both prone (owner's example: post 1697166, pool 11346), standing bent over); doggystyle / sex from behind is absent. The strata after from_behind mix the positive postures.",
+   "per_stratum": 24,
+   "strata": [
+    {
+     "name": "animal_partner",
+     "any": [
+      "bestiality",
+      "animal",
+      "dog",
+      "horse",
+      "pig"
+     ]
+    },
+    {
+     "name": "from_behind",
+     "any": [
+      "doggystyle",
+      "sex_from_behind"
+     ]
+    },
+    {
+     "name": "on_back",
+     "any": [
+      "on_back",
+      "lying",
+      "legs_up"
+     ]
+    },
+    {
+     "name": "on_side",
+     "any": [
+      "on_side"
+     ]
+    },
+    {
+     "name": "prone",
+     "any": [
+      "on_stomach"
+     ]
+    },
+    {
+     "name": "all_fours",
+     "any": [
+      "all_fours",
+      "top-down_bottom-up"
+     ]
+    },
+    {
+     "name": "double_dildo",
+     "any": [
+      "double_dildo"
+     ]
+    },
+    {
+     "name": "humans_other",
+     "any": [
+      "1boy",
+      "2boys",
+      "2girls",
+      "multiple_girls"
+     ]
+    }
+   ],
+   "examples": [
+    1697166
+   ]
+  }
+ }
+}

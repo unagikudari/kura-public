@@ -1,5 +1,6 @@
 import * as env from '$app/env/public';
 import { apiErrorMessage } from './apiError';
+import { onePostWrite } from './postWrites';
 import type { PagedResult, Post, PoolSummary, TagSuggestion, TagDetail, TagCategory, TagLink } from './types';
 
 // 空文字 = same-origin (nginx proxy経由)。reads は kura-api を直接叩く。
@@ -28,9 +29,11 @@ export async function fetchPosts(
   fetchFn: typeof fetch = fetch,
   signal?: AbortSignal,
   sort?: string | null,
-  dir?: string
+  dir?: string,
+  candidates = false,
 ): Promise<PagedResult<Post>> {
   const params = new URLSearchParams({ query, offset: String(offset), limit: String(limit) });
+  if (candidates) params.set('candidates', '1');   // the search's 「キャラ候補も含める」 (#403)
   // 'page' is sent too — the API honours dir for it now (ページ↑↓ used to be a no-op).
   if (sort) params.set('sort', sort);
   if (dir) params.set('dir', dir);
@@ -190,6 +193,13 @@ export async function getCensorPair(postId: number, fetchFn: typeof fetch = fetc
   return res.json();
 }
 
+/** モザイク版の原本 (post_archive, 0223): この無修正版の双子として保管中の原本の場所。 */
+export async function getArchivedOriginals(postId: number, fetchFn: typeof fetch = fetch): Promise<any[]> {
+  const res = await fetchFn(`${BASE}/api/post/${postId}/archived-originals`);
+  if (!res.ok) return [];
+  return (await res.json()).originals ?? [];
+}
+
 /** ペア探索状態 (censor_pair_search)。行が無ければ status:null。 */
 export async function getPairSearch(postId: number, fetchFn: typeof fetch = fetch): Promise<any> {
   const res = await fetchFn(`${BASE}/api/post/${postId}/pair-search`);
@@ -304,17 +314,22 @@ export async function toggleFavorite(id: number): Promise<Post> {
   return res.json();
 }
 
-export async function patchPost(
+export function patchPost(
   id: number,
   version: number,
   tags: string[],
   extra?: { safety?: string; source?: string },
   signal?: AbortSignal
 ): Promise<Post> {
+  const body = JSON.stringify({ version, tags, ...extra });
+  return onePostWrite(id, body, () => sendPostPatch(id, body, signal));
+}
+
+async function sendPostPatch(id: number, body: string, signal?: AbortSignal): Promise<Post> {
   const res = await fetch(`${MUT}/post/${id}?localize=true`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ version, tags, ...extra }),
+    body,
     signal,
   });
   if (!res.ok) {
@@ -597,4 +612,55 @@ export async function regenerateThumbnail(id: number, seekSeconds: number): Prom
     throw new Error(apiErrorMessage(err, `API error: ${res.status}`));
   }
   return res.json();
+}
+
+// ── The owner's age check (#194, docs/notes/age-question-design.md) ──
+export type AgeState = 'pending' | 'child' | 'not_child' | 'unknown' | null;
+export type AgeAnswer = 'child' | 'not_child' | 'unknown';
+export interface AgeDetail {
+  post_id: number; state: AgeState; reasons: string[]; answered_on: number | null; can_answer?: boolean;
+  questions: { id: number; post_id: number; reason: string; evidence: Record<string, unknown>; note: string;
+               asked_at: string; asked_by: string; withdrawn_at: string | null; withdrawn_reason: string | null }[];
+  answers: { id: number; post_id: number; answer: AgeAnswer; answered_at: string; note: string }[];
+}
+export async function getAge(postId: number, fetchFn: typeof fetch = fetch): Promise<AgeDetail | null> {
+  const res = await fetchFn(`${BASE}/api/age/posts/${postId}`);
+  if (!res.ok) return null;        // tagging disabled, or the tables not there yet: show nothing
+  return res.json();
+}
+/** The owner takes an answer back (0269): the post returns to the answer before it, or to pending. */
+export function retractAgeAnswer(answerId: number): Promise<any> {
+  return _mut(`/age/answers/${answerId}/retract`, 'POST', {});
+}
+/** Ask the owner about one post's age (a screen's 「年齢を問う」 — it records no answer). */
+export function askAgeQuestion(postId: number, where: string): Promise<any> {
+  return _mut('/age/questions', 'POST', { post_ids: [postId], reason: 'age_doubt', evidence: { kind: 'context', where } });
+}
+export function answerAge(postId: number, answer: AgeAnswer, questionId?: number | null): Promise<AgeDetail> {
+  return _mut('/age/answers', 'POST', { post_id: postId, answer, question_id: questionId ?? null });
+}
+export interface AgePoolPending {
+  pool_id: number;
+  counts: { members: number; not_child: number; child: number; unknown: number; pending: number; unanswered: number };
+  answerable_ids: number[];
+}
+/** One pool's age-answer coverage: counts by state, plus the members with no answer yet (never asked or waiting). */
+export async function getAgePoolPending(poolId: number): Promise<AgePoolPending> {
+  const res = await fetch(`${BASE}/api/age/pools/${poolId}/pending`, { cache: 'no-store' });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+/** The owner's bulk answer for a whole pool: every member with no answer yet gets it; answered members keep theirs. */
+export function answerAgePool(poolId: number, answer: AgeAnswer, note = ''): Promise<any> {
+  return _mut(`/age/pools/${poolId}/answers`, 'POST', { answer, note });
+}
+
+// ── A character's age (#194 §8): workers ask with evidence, only the owner answers ──
+export type CharacterVerdict = 'minor' | 'not_minor' | 'unknown';
+/** Withdraw a character question (its asker or the owner — #334: 「キャラでない」, e.g. multiple_views). */
+export function withdrawCharacterQuestion(questionId: number, reason: string): Promise<any> {
+  return _mut(`/characters/questions/${questionId}/withdraw`, 'POST', { reason });
+}
+export function answerCharacterAge(key: string, verdict: CharacterVerdict, reason: string, questionId?: number | null): Promise<any> {
+  return _mut(`/characters/${encodeURIComponent(key)}/answers`, 'POST', { verdict, reason, question_id: questionId ?? null });
 }

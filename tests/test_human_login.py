@@ -250,10 +250,17 @@ def source_inventory(database, tmp_path):
     sql(database, "INSERT INTO human_account VALUES(%s,%s,%s,NULL)",
         ("person@example.invalid", key_digest(RAW), AT))
     unit = "kura-auth-test-" + uuid.uuid4().hex + ".service"
-    units = Path.home() / ".config/systemd/user"
-    units.mkdir(parents=True, exist_ok=True)
-    mask = units / unit; mask.symlink_to('/dev/null')
-    subprocess.run(['systemctl','--user','daemon-reload'], check=True, capture_output=True)
+    # The unit is masked in a stub systemctl, not in the real user manager: this test used to write a mask into
+    # ~/.config/systemd/user and daemon-reload it, and tests may not change the real home (tests/conftest.py, 12-06).
+    # The stub answers `systemctl --user show <unit> --property=...` for this unit only; anything else fails loudly.
+    stub = tmp_path / 'bin'; stub.mkdir()
+    (stub / 'systemctl').write_text(
+        "#!/bin/sh\n"
+        f'if [ "$1 $2 $3" = "--user show {unit}" ]; then printf "ActiveState=inactive\\nUnitFileState=masked\\n"; exit 0; fi\n'
+        'echo "stub systemctl: unexpected $*" >&2; exit 1\n')
+    (stub / 'systemctl').chmod(0o755)
+    path_before = os.environ.get('PATH', '')
+    os.environ['PATH'] = f"{stub}{os.pathsep}{path_before}"
     env = tmp_path / 'source.env'
     # Parse only our explicitly synthesized private cluster DSN.
     parts = psycopg2.extensions.parse_dsn(database[0])
@@ -270,8 +277,7 @@ def source_inventory(database, tmp_path):
         yield config, deny
     finally:
         directory.chmod(0o700); deny.chmod(0o600)
-        mask.unlink()
-        subprocess.run(['systemctl','--user','daemon-reload'], check=True, capture_output=True)
+        os.environ['PATH'] = path_before
 
 
 def users(database):

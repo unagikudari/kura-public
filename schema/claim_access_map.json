@@ -217,7 +217,7 @@
    "sites": [
     {
      "path": "api/routers/tags.py",
-     "line": 512,
+     "line": 609,
      "description": "merge-into: carry an actor's claim to the target tag"
     }
    ],
@@ -238,12 +238,12 @@
    "sites": [
     {
      "path": "api/routers/tags.py",
-     "line": 378,
+     "line": 409,
      "description": "force delete of a tag: drop its claims before the tag row"
     },
     {
      "path": "api/routers/tags.py",
-     "line": 518,
+     "line": 615,
      "description": "merge-into cleanup: drop the source tag's remaining claims"
     }
    ],

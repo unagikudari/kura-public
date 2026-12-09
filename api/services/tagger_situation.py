@@ -49,6 +49,7 @@ different question that happens to sound like this one.
 """
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from sqlalchemy import text
@@ -97,7 +98,11 @@ async def queue_state(db: AsyncSession) -> dict[str, Any]:
     Returns every `tagging_status` value present, plus the two roll-ups the
     workers act on, so a caller never has to know which values count as queued.
     """
-    by_status = await tagging_queue.by_status(db)
+    return queue_state_from(await tagging_queue.by_status(db))
+
+
+def queue_state_from(by_status: dict[str, int]) -> dict[str, Any]:
+    """queue_state() from already-counted statuses (the dashboard reads them from dashboard_stat)."""
     return {
         "by_status": by_status,
         "queued": by_status.get("pending", 0) + by_status.get("claimed", 0),
@@ -171,6 +176,41 @@ async def worker_nodes(db: AsyncSession) -> dict[str, Any]:
             "reporting_but_unexpected": [dict(r) for r in unexpected]}
 
 
+async def _character_posts(db: AsyncSession, cat: int) -> dict[str, int]:
+    """{covered, total}: posts with a character tag, and all posts.
+
+    covered is the row count of post_character_count (0247, kept by post_tag's triggers) once its reconcile pass has
+    completed (#239: the old count read 69 M post_tag rows, ~4 s, holding a lock migrations waited behind); before
+    that — or where the table is not (a replica) — the old count. total is the planner's estimate of post's rows, as
+    on the status board (#94 step 5); the exact count when there is no estimate yet."""
+    ready = (await db.execute(text(
+        "SELECT to_regclass('public.post_character_count_pass') IS NOT NULL"))).scalar_one()
+    if ready:
+        ready = (await db.execute(text(
+            "SELECT completed_at IS NOT NULL FROM post_character_count_pass WHERE id = 1"))).scalar() or False
+    if ready:
+        covered = (await db.execute(text("SELECT count(*) FROM post_character_count"))).scalar_one()
+    else:
+        covered = (await db.execute(text(
+            "SELECT count(*) FROM (SELECT pt.post_id FROM post_tag pt JOIN tag t ON t.id = pt.tag_id "
+            "AND t.category_id = :cat GROUP BY pt.post_id) AS character_posts"), {"cat": cat})).scalar_one()
+    total = (await db.execute(text("SELECT reltuples::bigint FROM pg_class WHERE oid = 'public.post'::regclass"))).scalar()
+    if total is None or total < 0:
+        total = (await db.execute(text("SELECT count(*) FROM post"))).scalar_one()
+    return {"covered": int(covered), "total": int(total)}
+
+
+# A day's applications move slowly and the situation is read every 2 minutes: each worker reuses its answer for 10
+# minutes, per database (engine URL), so tests on different databases never share one (#277).
+COVERAGE_REUSE_S = 600
+_coverage_seen: dict[str, tuple[float, dict]] = {}
+
+
+def _db_key(db) -> str | None:
+    bind = getattr(db, "bind", None)
+    return str(getattr(bind, "url", "")) or None
+
+
 async def character_coverage(db: AsyncSession) -> dict[str, Any]:
     """Character tagging: how much is covered, who applied any in the last day,
     and which hosts are actually running the pixai component.
@@ -183,29 +223,33 @@ async def character_coverage(db: AsyncSession) -> dict[str, Any]:
     only visible when the three are read side by side, which is why they are one
     function and one JSON object rather than three lookups a caller must join.
     """
+    key = _db_key(db)
+    hit = _coverage_seen.get(key) if key is not None else None
+    if hit is not None and time.monotonic() - hit[0] < COVERAGE_REUSE_S:
+        return hit[1]
     cat = await character_category_id(db)
-    cov = (await db.execute(text(
-        "SELECT (SELECT count(*) FROM (SELECT pt.post_id FROM post_tag pt "
-        "        JOIN tag t ON t.id = pt.tag_id AND t.category_id = :cat "
-        "        GROUP BY pt.post_id) AS character_posts) AS covered, "
-        "       (SELECT count(*) FROM post) AS total"
-    ), {"cat": cat})).mappings().one()
+    cov = await _character_posts(db, cat)
+    # Every row's added tags unnested once and hash-joined with the character names: the per-row EXISTS looked each
+    # added tag up in tag_name (~850k probes over 226k rows, 3.1 s) and hit the statement timeout every 2 minutes;
+    # this form is ~430 ms with the same answers (#277, EXPLAIN 12-06).
     adds = (await db.execute(text(
-        "SELECT a.host, count(*) AS n FROM post_tag_audit a "
+        "SELECT a.host, count(DISTINCT a.id) AS n FROM post_tag_audit a "
+        "CROSS JOIN LATERAL unnest(a.added_tags) x(name) "
+        "JOIN (SELECT tn.name FROM tag_name tn JOIN tag tg ON tg.id = tn.tag_id "
+        "      WHERE tn.ord = 0 AND tg.category_id = :cat) c ON c.name = x.name "
         "WHERE a.source = 'auto_tag' AND a.created_at > now() - interval '24 hours' "
-        "  AND EXISTS (SELECT 1 FROM unnest(a.added_tags) x "
-        "              JOIN tag_name tn ON tn.name = x AND tn.ord = 0 "
-        "              JOIN tag tg ON tg.id = tn.tag_id AND tg.category_id = :cat) "
         "GROUP BY a.host ORDER BY n DESC"
     ), {"cat": cat})).mappings().all()
     pixai = (await db.execute(text(
-        "SELECT a.host, bool_or(a.actor_id LIKE '%pixai=%') AS has_pixai "
+        # The character component was pixai until the cl_tagger v2 switch; both mean "characters are being judged"
+        # (kura-cc-tagger 2026-12-04: every node records cl_tagger_v2=, and the dashboard showed 5 of 6 as missing it).
+        "SELECT a.host, bool_or(a.actor_id LIKE '%pixai=%' OR a.actor_id LIKE '%cl_tagger_v2=%') AS has_pixai "
         "FROM post_tag_audit a WHERE a.source = 'auto_tag' "
         "  AND a.created_at > now() - interval '6 hours' GROUP BY a.host ORDER BY a.host"
     ))).mappings().all()
     covered, total = int(cov["covered"]), int(cov["total"])
     hosts = [dict(r) for r in pixai]
-    return {
+    out = {
         "covered": covered,
         "total_posts": total,
         "pct": (100.0 * covered / total) if total else 0.0,
@@ -220,6 +264,9 @@ async def character_coverage(db: AsyncSession) -> dict[str, Any]:
             "the worker's own model runs on."
         ),
     }
+    if key is not None:
+        _coverage_seen[key] = (time.monotonic(), out)
+    return out
 
 
 async def provenance_marker_counts(db: AsyncSession) -> dict[str, Any]:
@@ -243,15 +290,32 @@ async def provenance_marker_counts(db: AsyncSession) -> dict[str, Any]:
     }
 
 
-async def situation(db: AsyncSession, release_id: int) -> dict[str, Any]:
-    """Everything above, in one read."""
+async def situation(db: AsyncSession, release_id: int, stage=None) -> dict[str, Any]:
+    """Everything above, in one read. `stage` (api.server_timing.Stages) times each part (#278)."""
     from api.services.tagger_progress import progress
-    return {
-        "training_control": await progress(db),
-        "release_id": release_id,
-        "queue": await queue_state(db),
-        "sweep": await sweep_coverage(db, release_id),
-        "workers": await worker_nodes(db),
-        "character": await character_coverage(db),
-        "provenance_markers": await provenance_marker_counts(db),
-    }
+    from api.services import dashboard_stats
+    mark = stage or (lambda _name: None)
+    out: dict[str, Any] = {}
+    as_of: dict[str, str | None] = {}
+
+    # The counts over the large tables are the statistics the dashboard's timer already keeps (dashboard_stat, on
+    # its cadence): read them, and count live only before their first computation (#278: 0.9–2.2 s per request).
+    async def kept(key, live, fits=lambda _v: True):
+        value, at = await dashboard_stats.read(db, key)
+        if value is not None and fits(value):
+            as_of[key] = at.isoformat() if at else None
+            return value
+        as_of[key] = None                                          # counted for this request
+        return await live()
+
+    out["training_control"] = await progress(db); mark("training_control")
+    out["release_id"] = release_id
+    out["queue"] = queue_state_from(await kept("tagging_queue", lambda: tagging_queue.by_status(db))); mark("queue")
+    out["sweep"] = await kept("sweep_coverage", lambda: sweep_coverage(db, release_id),
+                              lambda v: v.get("release_id") == release_id); mark("sweep")
+    out["workers"] = await worker_nodes(db); mark("workers")
+    out["character"] = await kept("character_coverage", lambda: character_coverage(db)); mark("character")
+    out["provenance_markers"] = await kept("provenance_markers", lambda: provenance_marker_counts(db))
+    mark("provenance_markers")
+    out["as_of"] = {"computed_at": as_of, "meaning": "when each count was computed; null = counted for this request"}
+    return out

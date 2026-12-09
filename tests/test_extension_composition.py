@@ -265,3 +265,22 @@ def test_malformed_units_are_refused(tmp_path, units):
     core = repo(tmp_path / 'core')
     with pytest.raises(ValueError, match='unsupported extension units'):
         install(core, [extension(tmp_path / 'ext', units=units)])
+
+
+def test_mcp_tools_come_from_extensions_and_fail_by_name(monkeypatch):
+    class Lora:
+        def mcp_tools(mcp):
+            mcp.append('lora_scope')
+    class Broken:
+        def mcp_tools(mcp):
+            raise ValueError('boom')
+    registered = []
+    monkeypatch.setattr(extension_hooks, 'installed', lambda: {'lora': {}, 'quiet': {}})
+    monkeypatch.setattr(extension_hooks, 'load', lambda name: Lora if name == 'lora' else object())
+    assert extension_hooks.mcp_tools(registered) == ['lora'] and registered == ['lora_scope']
+    monkeypatch.setattr(extension_hooks, 'installed', lambda: {'broken': {}})
+    monkeypatch.setattr(extension_hooks, 'load', lambda name: Broken)
+    with pytest.raises(extension_hooks.ExtensionMcpError, match='broken: its MCP tools failed to register: ValueError: boom'):
+        extension_hooks.mcp_tools([])
+    monkeypatch.setattr(extension_hooks, 'installed', lambda: {})
+    assert extension_hooks.mcp_tools([]) == []

@@ -33,7 +33,6 @@ from pathlib import Path
 DEFAULT_READ_DSN = "host=127.0.0.1 dbname=kura user=kura password=kura"
 
 
-_DECLARATION = Path(__file__).resolve().parent / "deploy" / "nodes.json"
 
 
 def declared_canonical(environ: Mapping[str, str] | None = None) -> dict:
@@ -44,7 +43,8 @@ def declared_canonical(environ: Mapping[str, str] | None = None) -> dict:
     EnvironmentFile line can outrank it (codex review of 1.268.0). KURA_NODES_DECLARATION
     points at another file (tests)."""
     environ = os.environ if environ is None else environ
-    path = Path((environ.get("KURA_NODES_DECLARATION") or "").strip() or _DECLARATION)
+    from tagger.node_declaration import path as _declaration_path
+    path = _declaration_path(environ)
     try:
         return json.loads(path.read_text(encoding="utf-8"))["canonical"]
     except FileNotFoundError:
@@ -113,11 +113,22 @@ def canonical_dsn(environ: Mapping[str, str] | None = None) -> str:
     return (environ.get("KURA_CANONICAL_DSN") or "").strip() or default_canonical_dsn(environ)
 
 
+def _named(kwargs: dict) -> dict:
+    """Every connection says who it is (the lead 12-07: a learning job's GT read took minutes 33 times a day and
+    pg_stat_activity could not say whose — the jobs a worker runs over ssh carry no PGAPPNAME). PGAPPNAME wins when set;
+    otherwise the host and the script."""
+    if "application_name" not in kwargs and not os.environ.get("PGAPPNAME"):
+        import sys
+        script = os.path.basename(sys.argv[0] or "python") or "python"
+        kwargs = {**kwargs, "application_name": f"kura-tagger:{_this_host()}:{script}"[:63]}
+    return kwargs
+
+
 def connect_read(**kwargs):
     import psycopg2
-    return psycopg2.connect(read_dsn(), **kwargs)
+    return psycopg2.connect(read_dsn(), **_named(kwargs))
 
 
 def connect_canonical(**kwargs):
     import psycopg2
-    return psycopg2.connect(canonical_dsn(), **kwargs)
+    return psycopg2.connect(canonical_dsn(), **_named(kwargs))

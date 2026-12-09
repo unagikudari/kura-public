@@ -1,0 +1,9 @@
+# trainer only (symlinked into ~/.config/systemd/user). kura-cc-tagger 2026-11-30: the judge's address; a connection
+# starts the gate (trainer-vision-judge-gate.service, 2026-12-01), which starts the judge when the GPU is free.
+[Unit]
+Description=trainer-vision-judge on demand (:8094)
+[Socket]
+ListenStream=0.0.0.0:8094
+Service=trainer-vision-judge-gate.service
+[Install]
+WantedBy=sockets.target

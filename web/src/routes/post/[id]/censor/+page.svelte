@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import Row from '#lib/layout/Row.svelte';
   import { browser } from '$app/env';
   import { goto } from '$app/navigation';
   import Header from '#lib/components/Header.svelte';
@@ -162,8 +163,8 @@
     <span class="status">{status}</span>
   </header>
 
-  <div class="toolbar">
-    <div class="grp">
+  <Row gap="var(--control-gap)" align="stretch" style="margin:4px 0">
+    <Row gap="4px" align="stretch">
       {#each TOOLS as t}
         <button class:active={tool === t} aria-pressed={tool === t} onclick={() => (tool = t)} aria-label={TOOL_NAME[t]} title={TOOL_NAME[t]}>{TOOL_MARK[t]}</button>
       {/each}
@@ -176,22 +177,22 @@
           <button class:active={penWidth === pw.v} onclick={() => (penWidth = pw.v)}>{pw.k}</button>
         {/each}
       {/if}
-    </div>
-    <div class="grp">
+    </Row>
+    <Row gap="4px" align="stretch">
       {#each CENSOR_TYPES as c}
         <button class:active={censorType === c} style:--c={COLORS[c]} class="chip" onclick={() => (censorType = c)}>{c}</button>
       {/each}
-    </div>
-    <div class="grp">
+    </Row>
+    <Row gap="4px" align="stretch">
       <button class="erase" class:on={eraseMode} aria-pressed={eraseMode} onclick={() => (eraseMode = !eraseMode)} aria-label={cm.eraserName} title={cm.eraserName}>
         🧹
       </button>
-    </div>
-    <div class="grp">
+    </Row>
+    <Row gap="4px" align="stretch">
       <button onclick={() => setReview('complete', false)} aria-label={cm.markReviewed} title={cm.markReviewed}>✓</button>
       <button onclick={() => setReview('complete', true)} aria-label={cm.noCensor} title={cm.noCensor}>⊘</button>
-    </div>
-  </div>
+    </Row>
+  </Row>
 
   <p class="hint"><b>rect</b>{cm.hintRect}<b>polygon</b>{cm.hintPolygon}<b>pen</b>{cm.hintPen}<b>{cm.hintEraser}</b>{cm.hintEraserBefore}<b>{cm.hintSubtract}</b>{cm.hintEraserAfter}</p>
 
@@ -247,16 +248,14 @@
 </div>
 
 <style>
-  .wrap { max-width: 1100px; margin: 0 auto; padding: 8px; color: #ddd; overscroll-behavior: contain; }
+  .wrap { max-width: 68.75rem; margin: 0 auto; padding: 8px; color: #ddd; overscroll-behavior: contain; }
   header { display: flex; align-items: center; gap: var(--control-gap); padding: 0; }
   .back { color: #74b9ff; text-decoration: none; font-weight: 600; min-height: var(--control-height); box-sizing: border-box; padding: 0 var(--control-padding-x); border-radius: var(--control-radius); font-size: var(--control-font); display: inline-flex; align-items: center; }
   .rev { padding: 2px 8px; border-radius: 10px; background: #444; font-size: 13px; }
   .rev.on { background: #00b894; color: #042; }
   .status { margin-left: auto; opacity: 0.8; font-size: 13px; }
-  .toolbar { display: flex; flex-wrap: wrap; gap: var(--control-gap); margin: 4px 0; }
   .hint { margin: 2px 0 8px; font-size: 13px; opacity: 0.75; }
   .hint b { color: #fff; opacity: 1; }
-  .grp { display: flex; flex-wrap: wrap; gap: 4px; }
   button { background: #2d3436; color: #ddd; border: 1px solid #555; border-radius: var(--control-radius);
     padding: 0 var(--control-padding-x); font-size: var(--control-font); min-height: var(--control-height); cursor: pointer; box-sizing: border-box; }
   button.active { background: #0984e3; border-color: #0984e3; color: #fff; }
@@ -280,7 +279,7 @@
     cursor: pointer; border-radius: var(--control-radius); min-height: var(--control-height); }
   .list li.active { background: #2a3340; outline: 1px solid #557; }
   .list .empty { opacity: 0.6; justify-content: center; cursor: default; }
-  .num { min-width: 26px; height: 26px; border-radius: 50%; color: #111; font-weight: 700;
+  .num { min-width: 1.625rem; height: 26px; border-radius: 50%; color: #111; font-weight: 700;
     display: inline-flex; align-items: center; justify-content: center; font-size: 14px; }
   .meta { flex: 1; font-size: 14px; }
   .del { margin-left: auto; color: #fff; background: #c0392b; border: none; border-radius: var(--control-radius);

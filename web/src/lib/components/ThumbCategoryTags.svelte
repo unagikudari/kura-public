@@ -216,7 +216,7 @@
     max-width: none; max-height: none; overflow-y: visible;
   }
   .tct-tip {
-    position: fixed; z-index: 50; max-width: 270px;
+    position: fixed; z-index: 50; max-width: 16.875rem;
     background: rgba(10, 10, 14, 0.92); border: 1px solid rgba(255, 255, 255, 0.18);
     border-radius: 5px; padding: 6px 9px; pointer-events: none;
     font-size: 0.72rem; line-height: 1.35;

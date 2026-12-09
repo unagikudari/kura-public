@@ -2,6 +2,7 @@
 
 CAS paths are generated from hashes only. No overwrites or deletion/GC here.
 """
+from api.services.image_formats import open_image
 from dataclasses import dataclass
 from pathlib import Path
 import hashlib
@@ -148,7 +149,7 @@ def _image_preview(source, staging, paths):
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(source) as image:
+            with open_image(source) as image:
                 if image.format not in FORMATS:
                     raise MediaInputError("unsupported_image_format", f"{image.format}形式は現在取り込めません。JPEG・PNG・WebP・GIFに対応しています。")
                 width, height = image.size
@@ -156,7 +157,7 @@ def _image_preview(source, staging, paths):
                     raise MediaInputError("pixel_limit", "画像は4000万画素以下にしてください")
                 media_type = FORMATS[image.format]
                 image.verify()
-            with Image.open(source) as image:
+            with open_image(source) as image:
                 # Only first frame is a disposable preview; original stays byte-identical.
                 image.thumbnail((400, 400))
                 preview = ImageOps.exif_transpose(image).convert("RGB")

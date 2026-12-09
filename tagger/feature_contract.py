@@ -8,9 +8,11 @@ import fcntl
 import hashlib
 import io
 import json
+import os
 import time
 from pathlib import Path
 from .content_preprocessing import spec, fingerprint, transform
+from . import thermal_pace
 
 
 def state_hash(state):
@@ -29,6 +31,34 @@ def identity(state, contract, classifier_reset):
             'libraries':{p:version(p) for p in ('torch','torchvision','timm','Pillow')},
             'implementation_sha256':hashlib.sha256(
                 Path(__file__).read_bytes()+Path(__file__).with_name('content_preprocessing.py').read_bytes()).hexdigest()}
+
+
+SEED_ENV='KURA_FEATURE_SEED_DIR'
+
+
+def _seeded(torch, key, ident, requested):
+    """A new cache, started from an interrupted attempt's cache when one is offered.
+
+    2026-11-29: smegma's training stopped at 9,308 of 12,499 features when its unit hit the
+    runtime limit, and an interrupted stage is never resumed in place (dedicated_cycle). The
+    next job (a new event) is offered the earlier cache in ``$KURA_FEATURE_SEED_DIR/<key>.pt``.
+    It is taken only with the same identity (backbone hash, preprocessing contract), and only
+    for the images this job asks for; each feature is still used only when its image's sha256
+    matches the bytes read now (below), so a seed can save time but never change a result.
+    """
+    cache={'identity':ident,'inputs':{},'features':{}}
+    seed_dir=os.environ.get(SEED_ENV)
+    seed=Path(seed_dir)/(key+'.pt') if seed_dir else None
+    if seed is None or not seed.is_file():
+        return cache
+    prior=torch.load(seed,weights_only=True)
+    if not isinstance(prior,dict) or prior.get('identity')!=ident:
+        return cache
+    wanted=set(requested)
+    features=prior.get('features') or {}
+    cache['inputs']={pid:d for pid,d in (prior.get('inputs') or {}).items() if pid in wanted and pid in features}
+    cache['features']={pid:features[pid] for pid in cache['inputs']}
+    return cache
 
 
 def extract(conn, ids, base_path, *, classifier_reset, label, image_loader=None):
@@ -51,8 +81,8 @@ def extract(conn, ids, base_path, *, classifier_reset, label, image_loader=None)
     if batch_size<1:raise ValueError('batch size must be positive')
     with (root/(key+'.lock')).open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        cache=torch.load(cache_path,weights_only=True) if cache_path.exists() else {
-            'identity':ident,'inputs':{},'features':{}}
+        cache=torch.load(cache_path,weights_only=True) if cache_path.exists() else _seeded(
+            torch,key,ident,requested)
         if cache.get('identity')!=ident:raise ValueError('feature cache identity mismatch')
         if classifier_reset:
             if backbone_path.exists():
@@ -80,6 +110,7 @@ def extract(conn, ids, base_path, *, classifier_reset, label, image_loader=None)
                     except (OSError,ValueError):continue
                     images.append(image);todo.append((pid,digest))
                 if images:
+                    thermal_pace.pace()  # hot node: slower batches, not a stopped job (owner 2026-12-04)
                     with torch.inference_mode():values=model(torch.stack(images).to(device)).float().cpu()
                     values=values.clone()  # ordinary tensors for downstream head fitting
                     for (pid,digest),value in zip(todo,values):

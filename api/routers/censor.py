@@ -20,7 +20,7 @@ from uuid import UUID
 
 from collections import defaultdict
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
 from sqlalchemy import select, func, text, bindparam
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -567,16 +567,55 @@ def _suspect_score(metrics: list):
     return score, sorted(reasons)
 
 
+# #257 (list budget #172): scoring every auto annotation took 130-470ms per call. The scored list is kept per process and
+# reused while nothing it reads changed — the fingerprint of the auto annotations and the teacher reviews — and for at most
+# TEACHER_SCORE_TTL seconds (pool visibility can change without either). Module-owned state: one entry, replaced, never grown.
+TEACHER_SCORE_TTL = 60.0
+TEACHER_CANDIDATES_MAX = 200     # 200 rows x 256 B (schema/list_budgets.json max_row_bytes) < 100KB
+_teacher_scored: dict = {}
+
+
+async def _teacher_fingerprint(db: AsyncSession) -> tuple:
+    a = (await db.execute(text(
+        "SELECT count(*), max(id), max(coalesce(updated_at, created_at)), max(deleted_at) "
+        "FROM censor_annotation WHERE created_by IS NULL"))).one()
+    r = (await db.execute(text(
+        "SELECT count(*) FILTER (WHERE teacher_excluded), max(reviewed_at) FROM post_censor_review"))).one()
+    return tuple(a) + tuple(r)
+
+
 @router.get("/censor/teacher-candidates")
 async def teacher_candidates(
-    offset: int = 0, limit: int = 60, only: str = "suspect",
+    offset: int = Query(0, ge=0), limit: int = Query(60, ge=1, le=TEACHER_CANDIDATES_MAX), only: str = "suspect",
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """Auto-imported (created_by NULL) annotations scored worst-first.
     only ∈ {suspect (score≥3 & kept), all, excluded, kept}."""
+    import time
+    fp = await _teacher_fingerprint(db)
+    hit = _teacher_scored.get("entry")
+    if hit and hit["fp"] == fp and time.monotonic() - hit["at"] < TEACHER_SCORE_TTL:
+        scored_all = hit["scored"]
+    else:
+        scored_all = await _score_teacher_candidates(db)
+        _teacher_scored["entry"] = {"fp": fp, "at": time.monotonic(), "scored": scored_all}
+    if only == "suspect":
+        scored = [x for x in scored_all if x["score"] >= 3 and not x["excluded"]]
+    elif only == "excluded":
+        scored = [x for x in scored_all if x["excluded"]]
+    elif only == "kept":
+        scored = [x for x in scored_all if not x["excluded"]]
+    else:
+        scored = scored_all
+    total = len(scored)
+    page = [dict(x) for x in scored[offset:offset + limit]]
+    return await _teacher_page(db, page, total, offset, limit, only)
+
+
+async def _score_teacher_candidates(db: AsyncSession) -> list[dict]:
+    """every auto annotation's post scored, worst first (the whole list, before the only= filter)"""
     from api.services.pool_visibility import post_visible
 
-    limit = max(1, min(limit, 200))
     rows = (await db.execute(
         select(CensorAnnotation.post_id, CensorAnnotation.shape_type, CensorAnnotation.geometry)
         .where(CensorAnnotation.created_by.is_(None), CensorAnnotation.deleted_at.is_(None),
@@ -593,16 +632,11 @@ async def teacher_candidates(
         s, reasons = _suspect_score([_ann_metrics(st, g) for st, g in anns])
         scored.append({"postId": pid, "score": round(s, 1), "reasons": reasons,
                        "annotationCount": len(anns), "excluded": pid in excluded})
-    if only == "suspect":
-        scored = [x for x in scored if x["score"] >= 3 and not x["excluded"]]
-    elif only == "excluded":
-        scored = [x for x in scored if x["excluded"]]
-    elif only == "kept":
-        scored = [x for x in scored if not x["excluded"]]
     scored.sort(key=lambda x: (-x["score"], -x["postId"]))
-    total = len(scored)
-    page = scored[offset:offset + limit]
+    return scored
 
+
+async def _teacher_page(db: AsyncSession, page: list, total: int, offset: int, limit: int, only: str) -> dict:
     pids = [x["postId"] for x in page]
     detail: dict[int, tuple] = {}
     if pids:

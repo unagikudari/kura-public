@@ -51,6 +51,14 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+
+def _thermal_pace():
+    try:
+        from tagger import thermal_pace
+    except ImportError:
+        return
+    thermal_pace.pace()
 from typing import Callable, Mapping, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -917,6 +925,7 @@ def _extract_features(loc_conn, ids: list[int], cache_path: Path, *,
                     continue
             if not imgs:
                 continue
+            _thermal_pace()  # hot node: slower batches, not a stopped job (owner 2026-12-04)
             with torch.no_grad():
                 f = bb(torch.stack(imgs).to(dev)).float().cpu()
             for pid, v in zip(keep, f):

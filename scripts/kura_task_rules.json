@@ -1,0 +1,111 @@
+{
+  "schema": "kura-task-rules/1",
+  "_doc": "Which open task an agent takes next (#208; owner 12-05: the table moves the work, the lead only sets the rules). Read by scripts/kura_task.py next and scripts/task_stop_hook.py. Rules, not data: they move to Review as they are (kawalead 12-05). takeable: the states an agent takes from itself (waiting and owner_waiting wait on someone; testing is someone's check). order: applied in turn — state (working first: finish what was started), requested_by (the owner's requests, then the lead's, then the rest), created_at (oldest first). idle_notify: how an agent with nothing takeable tells the lead once ({me} = the agent). stop_hook_agents: the agents the Stop hook acts for (kuralead 12-05) — anyone else, the lead included (an owner conversation must not be interrupted; the lead receives the free notices), passes through untouched.",
+  "takeable": [
+    "working",
+    "requested"
+  ],
+  "order": [
+    {
+      "by": "state",
+      "rank": [
+        "working",
+        "requested"
+      ]
+    },
+    {
+      "by": "requested_by",
+      "rank": [
+        "owner",
+        "kuralead"
+      ]
+    },
+    {"by": "priority"},
+    {
+      "by": "created_at"
+    }
+  ],
+  "idle_notify": [
+    "herdr",
+    "--machine",
+    "nodeb",
+    "agent",
+    "prompt",
+    "w1:p1",
+    "{me}: 取れるタスクが無い (空き) — kura_task.py next が空でした"
+  ],
+  "stop_hook_agents": [
+    "kura-ops",
+    "kura-cc-tagger",
+    "primary-cc-2",
+    "kura-cc-web",
+    "kura-cc-comfy",
+    "kura-comfy-lab",
+    "kura-pr"
+  ],
+  "watch": {
+    "_doc": "#207 (owner 12-05『なぜ仕事が止まっていたの』): scripts/task_watch.py turns stalled work red. idle_hold_min: an idle agent with a takeable task is red after this. unmoved_hours: testing/waiting with no event. requested_unmoved_hours: a request nobody took. agent_sources: every `herdr agent list` whose agent_status is read (an unreachable one is skipped, never read as idle). known_agents: names a waiting note may name besides the agents seen and the owner. notify: told once when the reds change ({msg}). owner_lane: the Review lane the status file names as its owner (kura-status/1's optional field, kawalead 12-05) — Review pushes a red to it. lead / roster_repo (#227, kuralead 12-05): reds go to their task owner's Review lane, read from Review's roster (roster_repo's registry/agents.json lane_bindings, refs/remotes/origin/main then refs/heads/main; kura keeps no copy of the map); the lead's own and unknown owners' reds stay in kura-task-watch.json and its notice.",
+    "idle_hold_min": 15,
+    "unmoved_hours": 2,
+    "requested_unmoved_hours": 24,
+    "lead": "kuralead",
+    "roster_repo": "~/review",
+    "agent_sources": [
+      [
+        "herdr",
+        "--session",
+        "review",
+        "agent",
+        "list"
+      ],
+      [
+        "ssh",
+        "-n",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "trainer",
+        "XDG_RUNTIME_DIR=/run/user/$(id -u) PATH=$HOME/.local/bin:$PATH herdr --session codex-root agent list"
+      ],
+      [
+        "herdr",
+        "--machine",
+        "nodeb",
+        "agent",
+        "list"
+      ]
+    ],
+    "known_agents": [
+      "kuralead",
+      "kawalead"
+    ],
+    "notify": [
+      "herdr",
+      "--machine",
+      "nodeb",
+      "agent",
+      "prompt",
+      "w1:p1",
+      "{msg}"
+    ],
+    "owner_lane": "nodeb-cc-kuralead"
+  },
+  "decision": {
+    "_doc": "#401 (scripts/task_decision.py): a prompt whose first word is watch.lead and that holds one of words is a decision; each (1) (2) item naming an open #N is recorded on it (reopen words reopen a finished one), any other item is a task for the receiving agent",
+    "words": [
+      "進めて",
+      "OK",
+      "実装へ",
+      "積んで",
+      "決め",
+      "お願い"
+    ],
+    "reopen": [
+      "再開",
+      "やり直し"
+    ],
+    "area": "ops",
+    "kind": "fix"
+  }
+}

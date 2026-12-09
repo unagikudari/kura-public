@@ -192,7 +192,7 @@
 <style>
   .vto {
     position: absolute; top: 10px; left: 10px; z-index: 4;
-    max-width: min(340px, 65%);
+    max-width: min(21.25rem, 65%);
     max-height: calc(100% - 20px);
     overflow-y: auto; overscroll-behavior: contain;
     background: rgba(0, 0, 0, 0.55);
@@ -226,7 +226,7 @@
   .vto.bottom .vto-group { margin-bottom: 0; display: flex; align-items: baseline; gap: 8px; max-width: 100%; }
   .vto.bottom .vto-group .vto-list { display: flex; flex-wrap: wrap; gap: 2px 6px; align-items: baseline; }
   .vto.bottom .vto-label { margin-bottom: 0; flex-shrink: 0; }
-  .vto::-webkit-scrollbar { width: 4px; }
+  .vto::-webkit-scrollbar { width: .25rem; }
   .vto::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.2); }
   .vto-group { margin-bottom: 8px; }
   .vto-group:last-child { margin-bottom: 0; }
@@ -243,7 +243,7 @@
      pointer-events:none = チップの 2 段階タップ削除を一切邪魔しない。 */
   .vto-tip {
     position: fixed; z-index: 60;
-    max-width: 320px;
+    max-width: 20rem;
     background: rgba(10, 10, 14, 0.92);
     border: 1px solid rgba(255, 255, 255, 0.18);
     border-radius: 5px;

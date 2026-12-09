@@ -56,12 +56,14 @@ def _run(coro_factory):
 
 def _conn():
     try:
-        return psycopg2.connect(host="127.0.0.1", dbname="kura", user="kura",
+        _slot_dsn = os.environ.get("KURA_TEST_DSN")  # slot mode (tests/isolated_dsn.py); unset keeps the live entrance
+        return psycopg2.connect(_slot_dsn, connect_timeout=5) if _slot_dsn else psycopg2.connect(host="127.0.0.1", dbname="kura", user="kura",
                                 password="kura", connect_timeout=5)
     except Exception:  # noqa: BLE001
         pytest.skip("kura DB not reachable — この検証の対象は実データ")
 
 
+@pytest.mark.live_db   # #436: the production database on purpose; daily, not in the suite
 def test_non_ok_statuses_matches_the_db_check_constraint():
     """定数が CHECK からズレたら件数が狂う。DB 側を正として突き合わせる。"""
     conn = _conn()
@@ -87,25 +89,17 @@ def test_non_ok_statuses_matches_the_db_check_constraint():
         f"{sorted(expected)} と一致しない — 件数が静かにズレる")
 
 
-def _slow_total(tag: str) -> int:
-    """従来経路と同じ絞りを SQL で直接。"""
-    conn = _conn()
-    try:
-        cur = conn.cursor()
-        cur.execute(
-            # The search meaning: the tag itself or a tag that directly implies it,
-            # read from post_tag (the name arrays were retired in 0179).
-            "WITH ids AS (SELECT tag_id FROM tag_name WHERE name = %s "
-            "  UNION SELECT ti.parent_id FROM tag_implication ti "
-            "  JOIN tag_name n ON n.tag_id = ti.child_id WHERE n.name = %s) "
-            "SELECT count(*) FROM post p WHERE p.status='ok' "
-            "AND p.id IN (SELECT pt.post_id FROM post_tag pt WHERE pt.tag_id IN (SELECT tag_id FROM ids)) "
-            "AND NOT EXISTS (SELECT 1 FROM post_tag pt JOIN tag_name tn "
-            "  ON tn.tag_id=pt.tag_id AND tn.name='advertisement' "
-            "  WHERE pt.post_id=p.id)", (tag, tag))
-        return cur.fetchone()[0]
-    finally:
-        conn.close()
+# 従来経路と同じ絞りを SQL で直接。The search meaning: the tag itself or a tag that directly implies it,
+# read from post_tag (the name arrays were retired in 0179).
+SLOW_TOTAL_SQL = (
+    "WITH ids AS (SELECT tag_id FROM tag_name WHERE name = :tag "
+    "  UNION SELECT ti.parent_id FROM tag_implication ti "
+    "  JOIN tag_name n ON n.tag_id = ti.child_id WHERE n.name = :tag) "
+    "SELECT count(*) FROM post p WHERE p.status='ok' "
+    "AND p.id IN (SELECT pt.post_id FROM post_tag pt WHERE pt.tag_id IN (SELECT tag_id FROM ids)) "
+    "AND NOT EXISTS (SELECT 1 FROM post_tag pt JOIN tag_name tn "
+    "  ON tn.tag_id=pt.tag_id AND tn.name='advertisement' "
+    "  WHERE pt.post_id=p.id)")
 
 
 def _big_tags(n: int = 3) -> list[str]:
@@ -123,6 +117,7 @@ def _big_tags(n: int = 3) -> list[str]:
         conn.close()
 
 
+@pytest.mark.live_db   # #436: the production database on purpose; daily, not in the suite
 def test_fast_total_equals_slow_total_on_real_tags():
     """実タグで 速い経路 == 遅い経路。ここが一致しない修正は出してはいけない。"""
     tags = _big_tags()
@@ -130,18 +125,25 @@ def test_fast_total_equals_slow_total_on_real_tags():
         pytest.skip(f"post_count >= {FAST_TOTAL_MIN} のタグが無い")
 
     async def run(db):
+        # Both counts from one snapshot: tagging runs while this reads the live database, so two separate reads
+        # disagreed by the posts tagged in between (2026-12-04: 1,197,068 vs 1,197,352, and the slow count itself
+        # moved to 1,197,316 on its second read). REPEATABLE READ holds one snapshot for the whole transaction.
+        from sqlalchemy import text
+        await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
         out = []
         for t in tags:
-            out.append((t, await _fast_total_single_tag(db, t, safe=False)))
+            fast = await _fast_total_single_tag(db, t, safe=False)
+            slow = (await db.execute(text(SLOW_TOTAL_SQL), {"tag": t})).scalar_one()
+            out.append((t, fast, slow))
         await db.rollback()
         return out
 
-    for tag, fast in _run(run):
+    for tag, fast, slow in _run(run):
         assert fast is not None, f"{tag}: 高速経路が使われなかった"
-        assert fast == _slow_total(tag), (
-            f"{tag}: 高速={fast} / 従来={_slow_total(tag)} — 件数がズレている")
+        assert fast == slow, f"{tag}: 高速={fast} / 従来={slow} — 同じ snapshot で件数がズレている"
 
 
+@pytest.mark.live_db   # #436: the production database on purpose; daily, not in the suite
 def test_fast_path_declines_where_it_cannot_be_exact():
     """適用外は必ず None (= 従来経路)。過大な件数を静かに返さない。"""
     big = (_big_tags(1) or ["1girl"])[0]
@@ -192,8 +194,9 @@ def test_advertisement_predicate_mirrors_the_endpoint():
     assert '"advertisement" not in query.lower()' in src, (
         "endpoint と同じ部分文字列判定になっていない — 完全一致に戻すと"
         "advertisement を含む別タグで件数が過小になる")
-    # the endpoint takes its set from _listing_set (shared with get_post_index, #148)
-    assert "_listing_set(" in inspect.getsource(m.list_posts)
-    endpoint_src = inspect.getsource(m._listing_set)
+    # the endpoint takes its set from _listing_parts (shared with get_post_index, #148; since 1.447.6 it also gives
+    # a pool's page form) — _listing_set is the two-value wrapper over it
+    assert "_listing_parts(" in inspect.getsource(m.list_posts)
+    endpoint_src = inspect.getsource(m._listing_parts)
     assert '"advertisement" not in query.lower()' in endpoint_src, (
         "endpoint 側の式が変わった — fast path 側も追随させること")

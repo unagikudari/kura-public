@@ -237,8 +237,10 @@ def run_child(tag: str, event_id: int, timeout_s: int, args) -> dict | None:
         log("measure.cannot-start", tag=tag, error=str(e)[:200])
         return None
     out = parse_child_output(p.stdout)
+    # The reason goes in the log (2026-11-29: p52's failures said only outcome=failed).
     log("measure.end", tag=tag, ev=event_id, rc=p.returncode,
-        seconds=round(time.time() - t0), outcome=(out or {}).get("outcome"))
+        seconds=round(time.time() - t0), outcome=(out or {}).get("outcome"),
+        reason=(out or {}).get("reason"), detail=((out or {}).get("detail") or "")[:200] or None)
     return out
 
 
@@ -329,6 +331,18 @@ async def qualification_pass() -> int:
         return int(failed)
 
 
+from api.tagger_core.learning_priority import PRIORITY_FILE  # noqa: E402,F401
+
+
+from api.tagger_core.learning_priority import read_priority  # noqa: E402,F401 — moved to the core (release gate G7)
+
+
+def prioritized(queued, priority):
+    """Queued training in the owner's order first, everything else after in its usual order."""
+    rank = {tag: i for i, tag in enumerate(priority)}
+    return sorted(queued, key=lambda r: (rank.get(r["tag"], len(rank)),))
+
+
 async def measurement_pass(args) -> int:
     from tagger import reconciler
 
@@ -336,6 +350,7 @@ async def measurement_pass(args) -> int:
     state = load_state(state_path)
     async with async_session() as db:
         queued = (await db.execute(text(reconciler.QUEUED_TRAINING_SQL))).mappings().all()
+    queued = prioritized(queued, read_priority())
     # Legacy pending payloads are read only for one-way recovery. Canonical
     # retry times/outbox live in PostgreSQL; do not prune or rewrite local files.
     failed = False
@@ -368,6 +383,15 @@ async def run_pass(args) -> int:
     from api.tagger_core import gt_sync
     from tagger import auto_review, reconciler
 
+    # answers on decided candidates' production checks become human labels before GT is synced (2026-11-29)
+    try:
+        from api.tagger_core.settled_evaluation_labels import adopt_settled_evaluation_answers
+        async with async_session() as db:
+            adopted = await adopt_settled_evaluation_answers(db)
+            await db.commit()
+        log("settled_evaluation.adopted", **adopted)
+    except Exception as exc:  # noqa: BLE001 - adoption failing never blocks the pass
+        log("settled_evaluation.adopt_failed", error=type(exc).__name__, detail=str(exc)[:200])
     _, gt_failed = await gt_sync.sync_and_record()
     if gt_failed:
         # #161: training, review and publication all read the GT (publication

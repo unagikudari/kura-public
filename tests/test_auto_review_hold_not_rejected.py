@@ -24,20 +24,18 @@ sys.path.insert(0, str(REPO))
 
 
 def _fns():
-    """auto_review は import に DB を要求するので、対象関数だけ取り出す。"""
-    src = (REPO / "tagger" / "auto_review.py").read_text()
-    i = src.index("def _cleanup_reason(")
-    j = src.index("async def review_pending(") if "async def review_pending(" in src \
-        else src.index("def _next_version(")
-    ns = {}
-    exec(compile(src[i:j], "auto_review_reasons", "exec"), ns)  # noqa: S102
-    return ns
+    """The decision helpers. They moved from tagger/auto_review.py to api/tagger_core/registration_review.py in
+    1.360.0 (2026-11-25), which imports without a database; this test kept slicing the old file and failed from then."""
+    from api.tagger_core import registration_review as r
+    return dict(vars(r))
 
 
 def _decide():
     """判定手続き (`decide`) だけを取り出す。**旧形式の行は floor gate へ
-    落ちる**ので、その経路は呼ばれたら分かるようにしておく。"""
-    ns = _fns()
+    落ちる**ので、その経路は呼ばれたら分かるようにしておく。 The floor gate is replaced in a copy of the module's
+    globals, so the real module (and every other test) keeps its own."""
+    import types
+    from api.tagger_core import registration_review as r
 
     class _TransitionError(Exception):
         pass
@@ -46,12 +44,13 @@ def _decide():
         raise _TransitionError("validate_registration_metrics_floor: "
                                "no val breakdown provided")
 
+    ns = dict(vars(r))
     ns["TransitionError"] = _TransitionError
     ns["validate_registration_metrics_floor"] = _floor
-    src = (REPO / "tagger" / "auto_review.py").read_text()
-    i = src.index("class Decision:")
-    j = src.index("async def review_pending(")
-    exec(compile(src[i:j], "auto_review_decide", "exec"), ns)  # noqa: S102
+    for name in ("decide", "_hold_reason", "_deployable_evidence_missing", "_cleanup_reason", "_not_needed_reason"):
+        f = vars(r)[name]
+        ns[name] = types.FunctionType(f.__code__, ns, f.__name__, f.__defaults__, f.__closure__)
+        ns[name].__kwdefaults__ = f.__kwdefaults__
     return ns
 
 

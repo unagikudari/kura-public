@@ -284,8 +284,8 @@ async def enforce_claim_guard(
     Records the caller's self-reported heartbeat first (so a rejected
     worker is still visible in tagger_fleet, not silently invisible), then
     requires:
-      - host has a tagger_expected_worker row with a profile assigned
-      - the reported profile matches that row's profile exactly
+      - host has a tagger_expected_worker row for the reported profile
+        ((host, profile) since 0221; one host may run several profiles)
       - the reported release_id matches tagger_release_active.release_id
 
     Direct fix for this session's root-cause incident: nodec/desk silently
@@ -311,19 +311,18 @@ async def enforce_claim_guard(
     except TransitionError as e:
         raise ClaimNotEligibleError(f"heartbeat upsert failed: {e}") from e
 
-    expected = (await db.execute(
+    # (host, profile) since 0221: a host may run one worker per expected profile (primary: full
+    # and wd14). The reported profile must be one of the host's rows.
+    expected = sorted((await db.execute(
         text("SELECT profile FROM tagger_expected_worker WHERE host = :host"),
         {"host": host},
-    )).one_or_none()
-    if expected is None:
+    )).scalars().all())
+    if not expected:
         raise ClaimNotEligibleError(f"host {host!r} has no tagger_expected_worker row (unknown host)")
-    if expected.profile is None:
+    if profile not in expected:
+        names = expected[0] if len(expected) == 1 else expected
         raise ClaimNotEligibleError(
-            f"host {host!r} has no expected profile assigned yet (node-role SoT not backfilled)"
-        )
-    if expected.profile != profile:
-        raise ClaimNotEligibleError(
-            f"host {host!r} expects profile {expected.profile!r}, worker reported {profile!r}"
+            f"host {host!r} expects profile {names!r}, worker reported {profile!r}"
         )
 
     active = (await db.execute(
@@ -377,7 +376,7 @@ async def complete_auto_tag(
     host: str | None = None, release_id: int | None = None,
     veto_gates: list[str] | None = None, generation: int | None = None,
     worker_id: str | None = None, execution_receipt_sha256: str | None = None,
-    commit: bool = True, executed_content_heads=None,
+    commit: bool = True, executed_content_heads=None, age_scores=None, character_scores=None,
 ) -> tuple[str, int, int, int]:
     """Returns (final_status, tags_applied, attempts, tags_skipped_pinned)."""
     from api.services.execution_receipts import for_completion
@@ -431,6 +430,10 @@ async def complete_auto_tag(
                 select(TagName.tag_id).where(TagName.name.in_(holds))
             )).scalars())
             names = [t.name for t in tags if t.name not in holds]
+            # Owner 2026-12-03 (count_policy): a solo otoko_no_ko is 1boy — the tagger does not assert 1girl there.
+            from api.tagger_core.count_policy import machine_drops
+            drops = await machine_drops(db, post_id, [t.name for t in tags])
+            names = [n for n in names if n not in drops]
             categories = {t.name: t.category for t in tags if t.category}
             tag_objs = await get_or_create_tags(db, names, categories)
             tag_ids = [t.tag_id for t in tag_objs if t.tag_id is not None and t.tag_id not in held_ids]
@@ -575,8 +578,10 @@ async def complete_auto_tag(
                 # row below, not the requested tag list (task 4328fb0e
                 # review finding: a re-tag mustn't claim pre-existing tags
                 # as newly added).
+                origin_ref = f"release:{release_id}" if release_id is not None else None
                 stmt = pg_insert(PostTag).values(
-                    [{"post_id": post_id, "tag_id": tid} for tid in tag_ids]
+                    [{"post_id": post_id, "tag_id": tid, "origin": "tagger", "origin_ref": origin_ref,
+                      "origin_unit": "page"} for tid in tag_ids]
                 ).on_conflict_do_nothing(
                     index_elements=["post_id", "tag_id"]
                 ).returning(PostTag.tag_id)
@@ -654,6 +659,12 @@ async def complete_auto_tag(
                 ON CONFLICT DO NOTHING
             """), [{"receipt": receipt_ref, "worker": worker_id, "post": post_id, "release": release_id,
                      **head.model_dump()} for head in executed_content_heads])
+        if age_scores:
+            from api.services import age_scores as _age_scores
+            await _age_scores.record(db, post_id, age_scores, release_id=release_id, host=host)
+        # #238 phase 1: the character tags as candidates too (beside post_tag); the latest output replaces the post's
+        from api.services import character_candidates as _candidates
+        await _candidates.record(db, post_id, tags, character_scores, release_id=release_id)
         final = "done"
     else:
         # Count attempts on genuine failed completions, NOT at claim time: a
@@ -709,7 +720,8 @@ async def complete_pool_meta(
                 if post_ids:
                     stmt = pg_insert(PostTag).values(
                         [
-                            {"post_id": pid, "tag_id": tid}
+                            {"post_id": pid, "tag_id": tid, "origin": "tagger",
+                             "origin_ref": f"pool_meta:{pool_id}", "origin_unit": "work"}
                             for pid in post_ids
                             for tid in tag_ids
                         ]

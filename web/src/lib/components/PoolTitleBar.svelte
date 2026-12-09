@@ -130,6 +130,10 @@
     <!-- Its own slot, not inside the ellipsized name, so a long title cannot hide it. -->
     {#if account}<a class="pool-account" href={account.url} target="_blank" rel="noopener noreferrer">{account.label} ↗</a>{/if}
     {#if artists.length}<span class="pool-title-artists" title={m.home.poolTitle.artistsTitle(artistNames)} aria-label={m.home.poolTitle.artists}>{#each artists as artist, i (artist.id)}{#if i}・{/if}<a href={`/?q=${encodeURIComponent(artist.names[0])}`}><bdi>{tagDisplayName(artist.names[0], artist.localizedNames, $locale)}</bdi></a>{/each}</span>{/if}
+    <a class="pool-switch pool-age" href={`/dashboards/age?pool=${poolId}`}
+       title="年齢をまとめて確認 (pool の未回答を並べて表示)" aria-label="年齢をまとめて確認">年齢確認</a>
+    <a class="pool-switch pool-png" href={`/api/pools/${poolId}/png.zip`} download
+       aria-label={m.home.poolTitle.downloadPng} title={m.home.poolTitle.downloadPng}>⤓PNG</a>
     <a class="pool-switch" href={`/lab/collector/existing?pool=${poolId}`} aria-label={m.home.poolTitle.openInCollector} title={m.home.poolTitle.openInCollector}>⧉</a>
     <button class="pool-switch pool-pair-scope" class:on={pairScopeEnabled === true}
             disabled={pairScopeBusy} onclick={togglePairScope}
@@ -184,13 +188,13 @@
   .pool-switch:disabled { opacity: 0.6; cursor: default; }
   .pool-pair-scope.on { color: #8fd19e; border-color: #2a5a3a; background: #14241a; }
   .pool-tagger-exclude.on { color: #e08a8a; border-color: #5a2a2a; background: #241414; }
-  @media (max-width: 600px), (pointer: coarse) {
+  @media (max-width: 37.5em), (pointer: coarse) {
     .pool-title-label { font-size: 11px; }
     .pool-switch { min-height: var(--control-height); min-width: var(--control-height); }
   }
   /* A phone cannot fit the whole bar: rather than squeezing the source link and the artists to
      nothing, the bar is one row that scrolls sideways, and each part keeps a usable width. */
-  @media (max-width: 600px) {
+  @media (max-width: 37.5em) {
     .pool-title-bar { overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
     .pool-title-bar::-webkit-scrollbar { display: none; }
     .pool-title-name { min-width: 8em; }

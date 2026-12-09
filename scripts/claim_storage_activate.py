@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from sqlalchemy.ext.asyncio import AsyncSession,create_async_engine
 from api.config import DATABASE_URL
+from api.db.appname import server_settings  # noqa: E402  (kura #437)
 from api.claim_storage.cutover import activate,rollback
 
 
@@ -28,7 +29,7 @@ def verify_backup(path,require_restore=False,expected='legacy'):
 
 
 async def main_async(reverse=False):
-    engine=create_async_engine(DATABASE_URL,pool_size=1,max_overflow=0)
+    engine=create_async_engine(DATABASE_URL,pool_size=1,max_overflow=0, connect_args={"server_settings": server_settings()})
     try:
         async with AsyncSession(engine) as db:
             async with db.begin():

@@ -2,14 +2,18 @@
  *  a page load takes until the view is drawn. "Drawn" means every image the person can see
  *  is decoded AND no list slot they can see is still a placeholder — an <img> that exists
  *  is not enough, an empty slot counts as not drawn. A view with nothing to draw is drawn. Each measurement is sent to the API, which
- *  writes one journal line (api/routers/client_timing.py). */
+ *  writes one journal line (api/routers/client_timing.py).
+ *
+ *  A screen (a page load, a link, Back/Forward) also says which screen it was (the route id)
+ *  and the slowest API answer it waited for (api_ms): the API keeps a sample of these for the
+ *  timing view on /status, p50/p95 per screen against 40 ms and 200 ms (owner 2026-11-29). */
 
 const TIMEOUT_MS = 20_000;
 const SCROLL_IDLE_MS = 150;
 const SCROLL_REPORT_FLOOR_MS = 200; // a scroll that is already drawn when it stops is not news
 const PLACEHOLDER = '.missing-slot';
 
-type Kind = 'back' | 'forward' | 'scroll' | 'load';
+type Kind = 'back' | 'forward' | 'scroll' | 'load' | 'navigate';
 
 export type ViewState = { visible: number; unfilled: number; failed: number };
 
@@ -77,6 +81,18 @@ function heapMb(): number | undefined {
 }
 
 type Fetch = { url: string; start: number; end: number; proto: string };
+type ApiCall = { start: number; end: number };
+// API answers as they complete (bounded like the image fetches). The feed's own polling and
+// these reports are not something a screen waits for.
+let apiCalls: ApiCall[] = [];
+const API_PATH = /^\/(api|m)\//;
+const NOT_WAITED = /^\/(api|m)\/(client-timing|activity)\b/;
+export function isApiCall(url: string, initiator: string): boolean {
+  if (initiator !== 'fetch' && initiator !== 'xmlhttprequest') return false;
+  let path: string;
+  try { path = new URL(url, 'http://x').pathname; } catch { return false; }
+  return API_PATH.test(path) && !NOT_WAITED.test(path);
+}
 // Thumbnail fetches as they complete, kept here (bounded) rather than read back from the
 // browser's resource buffer, which stops recording once full in a long-lived tab. What the
 // bound drops is remembered as a time, so a measurement reaching into it says so.
@@ -108,12 +124,23 @@ const MAX_FETCHES = 500;
 export function recordFetches(entries: Pick<PerformanceResourceTiming, 'initiatorType' | 'name' | 'startTime' | 'responseEnd' | 'nextHopProtocol'>[]) {
   for (const e of entries) {
     if (e.initiatorType === 'img') fetches.push({ url: e.name, start: e.startTime, end: e.responseEnd, proto: e.nextHopProtocol });
+    else if (isApiCall(e.name, e.initiatorType)) apiCalls.push({ start: e.startTime, end: e.responseEnd });
   }
+  if (apiCalls.length > MAX_FETCHES) apiCalls = apiCalls.slice(-MAX_FETCHES / 2);
   if (fetches.length > MAX_FETCHES) {
     const dropped = fetches.splice(0, fetches.length - MAX_FETCHES / 2);
     for (const f of dropped) lostUntil = Math.max(lostUntil, f.end);
   }
   return { fetches, lostUntil };
+}
+
+/** The API answers a screen waited for: those that started within [start, end]. The slowest one
+ *  is the screen's API time; on a page load the document itself counts too (its server render
+ *  asked the API before answering). */
+export function apiOf(calls: ApiCall[], start: number, end: number, documentMs?: number) {
+  const within = calls.filter(c => c.start >= start - 1 && c.start <= end && c.end >= c.start);
+  const slowest = within.reduce((n, c) => Math.max(n, c.end - c.start), documentMs ?? 0);
+  return within.length || documentMs !== undefined ? { api_ms: slowest, api_count: within.length } : {};
 }
 
 export type Transfer = { proto: string; fetched: number; held: number; pending: number; partial?: boolean };
@@ -174,8 +201,12 @@ export function measure(kind: Kind, start: number, from = '', done?: () => void,
     done?.();
     if (kind === 'scroll' && filled < SCROLL_REPORT_FLOOR_MS) return;
     const tasks = longTasks.filter(t => t.start + t.duration >= start && t.start <= now);
+    const moved = transport(start, now);   // flushes the observer: API answers included
+    const nav = kind === 'load' ? performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined : undefined;
+    const documentMs = nav && nav.responseStart > 0 ? nav.responseStart - nav.requestStart : undefined;
     send({
-      kind, path: location.pathname + location.search, from, build, nav_type: navType, ...transport(start, now),
+      kind, path: location.pathname + location.search, from, build, nav_type: navType, ...moved,
+      ...(kind === 'scroll' ? {} : { screen: screenOf(), ...apiOf(apiCalls, start, now, documentMs) }),
       first_frame_ms: firstFrame, filled_ms: filled, timed_out: timedOut || undefined,
       visible: state.visible, unfilled: state.unfilled, failed: state.failed,
       longtask_ms: tasks.reduce((n, t) => n + t.duration, 0),
@@ -195,10 +226,12 @@ let navigating = false;   // a measured history step owns the view; its own scro
 let pending: { kind: Kind; start: number; from: string } | null = null;
 let currentUrl = '';
 const here = () => location.pathname + location.search;
+let screenOf: () => string = () => location.pathname;
 
-/** Install once per tab, from the root layout. */
-export function installPaintTiming(version: string) {
+/** Install once per tab, from the root layout. `screen` names the screen shown (its route id). */
+export function installPaintTiming(version: string, screen?: () => string) {
   build = version;
+  if (screen) screenOf = () => screen() || location.pathname;
   try {
     new PerformanceObserver(list => {
       for (const e of list.getEntries()) longTasks.push({ start: e.startTime, duration: e.duration });
@@ -253,15 +286,30 @@ export function installPaintTiming(version: string) {
 }
 
 let fullNavigation = false;
+let linked: { start: number; from: string } | null = null;
+const LINKED = new Set(['link', 'goto', 'form']);
 
-/** From beforeNavigate: a popstate that SvelteKit turns into a navigation. */
+/** From beforeNavigate: a popstate that SvelteKit turns into a navigation, or a link/goto/form
+ *  navigation, timed from here until the new screen is drawn. */
 export function onNavigating(type: string) {
   if (type === 'popstate') fullNavigation = true;
+  else if (LINKED.has(type)) {
+    const start = performance.now();
+    linked = { start, from: here() };
+    navigating = true;
+    // A navigation that never arrives (cancelled, or the page unloads) must not mute scroll timings.
+    setTimeout(() => { if (linked?.start === start) { linked = null; navigating = false; } }, TIMEOUT_MS + 1000);
+  }
 }
 
 /** From afterNavigate. */
 export function onNavigated(type: string) {
   currentUrl = here();
+  if (LINKED.has(type) && linked) {
+    const l = linked; linked = null;
+    measure('navigate', l.start, l.from, () => { navigating = false; });
+    return;
+  }
   if (type !== 'popstate') return;
   fullNavigation = false;
   if (!pending) return;

@@ -180,7 +180,7 @@ def run():
    def landscape_login():
     page.set_viewport_size({'width':390,'height':320});go('/tags')
     page.evaluate("let a=document.createElement('a');a.href='/login';a.id='audit-login-link';a.textContent='audit login';document.body.append(a)");page.locator('#audit-login-link').click();page.wait_for_timeout(500)
-    top=page.locator('.login-panel, .login-box').bounding_box()['y'];wrap=page.locator('.login-wrap');wrap.evaluate('(el)=>el.scrollTop=el.scrollHeight');page.wait_for_timeout(100)
+    top=page.locator('.login-panel, .login-box').bounding_box()['y'];page.evaluate('scrollTo(0,document.documentElement.scrollHeight)');page.wait_for_timeout(100)
     link=page.locator('.recovery').bounding_box()
     return dict(pass_=top>=0 and link['y']>=0 and link['y']+link['height']<=320,panel_initial_top=top,recovery_help_after_scroll=link)
    test('landscape_login_from_tags_scrollable',landscape_login)
@@ -231,7 +231,7 @@ def run():
     fresh=browser.new_context(viewport={'width':390,'height':844});fresh.add_cookies([dict(name='kura_session',value=payload+'.'+sig,url=ORIGIN)])
     fresh.route('**/*',intercept)
     fp=fresh.new_page();fp.set_default_timeout(7000);fp.goto(ORIGIN+'/post/1000?q=&idx=0',wait_until='domcontentloaded');fp.wait_for_timeout(700);open_identity_sidebar(fp);fp.locator('.lb-tag-sidebar .identity-summary [data-category="character"]').wait_for(state='attached');fresh.close()
-    go('/settings');page.get_by_role('button',name='初期設定に戻す').click()
+    go('/settings');page.get_by_label('アーティスト・キャラクター・作品').get_by_role('button',name='初期設定に戻す').click()   # the settings page has one reset per section
     assert page.get_by_label('サムネイル',exact=True).count()==0
     go('/?q=')
     assert page.locator('.thumb-identities .identity-summary').count()==0
@@ -264,7 +264,7 @@ def run():
     page.set_viewport_size({'width':320,'height':740});go('/settings')
     assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
     page.screenshot(path='/tmp/kura-identity-settings-320.png')
-    page.get_by_role('button',name='初期設定に戻す').click();go('/?q=&bulk=1')
+    page.get_by_label('アーティスト・キャラクター・作品').get_by_role('button',name='初期設定に戻す').click();go('/?q=&bulk=1')
     assert page.locator('.thumb-identities .identity-summary').count()==0
     go('/?q=');page.evaluate("localStorage.setItem('kura_cols','5');localStorage.setItem('kura_bulk_mode','0')");page.reload();page.wait_for_timeout(700)
     assert page.locator('.thumb-identities .identity-summary').count()==0

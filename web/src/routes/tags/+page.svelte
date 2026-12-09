@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ViewportLock from '#lib/components/ViewportLock.svelte';
   import { onMount, onDestroy } from 'svelte';
   import Header from '#lib/components/Header.svelte';
   import TagChip from '#lib/components/TagChip.svelte';
@@ -193,6 +194,8 @@
 
 </script>
 
+<ViewportLock />
+
 <svelte:window onmessage={receiveSummary} />
 
 <svelte:head><title>{m.tags.browse.title}</title></svelte:head>
@@ -322,10 +325,10 @@
 </div>
 
 <style>
-  :global(html), :global(body) { overflow: hidden; margin: 0; }
+  :global(body) { margin: 0; }
   .page { display: flex; flex-direction: column; height: 100vh; height: 100dvh; background: var(--background); color: #e3e6e8; font-size: 14px; }
   .body { flex: 1; display: flex; min-height: 0; min-width: 0; }
-  .sidebar { width: 252px; box-sizing: border-box; flex-shrink: 0; background: var(--surface); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+  .sidebar { width: 15.75rem; box-sizing: border-box; flex-shrink: 0; background: var(--surface); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
   .filter-body { display: flex; flex-direction: column; flex: 1; min-height: 0; }
   .filters-toggle { display: none;  min-height: var(--control-height);  padding: 0 var(--control-padding-x);  border-radius: var(--control-radius);  box-sizing: border-box; }
   /* Share one row for search and selection mode; the tag list keeps the space saved. */
@@ -335,7 +338,7 @@
   .tag-search { width: 100%; min-width: 0; height: var(--control-height); padding: 0 var(--control-padding-x); background: #101518; border: 1px solid #414b53; color: #ece9e2; border-radius: var(--control-radius); font-size: 16px; box-sizing: border-box;  min-height: var(--control-height); }
   .tag-search::placeholder { color: #9da8b1; }
   .selection-mode { display: flex; align-items: center; gap: 2px; }
-  .selection-mode button { min-height: var(--control-height); min-width: 36px; padding: 0 var(--control-padding-x); border: 1px solid #424b52; background: transparent; border-radius: var(--control-radius); color: #c1c9cf; cursor: pointer; font-size: 12px;  box-sizing: border-box; }
+  .selection-mode button { min-height: var(--control-height); min-width: 2.25rem; padding: 0 var(--control-padding-x); border: 1px solid #424b52; background: transparent; border-radius: var(--control-radius); color: #c1c9cf; cursor: pointer; font-size: 12px;  box-sizing: border-box; }
   .selection-mode button.active { background: #3b352a; border-color: #867047; color: #f0d4a1; }
   .active-bar { display: flex; flex-wrap: wrap; grid-column: 1 / -1; gap: 4px; padding: 2px 0 0; background: var(--background); max-height: 22vh; overflow-y: auto; border-top: 1px solid var(--line); }
   .chip { min-height: var(--control-compact-height); padding: 0 var(--control-padding-x); border-radius: var(--control-radius); font-size: 12px; border: 1px solid; cursor: pointer; max-width: 100%; overflow-wrap: anywhere;  box-sizing: border-box; }
@@ -353,7 +356,7 @@
   .gallery-pane { position: relative; display: flex; flex: 1; min-width: 0; min-height: 0; }
   .gallery-loading { position: absolute; top: 8px; left: 12px; z-index: 2; margin: 0; padding: 8px 12px; background: #18232fee; color: #e5edf5; border-radius: 5px; pointer-events: none; }
   .gallery { flex: 1; min-width: 0; min-height: 0; width: 0; border: 0; display: block; background: var(--background); }
-  @media (max-width: 700px) {
+  @media (max-width: 43.75em) {
     .body { flex-direction: column; }
     .sidebar { width: 100%; max-height: min(36dvh, 300px); flex: 0 1 auto; border-right: 0; border-bottom: 1px solid #414b53; }
     .filters-toggle { display: flex; flex-shrink: 0; align-items: center; justify-content: space-between; min-height: var(--control-height); width: 100%; padding: 0 var(--control-padding-x); background: #20262b; border: 0; color: #ece9e2; font-size: 12px; cursor: pointer;  border-radius: var(--control-radius);  box-sizing: border-box; }
@@ -365,7 +368,7 @@
     .gallery { width: 100%; flex: 1 1 0; }
   }
   /* Landscape phones retain the side-by-side layout, with touch-sized controls. */
-  @media (max-width: 700px), (pointer: coarse) {
+  @media (max-width: 43.75em), (pointer: coarse) {
     .tag-search, .selection-mode button { min-height: var(--control-height);  padding: 0 var(--control-padding-x);  border-radius: var(--control-radius);  box-sizing: border-box; }
     .cat-head, .chip, .clear { min-height: var(--control-compact-height);  padding: 0 var(--control-padding-x);  border-radius: var(--control-radius);  box-sizing: border-box; }
     .tag-list :global(.tc-pill) { min-height: var(--control-compact-height); padding: 0 var(--control-padding-x);  border-radius: var(--control-radius);  box-sizing: border-box; }

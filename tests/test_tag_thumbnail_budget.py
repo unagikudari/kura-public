@@ -9,9 +9,12 @@ def test_monochrome_budget_distinct_choices_empty_and_shared_fallback(search_dat
     async def scenario(sessions):
         async with sessions.begin() as db:
             # Membership lives in post_tag only; tag 90 is `monochrome`.
-            await db.execute(sa.text('CREATE TABLE post(id int PRIMARY KEY)'))
+            await db.execute(sa.text("CREATE TABLE post(id int PRIMARY KEY, status text NOT NULL DEFAULT 'ok')"))  # the budget reads ok posts only
             await db.execute(sa.text('CREATE TABLE post_tag(tag_id int,post_id int,PRIMARY KEY(tag_id,post_id))'))
             await db.execute(sa.text('CREATE TABLE tag_name(tag_id int,name text,ord int)'))
+            # pool visibility (post_visible_sql): no pools here, so every post is visible
+            await db.execute(sa.text('CREATE TABLE pool(id int PRIMARY KEY, hidden boolean NOT NULL DEFAULT false)'))
+            await db.execute(sa.text('CREATE TABLE pool_post(pool_id int, post_id int, ord int)'))
             await db.execute(sa.text("INSERT INTO tag_name VALUES(90,'monochrome',0),(91,'color',0)"))
             await db.execute(sa.text("INSERT INTO post SELECT i FROM generate_series(1,20000)i"))
             await db.execute(sa.text("INSERT INTO post VALUES(30001),(30002)"))

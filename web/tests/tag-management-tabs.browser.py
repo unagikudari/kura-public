@@ -39,7 +39,9 @@ def exercise(context,base,width,mobile,evidence):
     expect(page.locator('.search-form')).to_have_count(0)
     nav=page.get_by_role('navigation',name='タグのカテゴリ')
     expect(nav.get_by_role('link')).to_have_count(21)
-    assert nav.bounding_box()['height']<52
+    # #289: the category tabs wrap instead of scrolling sideways — none is cut off and the nav never overflows
+    assert nav.evaluate('e=>e.scrollWidth<=e.clientWidth+1')
+    assert nav.evaluate('e=>[...e.querySelectorAll("a")].every(a=>{const r=a.getBoundingClientRect();return r.left>=-1&&r.right<=innerWidth+1})')
     expect(nav.get_by_role('link',name='すべて',exact=True)).to_have_attribute('aria-current','page')
     page.get_by_role('button',name='さらに読み込む (200/240)',exact=True).click()
     expect(page.locator('.card')).to_have_count(240)
@@ -135,12 +137,13 @@ def main():
                 results=[]
                 for width in (320,390,844,1280):
                     phone=width!=1280
-                    context=browser.new_context(viewport=dict(width=width,height=390 if width==844 else 900),has_touch=phone,is_mobile=phone,reduced_motion='reduce')
+                    context=browser.new_context(locale='ja-JP',viewport=dict(width=width,height=390 if width==844 else 900),has_touch=phone,is_mobile=phone,reduced_motion='reduce')
                     context.add_cookies([dict(name='kura_session',value=g.session_cookie(),url=base),dict(name='kura_cachefix1',value='1',url=base)])
                     def route(req):
                         u=urlparse(req.request.url)
                         if u.hostname!='127.0.0.1' or u.port not in (port,api.server_port):
                             g.EXTERNAL.append(req.request.url);return req.abort()
+                        if u.path.endswith('/client-timing'):return req.fulfill(status=204,body='')  # load-timing telemetry, not a write
                         if req.request.method not in ('GET','HEAD'):
                             g.WRITES.append((req.request.method,u.path));return req.fulfill(status=405,json={'error':'writes forbidden'})
                         if u.path.startswith('/fixture/'):

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { getContext } from 'svelte';
+  import AgeCheck from './AgeCheck.svelte';
   import ViewerTagList from './ViewerTagList.svelte';
   import { viewerTagPanel } from '#lib/verify.ts';
   import type { Post } from '#lib/types.ts';
@@ -14,6 +15,7 @@
     document.cookie = `kura_tag_locale=${value}; Path=/; Max-Age=31536000; SameSite=Lax`;
   }
   import { extensionNav } from '#lib/extensions.ts';
+  import { onDashboards } from '#lib/dashboards.ts';
   import { t, uiLocale, readUiLocale, UI_LOCALE_COOKIE } from '#lib/i18n/index.ts';
   const m = t();
   const locale = uiLocale();
@@ -29,6 +31,10 @@
   import { gridScope, clientGridSettings } from '#lib/gridSettings.ts';
   import { BUILD_INFO } from '#lib/build_info.ts';
   import { currentUser } from '#lib/stores.ts';
+  import { background, clearBackground, clearProblems } from '#lib/notifications.svelte.ts';
+  import AgeEntry from './AgeEntry.svelte';
+  const quietTitle = $derived([background.count ? m.header.backgroundImports(background.count) : '',
+    background.problems ? m.header.backgroundProblems(background.problems) : ''].filter(Boolean).join(' · '));
   import { repaintOnResume } from '#lib/repaintOnResume.ts';
 
   // On a phone the section links share their row with the order control and the
@@ -65,9 +71,12 @@
     onSort = undefined,
     showEmpty = null as boolean | null,
     onToggleEmpty = undefined,
+    candidates = null as boolean | null,
+    onToggleCandidates = undefined,
     totalBytes = 0,
     query = '',
     total = $bindable<number | null>(null),
+    totalApprox = false,
     bulkMode = $bindable(false),
     poolMode = false,
     reorderMode = false,
@@ -99,11 +108,15 @@
     onSort?: (key: string, dir: 'asc' | 'desc') => void;
     showEmpty?: boolean | null;
     onToggleEmpty?: () => void;
+    // the search's 「キャラ候補も含める」 (#403); null where it does not apply (pools)
+    candidates?: boolean | null;
+    onToggleCandidates?: () => void;
     totalBytes?: number;
     showSearch?: boolean;
     activeSection?: 'artists' | '';
     query?: string;
     total?: number | null;
+    totalApprox?: boolean;
     bulkMode?: boolean;
     poolMode?: boolean;
     reorderMode?: boolean;
@@ -217,7 +230,7 @@
     favTokens.some(token => token === 'fav:true' || token === '-fav:false')
     && !favTokens.some(token => token === 'fav:false' || token === '-fav:true')
   );
-  const filterActive = $derived(activeType !== null || favTokens.length > 0);
+  const filterActive = $derived(activeType !== null || favTokens.length > 0 || candidates === false);
 
   function setTypeFilter(type: string | null) {
     const tokens = queryTokens.filter(token => !/^-?type:/.test(token));
@@ -317,10 +330,10 @@
       <a href="/?q=" onclick={(e) => { if (page.url.pathname === '/' && poolMode && onTogglePool && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onTogglePool(); } }} class:current={page.url.pathname === '/' && !poolMode} aria-current={page.url.pathname === '/' && !poolMode ? 'page' : undefined} aria-label={m.header.navImages} title={m.header.navImages}><Icon name="image" /></a>
       <a href="/?mode=pools" onclick={(e) => { if (page.url.pathname === '/' && !poolMode && onTogglePool && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) { e.preventDefault(); onTogglePool(); } }} class:current={page.url.pathname === '/' && poolMode} aria-current={page.url.pathname === '/' && poolMode ? 'page' : undefined} aria-label="Pool" title="Pool"><Icon name="pool" /></a>
       <a href="/tags" class:current={page.url.pathname === '/tags'} aria-current={page.url.pathname === '/tags' ? 'page' : undefined} aria-label={m.header.navTags} title={m.header.navTags}><Icon name="tag" /></a>
-      <a href="/tagger-dashboard" class:current={page.url.pathname === '/tagger-dashboard'} aria-current={page.url.pathname === '/tagger-dashboard' ? 'page' : undefined} aria-label={m.header.taggerDashboard} title={m.header.taggerDashboard}><Icon name="tagger" /></a>
       <a href="/tags/manage" data-sveltekit-preload-code="viewport" class:current={page.url.pathname.startsWith('/tags/')} aria-current={page.url.pathname.startsWith('/tags/') ? 'page' : undefined} aria-label={m.header.navTagManage} title={m.header.navTagManage}><Icon name="list" /></a>
       <a href="/artists" data-sveltekit-preload-code="viewport" class:current={(activeSection === 'artists' || page.url.pathname === '/artists')} aria-current={(activeSection === 'artists' || page.url.pathname === '/artists') ? 'page' : undefined} aria-label={m.header.navArtists} title={m.header.navArtists}><Icon name="character" /></a>
-      {#each extensionNav as item (item.href)}<a href={item.href} data-sveltekit-preload-code="viewport" class:current={(!activeSection && page.url.pathname.startsWith(item.href))} aria-current={(!activeSection && page.url.pathname.startsWith(item.href)) ? 'page' : undefined} aria-label={item.label} title={item.label}>{#if item.icon}<Icon name={item.icon} />{:else}{item.label}{/if}</a>{/each}
+      <!-- One entry for every dashboard and the extensions' screens (owner 2026-12-05, #94): /dashboards is their index. -->
+      <a href="/dashboards" data-sveltekit-preload-code="viewport" class:current={!activeSection && onDashboards(page.url.pathname)} aria-current={!activeSection && onDashboards(page.url.pathname) ? 'page' : undefined} aria-label={m.header.dashboards} title={m.header.dashboards}><Icon name="dashboards" /></a>
     </nav>
   {#if showSearch}<form class="search-form" onsubmit={(e) => { e.preventDefault(); submit(); }}>
     <!-- Enter (highlight 無し) は素通しで native form submit になる (契約 H6) -->
@@ -338,20 +351,37 @@
     />
     <button type="submit" aria-label={m.header.search} title={m.header.search}><Icon name="search" /></button>
   </form>{/if}
+    <AgeEntry />
     <!-- Gear: ops menu + mobile fallback for pool/reorder/bulk -->
     <div class="menu-host">
       <button
         type="button"
         class="icon-btn gear-btn"
-        aria-label={m.header.menu}
+        aria-label={quietTitle ? `${m.header.menu} — ${quietTitle}` : m.header.menu}
         onclick={() => toggleMenu('gear')}
-        title={m.header.menu}
+        title={quietTitle || m.header.menu}
         aria-expanded={openMenu === 'gear'}
       >
         <Icon name="menu" />
+        <!-- Imports elsewhere, counted quietly instead of as notifications (notifications.svelte.ts). -->
+        {#if background.count || background.problems}<span class="background-count" class:problems={background.problems > 0} aria-hidden="true">{background.problems ? (background.problems > 99 ? '99+' : `!${background.problems}`) : background.count > 999 ? '999+' : background.count}</span>{/if}
       </button>
       {#if openMenu === 'gear'}
         <div class="menu menu-gear" aria-label={m.header.menu}>
+          {#if background.count || background.problems}
+            <div class="menu-group">
+              {#if background.problems}
+                <a class="menu-item background-imports problems" href={background.problemsHref} onclick={() => { clearProblems(); closeMenu(); }}>
+                  <span>{m.header.backgroundProblems(background.problems)}</span><span class="ext">{m.header.openReports}</span>
+                </a>
+              {/if}
+              {#if background.count}
+                <a class="menu-item background-imports" href="/?q=" onclick={() => { clearBackground(); closeMenu(); }}>
+                  <span>{m.header.backgroundImports(background.count)}</span><span class="ext">{m.header.showNewest}</span>
+                </a>
+              {/if}
+            </div>
+          {/if}
           <div class="menu-group">
             <label class="menu-item">{m.header.uiLanguage}
               <select aria-label={m.header.uiLanguage} value={locale} onchange={changeUiLocale}>
@@ -510,6 +540,9 @@
               {/if}
             </div>
           {/if}
+          {#if candidates !== null && onToggleCandidates}
+            <div class="menu-group"><label class="menu-item"><input type="checkbox" checked={candidates} onchange={onToggleCandidates} data-include-candidates>{m.header.includeCandidates}</label></div>
+          {/if}
           {#if totalBytes > 0}<div class="menu-label storage-total">{m.header.storage} {formatBytes(totalBytes)}</div>{/if}
           <div class="menu-group">
             <div class="menu-label">{m.header.type}</div>
@@ -550,7 +583,7 @@
          漏斗は絞り込みメニューの印なので、ここでは使わない (2026-10-30 owner: 同じ絵が 2 つ) -->
     {#if onToggleHideVerify}
       <button class="icon-btn verify-toggle desk-only" class:active={hideVerify} onclick={onToggleHideVerify} title={hideVerify ? m.header.verifyHiddenTitle : m.header.verifyShownTitle} aria-label={hideVerify ? m.header.verifyHiddenTitle : m.header.verifyShownTitle} aria-pressed={hideVerify}>
-        <Icon name={hideVerify ? 'eyeOff' : 'eye'} />
+        <Icon name={hideVerify ? 'eyeOff' : 'eye'} /><span class="verify-word">検証 pool{hideVerify ? ': 隠す' : ': 表示'}</span>
       </button>
     {/if}
 
@@ -572,15 +605,16 @@
     {/if}
 
 
+    {#if tagPost}<AgeCheck postId={tagPost.id} />{/if}
     {#if tagPost}<ViewerTagList post={tagPost} bind:open={tagListOpen}
       shown={onToggleTags ? tagsShown : $viewerTagPanel?.shown} onToggle={onToggleTags ?? $viewerTagPanel?.toggle} />{/if}
-    {#if total != null}<span class="total-count" title={`${total.toLocaleString()} ${m.header.itemsUnit(total)}`}><Icon name="images" />{total.toLocaleString()}</span>{/if}
+    {#if total != null}<span class="total-count" title={`${totalApprox ? m.header.approx + ' ' : ''}${total.toLocaleString()} ${m.header.itemsUnit(total)}`}><Icon name="images" />{#if totalApprox}<span class="approx">{m.header.approx}</span>{/if}{total.toLocaleString()}</span>{/if}
   </div>
   {/if}
 </header>
 
 <style>
-  @media (min-width: 1280px) { header { zoom: 1.4; } }
+  @media (min-width: 80em) { header { zoom: 1.4; } }
   header {
     position: sticky; top: 0; z-index: 50; flex-shrink: 0;
     background: var(--surface, var(--surface)); color: var(--text, #ece9e2);
@@ -593,27 +627,31 @@
   header.tag-list-open { z-index: 1100; }
   .header-main { display: flex; align-items: center; gap: var(--control-gap); min-height: var(--control-height); padding: 0 8px; }
   .logo { display: inline-flex; align-items: center; gap: 9px; flex-shrink: 0; text-decoration: none; color: var(--accent); }
-  .logo-mark { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: var(--control-height); }
+  .logo-mark { display: inline-flex; align-items: center; justify-content: center; width: 1.75rem; height: var(--control-height); }
   .logo-name { font-size: 18px; font-weight: 650; letter-spacing: .025em; color: #f0e9db; }
   .primary-nav { display: flex; align-self: stretch; gap: var(--control-gap); flex-shrink: 0; }
   .primary-nav a { display: flex; align-items: center; padding: 0 13px; color: #aeb4b8; text-decoration: none; font-size: 13px; white-space: nowrap; border-bottom: 2px solid transparent; }
   .primary-nav a:hover { color: #f2eee6; background: #ffffff05; }
   .primary-nav a.current { color: var(--accent); border-bottom-color: var(--accent); }
-  .search-form { display: flex; align-items: center; flex: 1; min-width: 0; max-width: 640px; gap: 8px; margin-left: auto; }
+  .search-form { display: flex; align-items: center; flex: 1; min-width: 0; max-width: 40rem; gap: 8px; margin-left: auto; }
   .search-form button { display: inline-flex; align-items: center; justify-content: center; height: var(--control-height); width: var(--control-height); padding: 0 var(--control-padding-x); background: transparent; color: var(--accent); border: 1px solid var(--line); border-radius: var(--control-radius); cursor: pointer; flex-shrink: 0; font-weight: 650; min-height: var(--control-height); box-sizing: border-box; font-size: var(--control-font); }
   .search-form button:hover { background: var(--accent-soft); }
   .header-right { display: flex; align-items: center; gap: var(--control-gap); min-height: var(--control-height); box-sizing: border-box; padding: 0 16px; border-top: 1px solid #ffffff08; }
   .total-count { margin-left: auto; font-size: var(--control-count-font); color: #c0c6ca; white-space: nowrap; font-variant-numeric: tabular-nums; }
   .total-count { display: inline-flex; align-items: center; gap: 4px; }
-  .total-count :global(svg) { width: 15px; height: 15px; color: #9ea7ae; }
-  .primary-nav a :global(svg), .view-choice :global(svg), .sort-label :global(svg) { width: 18px; height: 18px; vertical-align: middle; }
+  .total-count .approx { font-size: .85em; color: #9ea7ae; }
+  .total-count :global(svg) { width: .9375rem; height: .9375rem; color: #9ea7ae; }
+  .primary-nav a :global(svg), .view-choice :global(svg), .sort-label :global(svg) { width: 1.125rem; height: 1.125rem; vertical-align: middle; }
   .icon-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: var(--control-height); min-height: var(--control-height); padding: 0 var(--control-padding-x); background: transparent; color: #bac2c8; border: 1px solid transparent; border-radius: var(--control-radius); cursor: pointer; flex-shrink: 0; position: relative; text-decoration: none; box-sizing: border-box; font-size: var(--control-font); }
-  .icon-btn :global(svg), .search-form button :global(svg) { width: 18px; height: 18px; display: block; flex-shrink: 0; }
+  .icon-btn :global(svg), .search-form button :global(svg) { width: 1.125rem; height: 1.125rem; display: block; flex-shrink: 0; }
   .icon-btn:hover { color: #f5f2eb; background: #292f34; }
   .icon-btn.active { background: #343126; color: #e8cc96; border-color: #746446; }
   .safe-toggle.active { color: #91d4ba; background: #22352e; border-color: #42715e; }
   .bulk-toggle.active { color: #a6d5b8; background: #23362b; border-color: #4e765c; }
   .gear-btn { min-width: var(--control-height); min-height: var(--control-height); }
+  .background-count { position: absolute; top: 1px; right: 0; min-width: .875rem; padding: 0 3px; box-sizing: border-box; border-radius: 7px;
+    background: #3a4249; color: #c9d0d5; font-size: 10px; line-height: 14px; text-align: center; font-variant-numeric: tabular-nums; pointer-events: none; }
+  .background-count.problems { background: #5a3434; color: #f3c9c9; }
   .sort-control { flex-shrink: 0; }
   .sort-picker { display: inline-flex; position: relative; }
   .sort-summary { display: none; }
@@ -623,14 +661,14 @@
   .view-choice select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .menu-view-controls { display: flex; flex-direction: column; gap: 8px; padding: 8px; }
   .menu-view-controls .view-choice { justify-content: space-between; }
-  .filter-btn .dot { position: absolute; top: 3px; right: 3px; width: 5px; height: 5px; border-radius: 50%; background: var(--accent); }
+  .filter-btn .dot { position: absolute; top: 3px; right: 3px; width: .3125rem; height: .3125rem; border-radius: 50%; background: var(--accent); }
   .sort-options { display: flex; gap: var(--control-gap); flex-wrap: wrap; }
   .sort-option { min-height: var(--control-height); min-width: var(--control-height); padding: 0 var(--control-padding-x); border: 0; border-radius: var(--control-radius); background: none; color: var(--text); font-size: var(--control-font); cursor: pointer; box-sizing: border-box; }
   .sort-option.active { color: var(--accent); box-shadow: inset 0 -2px currentColor; }
   .sort-option:hover { color: var(--accent); }
-  @media (max-width: 600px), (pointer: coarse) { .sort-option { min-height: var(--control-height); min-width: var(--control-height); box-sizing: border-box; padding: 0 var(--control-padding-x); border-radius: var(--control-radius); font-size: var(--control-font); } }
+  @media (max-width: 37.5em), (pointer: coarse) { .sort-option { min-height: var(--control-height); min-width: var(--control-height); box-sizing: border-box; padding: 0 var(--control-padding-x); border-radius: var(--control-radius); font-size: var(--control-font); } }
   .menu-host { position: relative; display: inline-flex; flex-shrink: 0; }
-  .menu { position: absolute; top: calc(100% + 4px); right: 0; width: 272px; max-width: calc(100vw - 24px); max-height: calc(100dvh - 140px); overflow-y: auto; overscroll-behavior: contain; box-sizing: border-box; background: var(--surface-raised); border: 1px solid var(--line); border-radius: var(--control-radius); box-shadow: var(--shadow); padding: 4px; z-index: 200; font-size: 14px; }
+  .menu { position: absolute; top: calc(100% + 4px); right: 0; width: 17rem; max-width: calc(100vw - 1.5rem); max-height: calc(100dvh - 140px); overflow-y: auto; overscroll-behavior: contain; box-sizing: border-box; background: var(--surface-raised); border: 1px solid var(--line); border-radius: var(--control-radius); box-shadow: var(--shadow); padding: 4px; z-index: 200; font-size: 14px; }
   .menu-filter { left: 0; right: auto; }
   .menu-group + .menu-group { border-top: 1px solid #394147; margin-top: 3px; padding-top: 3px; }
   .menu-label { padding: 3px 8px; color: #a9b3bb; font-size: 11px; letter-spacing: .04em; }
@@ -640,12 +678,17 @@
   .menu-item.active, .menu-item .chk { color: var(--accent); }
   .menu-item .chk, .menu-item .ext { margin-left: auto; }
   .menu-item .ext { color: #b0bac2; }
+  .background-imports .ext { white-space: nowrap; }
+  .background-imports.problems span:first-child { color: #f0b4b4; }
+  /* the eye with its words (owner 12-06: 見つけやすく) — an icon alone was not found */
+  .verify-toggle { width: auto; gap: .3rem; padding: 0 .6rem; }
+  .verify-word { font-size: var(--control-font, .8rem); white-space: nowrap; }
   .fav-star { color: var(--accent); }
   .mobile-only { display: none; }
   .build-info { padding: 3px 8px; font-size: var(--control-font); color: #bfc7cd; line-height: 1.6; font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
   .build-meta { color: #a9b3bb; }
-  @media (max-width: 1050px) { .header-main { gap: var(--control-gap); } }
-  @media (max-width: 850px) {
+  @media (max-width: 65.625em) { .header-main { gap: var(--control-gap); } }
+  @media (max-width: 53.125em) {
     .desk-only { display: none; }
     .mobile-only { display: block; }
     .header-main { gap: var(--control-gap); min-height: var(--control-height); padding: 0 8px; }
@@ -654,7 +697,7 @@
     .icon-btn, .gear-btn { min-height: var(--control-height); min-width: var(--control-height); }
     .menu-item { min-height: var(--control-height); box-sizing: border-box; padding: 0 var(--control-padding-x); border-radius: var(--control-radius); font-size: var(--control-font); }
   }
-  @media (max-width: 600px) {
+  @media (max-width: 37.5em) {
     header { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto auto; column-gap: var(--control-gap); padding-left: max(8px, env(safe-area-inset-left)); padding-right: max(8px, env(safe-area-inset-right)); }
     .header-main, .header-right { display: contents; }
     .logo { grid-column: 1; grid-row: 1; width: var(--control-height); height: var(--control-height); }
@@ -674,13 +717,13 @@
     .header-right > .menu-host { grid-column: 4; grid-row: 1; }
     .total-count { grid-column: 5; grid-row: 2; align-self: center; font-size: var(--control-count-font); }
     .menu { max-height: calc(100dvh - 100px - env(safe-area-inset-top)); }
-    .menu-filter { left: auto; right: 0; max-width: calc(100vw - 110px - env(safe-area-inset-left) - env(safe-area-inset-right)); }
+    .menu-filter { left: auto; right: 0; max-width: calc(100vw - 6.875rem - env(safe-area-inset-left) - env(safe-area-inset-right)); }
   }
 
   .menu-item select { min-width: 0; max-width: 100%; margin-left: auto; padding: 0 var(--control-padding-x); min-height: var(--control-height); box-sizing: border-box; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--input); color: var(--text); font-size: 14px; }
-  @media (max-width: 360px) { .logo-name { display: none; } .primary-nav a { padding: 0 2px; } }
+  @media (max-width: 22.5em) { .logo-name { display: none; } .primary-nav a { padding: 0 2px; } }
 
-  @media (max-width: 600px), (pointer: coarse) {
+  @media (max-width: 37.5em), (pointer: coarse) {
     .primary-nav a, .menu, .menu-item { font-size: var(--control-font); }
     .menu-item select { font-size: 16px; min-height: var(--control-height); box-sizing: border-box; padding: 0 var(--control-padding-x); border-radius: var(--control-radius); }
   }

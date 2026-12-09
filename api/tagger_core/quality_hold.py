@@ -21,8 +21,15 @@ Remove a hold only after a replacement passes a frozen positive/negative test.
 # sample: 3 correct / 4 wrong; wrong predictions include the highest score.
 # Owner approved minora hold; false assertions cost more than abstentions.
 # See docs/notes/minora-quality-incident-20261117.md.
+# 2026-12-02: uniform 30-image samples of current unjudged tags, owner-answered: dark_labia_majora 0/29,
+# no_humans 1/30, foreskin 3/30, smegma 10/30 correct. Owner 「外していい」 (via kuralead): stop machine assertions
+# and remove the machine-added ones (actor policy, no human pin; ~/.local/state/kura/precision-removal-20261202).
+# 2026-12-03: uniform 30-image samples, owner-answered: male_pubic_hair 21/30, chastity_cage 17/30,
+# horse_penis 11/30, phimosis 4/30, dark_labia_minora 3/30 correct (floor 0.85). Owner 「まとめて許可する」
+# (via kuralead): stop and remove the machine-added ones (~/.local/state/kura/precision-removal-20261203).
 MACHINE_QUALITY_HOLDS = frozenset({
-    "smegma", "dark_labia_majora", "dark_penis", "dark_labia_minora",
+    "smegma", "dark_labia_majora", "dark_penis", "dark_labia_minora", "foreskin", "no_humans",
+    "male_pubic_hair", "chastity_cage", "horse_penis", "phimosis",
 })
 
 

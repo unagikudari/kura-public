@@ -19,10 +19,13 @@ Response: { "id": int, "md5": str, "duplicate": bool }
 """
 
 from __future__ import annotations
+from api.services.image_formats import open_image
 
 import asyncio
 import hashlib
 import io
+import logging
+import time
 import mimetypes
 import os
 import subprocess
@@ -113,7 +116,7 @@ def _dhash_and_bands(data: bytes) -> tuple[bytes, list[int]] | None:
     rows as a safety net, so a stamping failure here is not permanent).
     """
     try:
-        with Image.open(io.BytesIO(data)) as im:
+        with open_image(io.BytesIO(data)) as im:
             g = im.convert("L").resize((9, 8), Image.LANCZOS)
             px = g.tobytes()
     except Exception:
@@ -208,7 +211,7 @@ def _is_dark_jpeg(path: Path, threshold: float = 15.0) -> bool:
     Used to detect blackout / fade-in frames and trigger a later-seek retry.
     """
     try:
-        with Image.open(path) as img:
+        with open_image(path) as img:
             from PIL import ImageStat
             return ImageStat.Stat(img.convert("L")).mean[0] < threshold
     except Exception:
@@ -274,11 +277,11 @@ def _render_thumbnail(src: Path, dest: Path, mime: str) -> None:
         generated = stem.with_suffix(".jpg")
         if generated != dest:
             generated.replace(dest)
-        with Image.open(dest) as img:
+        with open_image(dest) as img:
             img.thumbnail(THUMBNAIL_SIZE)
             img.convert("RGB").save(dest,"JPEG")
     else:
-        with Image.open(src) as img:
+        with open_image(src) as img:
             # thumbnail can request JPEG decoder downsampling before full load.
             img.thumbnail(THUMBNAIL_SIZE)
             img.convert("RGB").save(dest,"JPEG")
@@ -522,7 +525,8 @@ def _is_sha256_conflict(exc: IntegrityError) -> bool:
             and bool(constraint) and "sha256" in constraint)
 
 
-async def _synchronous_materialize(db: AsyncSession, post: Post, data: bytes, thumb_dest: Path) -> bool:
+async def _synchronous_materialize(db: AsyncSession, post: Post, data: bytes, thumb_dest: Path,
+                                   rendition: dict | None = None) -> bool:
     """Run the Pass-2 equivalent (fingerprint already done by the caller;
     this does cull-materialize: WebP transcode + sha256 + status='ok')
     INLINE, mutating `post` in place. Returns True iff `post.status` is now
@@ -533,10 +537,15 @@ async def _synchronous_materialize(db: AsyncSession, post: Post, data: bytes, th
     task 3faa322a, superseding 5d2b6360): POST /api/upload must not return
     2xx while the post is still invisible to GET /api/posts. The caller
     downgrades the HTTP response to 202 when this returns False — see
-    upload_post()."""
+    upload_post().
+
+    `rendition` is the transcode `prepare_media` already ran before the
+    request took a DB connection; without it the transcode runs here."""
     loop = asyncio.get_event_loop()
     try:
-        if post.type == Post.TYPE_ANIMATION:
+        if rendition is not None:
+            res = rendition
+        elif post.type == Post.TYPE_ANIMATION:
             # 2026-07-21 fix: was routed through materialize_image_bytes,
             # which silently collapses every GIF/animated-WebP upload to its
             # first frame (Pillow's plain .save() only ever writes the
@@ -625,6 +634,106 @@ async def _find_upload_duplicate(db: AsyncSession, md5: str, sha256: bytes) -> P
     return None
 
 
+log = logging.getLogger("kura.upload")
+
+# An upload slower than this is logged with where its time went. Uploads are
+# exempt from the 40/200 ms budget, but they must not take other requests down
+# with them: the slow part is CPU work, which runs without a DB connection.
+UPLOAD_SLOW_S = float(os.environ.get("KURA_UPLOAD_SLOW_S", "20"))
+# The write transaction's own ceiling. It only inserts rows and writes the
+# original to disk, so a holder idle this long is stuck; PostgreSQL ends it and
+# the connection goes back to the pool instead of starving every other request.
+UPLOAD_TX_IDLE_LIMIT = os.environ.get("KURA_UPLOAD_TX_IDLE_LIMIT", "30s")
+UPLOAD_LOCK_LIMIT = os.environ.get("KURA_UPLOAD_LOCK_LIMIT", "30s")
+
+
+@dataclass
+class UploadMedia:
+    """What decoding the original says about it; computed without a DB connection."""
+    mime: str
+    post_type: str
+    width: int | None = None
+    height: int | None = None
+    perceptual_hash: bytes | None = None
+    perceptual_hash_bands: list[int] | None = None
+    # The display rendition (materialize_*_bytes result) for images/animations.
+    rendition: dict | None = None
+
+
+def _media_of(data, filename: str | None) -> UploadMedia:
+    """Decode, fingerprint and transcode one original. Blocking: run in a thread."""
+    mime = _detect_mime(data, filename or "")
+    media = UploadMedia(mime=mime, post_type=_post_type(mime))
+    if media.post_type not in (Post.TYPE_IMAGE, Post.TYPE_ANIMATION):
+        return media
+    try:
+        with open_image(io.BytesIO(data)) as img:
+            media.width, media.height = img.size
+    except Exception:
+        pass
+    # Stamp perceptual_hash SYNCHRONOUSLY at upload time (archive
+    # provenance / near-dup plan rev5 Phase 1) — dedup-scan
+    # (POST /api/pools/{id}/dedup-scan) reads it, and only relying on the
+    # periodic scripts/backfill_fingerprints.py sweep would leave a
+    # freshly-imported pool's own-pool near-dups invisible for up to a
+    # sweep cycle. video/pdf are NOT hashed here (never PIL-decodable;
+    # matches backfill_fingerprints.py's NEEDS_FP image/animation-only
+    # predicate, so that sweep and this stamp never race the same row).
+    fp = _dhash_and_bands(data)
+    if fp is not None:
+        media.perceptual_hash, media.perceptual_hash_bands = fp
+    try:
+        media.rendition = (materialize_animation_bytes(data)
+                           if media.post_type == Post.TYPE_ANIMATION
+                           else materialize_image_bytes(data))
+    except Exception:
+        media.rendition = None   # _synchronous_materialize retries, then the backstop
+    return media
+
+
+@dataclass
+class Prepared:
+    """An upload's CPU half: identity, and the decoded media when the original is new."""
+    md5: str
+    sha1: str
+    sha256: bytes
+    media: UploadMedia | None
+    seconds: float = 0.0
+
+
+async def _stored_already(db: AsyncSession, sha256: bytes) -> bool:
+    return (await db.execute(sa.text("SELECT 1 FROM post WHERE sha256 = :s LIMIT 1"),
+                             {"s": sha256})).first() is not None
+
+
+async def prepare(db: AsyncSession, data, filename: str | None) -> Prepared:
+    """Hash, decode and transcode the original while the request holds no DB connection.
+
+    2026-11-29: /api/acquisition/upload ran over 60 s, ten at a time, and every
+    one held a pool connection for all of it — the auth lookup opens the
+    session's transaction, and hashing, decoding and the WebP transcode ran
+    inside it. The pool emptied and unrelated requests failed (26 500s at
+    19:14). The reads done so far (auth, the caller's lookups) are committed
+    here so the connection goes back before the CPU work; the write
+    transaction afterwards only inserts rows.
+
+    The duplicate check here is a hint, not the decision: a known original
+    skips the transcode (most re-ingested pages are stored already), and
+    `ingest` decides under its advisory lock as before.
+    """
+    if not data:
+        raise empty_upload()
+    if not any(data[:16]):
+        raise zero_byte_content(len(data))
+    started = time.monotonic()
+    from api.services.upload_input import content_identity
+    md5, sha1, sha256 = await asyncio.to_thread(content_identity, data)
+    known = await _stored_already(db, sha256)
+    await db.commit()   # hand the connection back: nothing below touches the DB
+    media = None if known else await asyncio.to_thread(_media_of, data, filename)
+    return Prepared(md5, sha1, sha256, media, time.monotonic() - started)
+
+
 @dataclass
 class Ingested:
     """What `ingest` stored, before anyone commits."""
@@ -641,6 +750,7 @@ async def _finish_duplicate_upload(
     db: AsyncSession, existing: Post, data: bytes, md5: str, sha256: bytes, *,
     tags: str, source: str, pool: str, pool_src: str | None,
     collection_url: str, filename: str | None, artist_tags: str,
+    rendition: dict | None = None,
 ) -> Ingested:
     # Original identity has been verified before any metadata changes.
     # 重複: tags/pool だけ更新して返す. Tags are applied here too, so a re-upload
@@ -712,7 +822,8 @@ async def _finish_duplicate_upload(
     if existing.status == "pending":
         existing_thumb_names = files.names("thumbnail", existing.post_id)
         existing_thumb = existing_thumb_names[0]
-        dup_materialized = await _synchronous_materialize(db, existing, data, existing_thumb)
+        dup_materialized = await _synchronous_materialize(db, existing, data, existing_thumb,
+                                                          rendition)
         if dup_materialized and existing_thumb.is_file():
             for other in existing_thumb_names[1:]:   # kura#61
                 files.link_secondary(existing_thumb, other)
@@ -731,6 +842,7 @@ async def ingest(
     collection_url: str = "",
     artist_tags: str = "",
     existing_only: bool = False,
+    prepared: Prepared | None = None,
 ) -> Ingested | None:
     """Store one original — a new post, or the existing post it duplicates — and never commit.
 
@@ -739,6 +851,8 @@ async def ingest(
     in sync). `pool` / `pool_source_url` name a secondary pool. `artist_tags` names
     which of `tags` are artists. With `existing_only`, a non-duplicate is not
     inserted and the result is None (the retry after losing an insert race).
+    `prepared` is `prepare`'s result; without it the CPU work runs here, inside
+    the transaction.
     """
     if safety not in ("safe", "sketchy", "unsafe"):
         safety = "unsafe"
@@ -750,46 +864,36 @@ async def ingest(
     pool_src = pool_source_url.strip() or None
     collection_url = collection_url.strip() or ""
 
-    # Videos can be 2GiB: keep every full-buffer hash off the request loop.
-    from api.services.upload_input import content_identity
-    md5, sha1, sha256 = await asyncio.to_thread(content_identity, data)
+    if prepared is not None:
+        md5, sha1, sha256 = prepared.md5, prepared.sha1, prepared.sha256
+    else:
+        # Videos can be 2GiB: keep every full-buffer hash off the request loop.
+        from api.services.upload_input import content_identity
+        md5, sha1, sha256 = await asyncio.to_thread(content_identity, data)
+    # The write transaction's ceiling (see UPLOAD_TX_IDLE_LIMIT).
+    await db.execute(sa.text("SELECT set_config('idle_in_transaction_session_timeout', :i, true),"
+                             " set_config('lock_timeout', :l, true)"),
+                     {"i": UPLOAD_TX_IDLE_LIMIT, "l": UPLOAD_LOCK_LIMIT})
+    media = prepared.media if prepared is not None else None
     existing = await _find_upload_duplicate(db, md5, sha256)
     if existing:
         return await _finish_duplicate_upload(
             db, existing, data, md5, sha256, tags=tags, source=source, pool=pool,
             pool_src=pool_src, collection_url=collection_url, filename=filename,
-            artist_tags=artist_tags)
+            artist_tags=artist_tags, rendition=media.rendition if media else None)
     if existing_only:
         return None
 
-    # MIME 検出
-    mime = _detect_mime(data, filename or "")
+    if media is None:
+        # Known when prepared, so not transcoded then — but gone by the lock (or
+        # no `prepare` at all): decode now.
+        media = await asyncio.to_thread(_media_of, data, filename)
+    mime = media.mime
     ext = MIME_EXT.get(mime, "dat")
-    post_type = _post_type(mime)
-
-    # 画像サイズ (PDF / video は計算しない)
-    width = height = None
-    perceptual_hash = None
-    perceptual_hash_bands = None
-    if post_type in (Post.TYPE_IMAGE, Post.TYPE_ANIMATION):
-        try:
-            def _get_image_size(d: bytes) -> tuple[int, int]:
-                with Image.open(io.BytesIO(d)) as img:
-                    return img.size
-            width, height = await asyncio.get_event_loop().run_in_executor(None, _get_image_size, data)
-        except Exception:
-            pass
-        # Stamp perceptual_hash SYNCHRONOUSLY at upload time (archive
-        # provenance / near-dup plan rev5 Phase 1) — dedup-scan
-        # (POST /api/pools/{id}/dedup-scan) reads it, and only relying on the
-        # periodic scripts/backfill_fingerprints.py sweep would leave a
-        # freshly-imported pool's own-pool near-dups invisible for up to a
-        # sweep cycle. video/pdf are NOT hashed here (never PIL-decodable;
-        # matches backfill_fingerprints.py's NEEDS_FP image/animation-only
-        # predicate, so that sweep and this stamp never race the same row).
-        fp = await asyncio.get_event_loop().run_in_executor(None, _dhash_and_bands, data)
-        if fp is not None:
-            perceptual_hash, perceptual_hash_bands = fp
+    post_type = media.post_type
+    width, height = media.width, media.height
+    perceptual_hash = media.perceptual_hash
+    perceptual_hash_bands = media.perceptual_hash_bands
 
     # Resolve primary pool from collection_url (Phase A invariant). The DB
     # trigger inserts the pool_post row automatically when primary_pool_id
@@ -848,7 +952,7 @@ async def ingest(
         for other in thumb_names[1:]:
             await asyncio.get_event_loop().run_in_executor(None, files.link_secondary, thumb_dest, other)
 
-    # 動画は upload 時点では canvas dims がない (PIL.Image.open(bytes) は
+    # 動画は upload 時点では canvas dims がない (PIL.open_image(bytes) は
     # 動画を読めない)。 file 保存後に ffprobe して埋める。
     if post_type == Post.TYPE_VIDEO:
         vw, vh = await asyncio.get_event_loop().run_in_executor(None, _probe_video_dimensions, dest)
@@ -880,7 +984,8 @@ async def ingest(
     # stays 'pending' — the periodic backstop cull retries it — and the
     # response degrades to 202 so callers can distinguish instead of getting
     # a silently-lying 200.
-    materialized = await _synchronous_materialize(db, post, data, thumb_dest)
+    materialized = await _synchronous_materialize(db, post, data, thumb_dest,
+                                                  media.rendition)
     # Preserve verified source identity even when conversion must be retried.
     post.sha256 = sha256
     return Ingested(post, md5, sha256, False, materialized, (dest, thumb_dest))
@@ -891,8 +996,25 @@ async def store(db: AsyncSession, data, *, record=None, **fields) -> Ingested:
 
     `record` is how a caller adds its own facts about the upload (an extension's
     receipt) so that they commit, or fail, together with the post.
+
+    `store` owns the session's transaction from here: what the caller did before
+    must be reads (auth, lookups), and `prepare` commits them so the CPU work
+    runs without a DB connection.
     """
-    result = await ingest(db, data, **fields)
+    prepared = await prepare(db, data, fields.get("filename"))
+    tx_started = time.monotonic()
+    try:
+        return await _store(db, data, prepared, record=record, **fields)
+    finally:
+        held = time.monotonic() - tx_started
+        if prepared.seconds + held > UPLOAD_SLOW_S:
+            log.warning("slow upload: %.1fs (prepare %.1fs without a connection, "
+                        "transaction %.1fs) %s bytes=%d", prepared.seconds + held,
+                        prepared.seconds, held, fields.get("filename") or "-", len(data))
+
+
+async def _store(db: AsyncSession, data, prepared: Prepared, *, record=None, **fields) -> Ingested:
+    result = await ingest(db, data, prepared=prepared, **fields)
     try:
         if record is not None:
             await record(db, result)
@@ -914,7 +1036,7 @@ async def store(db: AsyncSession, data, *, record=None, **fields) -> Ingested:
         if not _is_sha256_conflict(exc):
             raise
         await db.rollback()
-        winner = await ingest(db, data, existing_only=True, **fields)
+        winner = await ingest(db, data, existing_only=True, prepared=prepared, **fields)
         if winner is None:
             # The conflicting row is gone again (deleted between the failed
             # commit and this read). Say so instead of inventing an id.
@@ -934,18 +1056,25 @@ def _discard(paths) -> None:
             pass
 
 
-def upload_response(result: Ingested):
+def upload_response(result: Ingested, **extra):
     body = {"id": result.post.post_id, "md5": result.md5,
-            "duplicate": result.duplicate, "status": result.post.status}
+            "duplicate": result.duplicate, "status": result.post.status, **extra}
     if result.materialized:
         return body
     return JSONResponse(status_code=202, content=body)
 
 
-async def receive(file: UploadFile, handle):
-    """Run `handle(data)` over the upload's bytes, to completion even if the client leaves."""
+async def receive(file: UploadFile, handle, db: AsyncSession | None = None):
+    """Run `handle(data)` over the upload's bytes, to completion even if the client leaves.
+
+    With `db`, the reads its request made so far (the auth lookup opens the
+    transaction) are committed first, so waiting for a decoder slot holds no
+    DB connection.
+    """
     from api.services.upload_input import mapped_upload
     from api.services.owned_work import await_owned
+    if isinstance(db, AsyncSession):
+        await db.commit()
     async with mapped_upload(file) as data:
         return await await_owned(asyncio.create_task(handle(data)))
 
@@ -954,7 +1083,7 @@ async def receive(file: UploadFile, handle):
 # read: a caller still sending fields this route used to record (an extension's
 # own protocol) fails loudly instead of losing them.
 UPLOAD_FIELDS = frozenset({"file", "tags", "source", "safety", "pool", "pool_source_url",
-                           "collection_url", "artist_tags"})
+                           "collection_url", "artist_tags", "generation"})
 
 
 @router.post("/upload")
@@ -969,6 +1098,9 @@ async def upload_post(
     # artist-category propagation plan Phase 1: 呼び出し側が知っている
     # 「作家名タグ」の宣言 (空白区切り)。tags と同じ正規化で照合される。
     artist_tags: str = Form(""),
+    # #298: how a self-made image was made (docs/notes/upload-generation.md) — one JSON object, checked before the
+    # file is read and written to post_generation in the post's transaction
+    generation: str = Form(""),
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
     request: Request = None,
@@ -977,10 +1109,12 @@ async def upload_post(
         unknown = sorted(set((await request.form()).keys()) - UPLOAD_FIELDS)
         if unknown:
             raise unknown_upload_fields(unknown, sorted(UPLOAD_FIELDS))
+    from api.services import post_generation
+    record = post_generation.parse(generation if isinstance(generation, str) else None)   # a direct call leaves the Form default
     return await receive(file, lambda data: _upload_post(
         file=file, data=data, tags=tags, source=source, safety=safety,
         pool=pool, pool_source_url=pool_source_url, collection_url=collection_url,
-        artist_tags=artist_tags, db=db, user=user))
+        artist_tags=artist_tags, generation=record, db=db, user=user), db=db)
 
 
 async def _upload_post(
@@ -993,15 +1127,23 @@ async def _upload_post(
     pool_source_url: str = "",
     collection_url: str = "",
     artist_tags: str = "",
+    generation: dict | None = None,
     db: AsyncSession = None,
     user: User = None,
 ):
     """ファイルをアップロードして kura DB + /data/posts/ に保存する。"""
+    written: dict = {}
+    record = None
+    if generation is not None:
+        from api.services import post_generation
+
+        async def record(db, result):
+            written["generation"] = await post_generation.write(db, result.post.post_id, generation)
     result = await store(
         db, data, filename=file.filename, tags=tags, source=source, safety=safety,
         pool=pool, pool_source_url=pool_source_url, collection_url=collection_url,
-        artist_tags=artist_tags)
-    return upload_response(result)
+        artist_tags=artist_tags, record=record)
+    return upload_response(result, **written)
 
 
 def _artist_name_set(artist_tags: str) -> frozenset[str]:
@@ -1040,7 +1182,8 @@ async def _apply_tags(db: AsyncSession, post: Post, tags_str: str,
             seen_this_call.add(tag.tag_id)
             existing = existing_by_id.get(tag.tag_id)
             if existing is None:
-                db.add(PostTag(post_id=post.post_id, tag_id=tag.tag_id, locked=True))
+                db.add(PostTag(post_id=post.post_id, tag_id=tag.tag_id, locked=True,
+                               origin="source_author", origin_unit="work"))   # the uploader's / source's own tags
             elif not existing.locked:
                 # 再 upload で既存タグが unlocked のままなら昇格 (upload 起源と再確認)
                 existing.locked = True

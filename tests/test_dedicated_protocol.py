@@ -83,13 +83,14 @@ def test_calibration_and_final_fit_never_see_heldout(monkeypatch):
 
     monkeypatch.setattr(arms, "grouped_oof", oof)
     monkeypatch.setattr(arms, "fit_deployable", fit)
-    _, threshold, _ = d.fit_candidate(lambda i: i, labels, {i: i for i in labels},
-               {"train": [1, 2], "heldout": [3, 4]}, tag="fixture", seed=1)
+    _, threshold, _, operating = d.fit_candidate(lambda i: i, labels, {i: i for i in labels},
+               {"train": [1, 2], "heldout": [3, 4]}, tag="fixture", seed=1, pi=0.5, floor=0.85)
+    assert operating["met"]
     assert calls == [("calibrate", {1, 2}), ("fit", {1, 2})]
     assert 0.2 < threshold <= 0.8
     with pytest.raises(d.ProtocolError, match="group overlap"):
         d.fit_candidate(lambda i: i, labels, {1: 9, 2: 2, 3: 9, 4: 4},
-                        {"train": [1, 2], "heldout": [3, 4]}, tag="fixture", seed=1)
+                        {"train": [1, 2], "heldout": [3, 4]}, tag="fixture", seed=1, pi=0.5, floor=0.85)
 
 
 def test_incomplete_oof_blocks_final_fit(monkeypatch):
@@ -97,7 +98,7 @@ def test_incomplete_oof_blocks_final_fit(monkeypatch):
     monkeypatch.setattr(arms, "fit_deployable", lambda *a, **kw: pytest.fail("must not fit"))
     with pytest.raises(d.ProtocolError, match="incomplete training OOF"):
         d.fit_candidate(lambda i: i, {1: 1, 2: 0}, {1: 1, 2: 2},
-                        {"train": [1, 2], "heldout": []}, tag="fixture", seed=1)
+                        {"train": [1, 2], "heldout": []}, tag="fixture", seed=1, pi=0.5, floor=0.85)
 
 
 def test_changed_or_missing_media_aborts_before_feature_extraction(monkeypatch, tmp_path):
@@ -523,3 +524,21 @@ def test_catalog_sample_reconstructs_frozen_exclusions(monkeypatch):
     doc["catalog_sample"]["excluded_ids"] = [1]
     with pytest.raises(d.ProtocolError, match="catalog sample exclusion inventory mismatch"):
         d.independent_production_frame(doc)
+
+
+def test_an_unreachable_negative_target_is_lowered_to_whole_groups_not_below_the_floor():
+    """2026-11-28 golden_shower: best whole-group split +58/-39 against a negative target of 58 held forever although
+    39 is far above the held-out floor of 20. The negative target steps down; the floor still holds."""
+    labels, groups = {}, {}
+    for g in range(20):                      # 20 works with 5 positives each
+        for k in range(5):
+            labels[g * 100 + k] = 1; groups[g * 100 + k] = g
+    for g, size in ((50, 40), (51, 40), (52, 40), (53, 3), (54, 3), (55, 3), (56, 3)):   # negatives clumped
+        for k in range(size):
+            labels[g * 100 + k] = 0; groups[g * 100 + k] = g
+    floor = {"min_held_out_samples": 5, "min_val_pos_support": 5, "min_gt_positive": 5, "min_gt_negative": 5}
+    split = d.whole_split(labels, groups, positive=20, negative=60, seed=1, tolerance=0.1, floor=floor)
+    assert 5 <= split["heldout_negative"] < 60 and split["heldout_positive"] == 20
+    with pytest.raises(d.ProtocolError):
+        d.whole_split(labels, groups, positive=20, negative=60, seed=1, tolerance=0.1,
+                      floor={**floor, "min_held_out_samples": 100})

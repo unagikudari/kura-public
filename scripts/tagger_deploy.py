@@ -32,13 +32,16 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from api.node_declaration import path as declaration_path  # noqa: E402  (the delivered copy, #192)
 
 REPO = Path(__file__).resolve().parents[1]
-DECLARATION = REPO / "tagger" / "deploy" / "nodes.json"
+DECLARATION = declaration_path()
 UNIT = ".config/systemd/user/kura-tagger@.service"
 #: Present from the first write until reload and restart have both succeeded. Without it
 #: a failed daemon-reload or restart could never be retried: the files on disk already
@@ -119,10 +122,192 @@ def render(decl: dict, host: str) -> dict[str, str]:
         if profile not in node["profiles"]:
             raise ValueError(f"{host}: instance {profile!r} is not one of its profiles")
         body = HEADER.format(node=host) + _notes(inst.get("notes", [])) + "[Service]\n"
+        if inst.get("venv"):
+            # This instance runs its own venv (primary's wd14 on the iGPU, 2026-11-29): replace the
+            # template's ExecStart, which names the node's venv.
+            line = next(l for l in template.splitlines() if l.startswith("ExecStart="))
+            body += "ExecStart=\n" + line.replace("__VENV__", inst["venv"]) + "\n"
         body += "".join(f"{k}={v}\n" for k, v in inst.get("service", {}).items())
         body += "".join(f"Environment={k}={v}\n" for k, v in _resolve(decl, inst.get("env", {})).items())
         files[f".config/systemd/user/kura-tagger@{profile}.service.d/50-deploy.conf"] = body
+    if node.get("thermal_guard"):
+        files[GUARD_UNIT] = _guard_unit(node, host)
+    for name, unit in sorted((node.get("units") or {}).items()):
+        files[_node_unit_path(name)] = _node_unit(node, host, name, unit)
+    for name in node.get("running_units", []):
+        # #566 (the lead 12-07): a long-running service the tick keeps enabled; it must be one of this node's
+        # repo_units and present in this checkout — a name that names nothing fails here, not silently later
+        if name not in node.get("repo_units", []) or not name.endswith(".service") or "/" in name:
+            raise ValueError(f"{host}: running_units {name!r} must be a .service listed in repo_units")
+        if _repo_unit(name) is None:
+            raise ValueError(f"{host}: running_units {name!r}: no {REPO_UNIT_DIR}/{name} in this checkout")
+    for name in node.get("repo_units", []):
+        rel = _repo_unit_path(name)   # validates the name first
+        body = _repo_unit(name)
+        if body is not None:   # an extension's unit exists only where the extension is composed
+            files[rel] = body
+    files.update(_machine_files(decl, node, host))
+    bounds = node.get("venv_bounds") or {}
+    if bounds:
+        venv = Path(node["venv"]).relative_to(node["home"])
+        files[str(venv / BOUNDS_FILE)] = HEADER.format(node=host) + "".join(
+            f"{name}{spec}\n" for name, spec in sorted(bounds.items()))
+        files[str(venv / "pip.conf")] = (HEADER.format(node=host) + "[global]\n"
+                                         f"constraint = {node['venv']}/{BOUNDS_FILE}\n")
     return files
+
+
+#: The venv's own constraints: versions past which this node loses its GPU (research note
+#: 2026-11-29: onnxruntime 1.23 removed the ROCm EP; CUDA 13 dropped Pascal). pip reads the
+#: venv's pip.conf; uv does not, so `check_bounds` measures the installed versions every tick.
+BOUNDS_FILE = "kura-constraints.txt"
+
+
+def check_bounds(node: dict, *, run=subprocess.run) -> list[str]:
+    """Installed versions in the node's venv that break its declared venv_bounds (empty: none)."""
+    bounds = node.get("venv_bounds") or {}
+    if not bounds:
+        return []
+    code = ("import importlib.metadata as m, json, sys\n"
+            "from packaging.specifiers import SpecifierSet\n"
+            "out=[]\n"
+            "for name, spec in json.loads(sys.argv[1]).items():\n"
+            "    try: v=m.version(name)\n"
+            "    except m.PackageNotFoundError: out.append(f'{name}: not installed (wants {spec})'); continue\n"
+            "    if v not in SpecifierSet(spec, prereleases=True): out.append(f'{name} {v} is outside {spec}')\n"
+            "print(json.dumps(out))\n")
+    result = run([f"{node['venv']}/bin/python", "-c", code, json.dumps(bounds)],
+                 capture_output=True, text=True, timeout=60)
+    if result.returncode != 0:
+        return [f"venv bounds could not be checked: {(result.stderr or '').strip()[-200:]}"]
+    return json.loads(result.stdout)
+
+
+#: #579 (the lead 12-07): the canonical node's own machine callers (its tagger workers, the acquisition workers) called the
+#: API on 127.0.0.1:8001 directly, so the web's split of callers (a person's screen on the API's workers, every machine
+#: on workers of their own) never saw them. A unit named in the node's "machine_callers" reads the canonical origin
+#: instead, the way every other node does: the web then routes it, falls back when the machine workers are down, and
+#: says so. One file holds the origin; each named unit gets a drop-in that loads it (systemd reads it into the
+#: environment) and names it in KURA_MACHINE_ENV, for a unit whose start command sources an env file of its own after
+#: systemd's (the acquisition workers): that command loads $KURA_MACHINE_ENV again last. A unit not named is not touched.
+MACHINE_ENV = ".config/kura/machine-origin.env"
+MACHINE_URL_ENVS = ("KURA_URL", "KURA_API_BASE")   # worker scripts read KURA_URL / KURA_API_BASE
+_MACHINE_CALLER = re.compile(r"[A-Za-z0-9_.-]+@?\.service")
+
+
+def _machine_dropin_path(name: str) -> str:
+    if not _MACHINE_CALLER.fullmatch(name):
+        raise ValueError(f"machine_callers: bad unit name {name!r} (a .service or a template's @.service)")
+    return f".config/systemd/user/{name}.d/60-machine-origin.conf"
+
+
+def _machine_files(decl: dict, node: dict, host: str) -> dict[str, str]:
+    callers = node.get("machine_callers", [])
+    if not callers:
+        return {}
+    origin = str(decl.get("canonical", {}).get("origin") or "")
+    if not origin.startswith(("https://", "http://")):
+        raise ValueError(f"{host}: machine_callers needs canonical.origin (an http(s) URL)")
+    files = {MACHINE_ENV: HEADER.format(node=host) + "".join(f"{k}={origin.rstrip('/')}\n" for k in MACHINE_URL_ENVS)}
+    for name in callers:
+        files[_machine_dropin_path(name)] = (HEADER.format(node=host) + "[Service]\n"
+                                             f"EnvironmentFile=%h/{MACHINE_ENV}\n"
+                                             f"Environment=KURA_MACHINE_ENV=%h/{MACHINE_ENV}\n")
+    return files
+
+
+GUARD_UNIT = ".config/systemd/user/kura-thermal-guard.service"
+
+
+#: owner 2026-12-05 「一貫した仕組みであるべき」: a node's helper daemons are scripts in this repo, declared per node in
+#: nodes.json "units" ({name: {description, exec (repo-relative), args?, notes?, service?}}) and rendered here like the
+#: thermal guard — nothing in ~/.local/bin, no hand-written units. A changed unit is enabled and restarted.
+def _node_unit_path(name: str) -> str:
+    if not name or "/" in name or name.endswith(".service") or name.startswith("kura-tagger@"):
+        raise ValueError(f"units: bad unit name {name!r}")
+    return f".config/systemd/user/{name}.service"
+
+
+def _node_unit(node: dict, host: str, name: str, unit: dict) -> str:
+    for key in ("description", "exec"):
+        if not unit.get(key):
+            raise ValueError(f"{host}: units.{name}.{key} is required")
+    if unit["exec"].startswith("/") or ".." in Path(unit["exec"]).parts:
+        raise ValueError(f"{host}: units.{name}.exec must be a path inside the repo")
+    args = "".join(" " + a for a in unit.get("args", []))
+    service = {"Restart": "always", "RestartSec": "5", **unit.get("service", {})}
+    return (HEADER.format(node=host) + _notes(unit.get("notes", [])) + "[Unit]\n"
+            f"Description={unit['description']}\n\n[Service]\n"
+            f"ExecStart={node['checkout']}/{unit['exec']}{args}\n"
+            + "".join(f"{k}={v}\n" for k, v in service.items())
+            + "\n[Install]\nWantedBy=default.target\n")
+
+
+#: kuralead 2026-12-05: unit files the repo already holds (systemd/user/, the core's and the composed extensions')
+#: were copied onto the node by hand. nodes.json "repo_units" names them; they are installed verbatim from this
+#: checkout. A change is daemon-reloaded and its timer try-restarted; a service is never restarted from here (kura-api
+#: reloads only through kura_api_reload.py, and the code-change restarts stay kura_checkout_pull.sh's).
+REPO_UNIT_DIR = "systemd/user"
+REPO_UNIT_SUFFIXES = (".service", ".timer", ".path", ".socket")
+
+
+#: A drop-in of a unit (kura-cc-web 2026-12-05: a coordinator drop-in (an ingest conf on the canonical node) is named as
+#: "<unit>.d/<name>.conf"; one level, nothing else may contain a slash.
+_REPO_DROPIN = re.compile(r"[A-Za-z0-9@_.-]+\.(service|timer)\.d/[A-Za-z0-9_.-]+\.conf")
+
+
+def _repo_unit_path(name: str) -> str:
+    plain = "/" not in name and name.endswith(REPO_UNIT_SUFFIXES)
+    if not (plain or _REPO_DROPIN.fullmatch(name)) or name.startswith("kura-tagger@") or ".." in name.split("/"):
+        raise ValueError(f"repo_units: bad unit name {name!r}")
+    return f".config/systemd/user/{name}"
+
+
+def _repo_unit(name: str) -> str | None:
+    """The unit file as this checkout holds it, or None when it is not here (an extension not composed here)."""
+    path = REPO / REPO_UNIT_DIR / name
+    return path.read_text(encoding="utf-8") if path.is_file() else None
+
+
+def _aux_units(node: dict) -> set[str]:
+    """Rendered files that are not tagger workers: changing them restarts only themselves."""
+    return ({GUARD_UNIT} | {_node_unit_path(n) for n in (node.get("units") or {})}
+            | {_repo_unit_path(n) for n in node.get("repo_units", [])}
+            # a machine caller's drop-in restarts nothing here; the tagger's (and the origin file) restart its workers
+            | {_machine_dropin_path(n) for n in node.get("machine_callers", []) if not n.startswith("kura-tagger@")}
+            | (set() if any(n.startswith("kura-tagger@") for n in node.get("machine_callers", [])) else {MACHINE_ENV}))
+GUARD_TEMPLATE = """[Unit]
+Description=Kura thermal guard: pause tagger work at {pause_c} C, resume at {resume_c} C (scripts/thermal_guard.py)
+
+[Service]
+ExecStart=/usr/bin/python3 {checkout}/scripts/thermal_guard.py {args}
+Restart=always
+RestartSec=10
+Nice=-1
+
+[Install]
+WantedBy=default.target
+"""
+
+
+def _guard_unit(node: dict, host: str) -> str:
+    """kawalead 2026-11-29: p52 pauses Kura at 90 C (Review's tests stop at 95 C)."""
+    g = node["thermal_guard"]
+    for key in ("sensor", "pause_c", "resume_c"):
+        if key not in g:
+            raise ValueError(f"{host}: thermal_guard.{key} is required")
+    if not g["resume_c"] < g["pause_c"]:
+        raise ValueError(f"{host}: thermal_guard.resume_c must be below pause_c")
+    args = [f"--sensor={g['sensor']}", f"--pause-c={g['pause_c']}", f"--resume-c={g['resume_c']}"]
+    args += [f"--flag={f}" for f in ([g["flag"]] if g.get("flag") else [])]
+    args += [f"--freeze={u}" for u in g.get("freeze", [])]
+    if g.get("immediate_c") is not None:
+        args.append(f"--immediate-c={g['immediate_c']}")
+    if g.get("hold_s") is not None:
+        args.append(f"--hold-s={g['hold_s']}")
+    quoted = " ".join('"' + a.replace('"', '\\"') + '"' if " " in a else a for a in args)
+    return HEADER.format(node=host) + _notes(g.get("notes", [])) + GUARD_TEMPLATE.format(
+        pause_c=g["pause_c"], resume_c=g["resume_c"], checkout=node["checkout"], args=quoted)
 
 
 def this_host() -> str:
@@ -139,6 +324,29 @@ def _drift(decl: dict, host: str, home: Path) -> tuple[dict[str, str], list[str]
 
 def _systemctl(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
+
+
+def _ensure_models(node: dict) -> bool:
+    """The worker loads the cl2 character model offline; fetch it here when the node lacks it.
+
+    Without it a node claims nothing and only logs "character component unavailable"
+    (Steam Deck 2026-12-05: idle 05:18-08:08). Quiet when the files are there.
+    """
+    python = Path(node["venv"]) / "bin" / "python"
+    try:
+        result = subprocess.run([str(python), "-m", "tagger.cl2_chars"], cwd=node["checkout"],
+                                capture_output=True, text=True, timeout=3600)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"tagger-deploy: could not check the cl2 model ({exc}) — retried on the next run", file=sys.stderr)
+        return False
+    if result.returncode != 0:
+        tail = (result.stderr or "").strip().splitlines()[-1:] or ["no output"]
+        print(f"tagger-deploy: the cl2 model is missing and could not be fetched ({tail[0][:200]}) — "
+              "the worker claims nothing until it is there; retried on the next run", file=sys.stderr)
+        return False
+    if result.stdout.strip():
+        print(f"tagger-deploy: {result.stdout.strip()}")
+    return True
 
 
 def _check_roles(host: str, profiles: list[str]) -> None:
@@ -164,17 +372,58 @@ def _check_roles(host: str, profiles: list[str]) -> None:
     try:
         cur = conn.cursor()
         cur.execute("SELECT host, profile FROM tagger_expected_worker")
-        expected = dict(cur.fetchall())
+        expected: dict[str, list[str]] = {}
+        for h, p in cur.fetchall():           # (host, profile) since 0221
+            expected.setdefault(h, []).append(p)
     except Exception:  # noqa: BLE001
         return
     finally:
         conn.close()
     declared = {h: n["profiles"] for h, n in load()["nodes"].items()}
     for h in sorted(set(expected) | set(declared)):
-        if [expected.get(h)] != declared.get(h, [None]):
+        if sorted(expected.get(h, [])) != sorted(declared.get(h, [])):
             print(f"tagger-deploy: role mismatch for {h}: tagger_expected_worker={expected.get(h)!r} "
                   f"nodes.json={declared.get(h)!r} — the DB decides the role; fix nodes.json or the DB",
                   file=sys.stderr)
+
+
+def _run_declared_timers(node: dict, changed) -> bool:
+    """kura-ops 12-05: a declared timer runs. kura-list-budget.timer and kura-comfy-regress-push.timer were written at
+    23:50 but never enabled (try-restart does nothing to a timer that is not active), and the next run saw no change.
+    A changed timer, or one that is not enabled, is enabled and started; a changed one is then try-restarted."""
+    ok = True
+    for name in node.get("repo_units", []):
+        if not name.endswith(".timer") or _repo_unit(name) is None:
+            continue
+        if _repo_unit_path(name) not in changed and _systemctl("is-enabled", "--quiet", name).returncode == 0:
+            continue
+        for verb in (("enable", "--now", name), ("try-restart", name)):
+            result = _systemctl(*verb)
+            if result.returncode != 0:
+                print(f"tagger-deploy: {verb[0]} {name} failed ({(result.stderr or '').strip()})", file=sys.stderr)
+                ok = False
+                break
+        else:
+            print(f"tagger-deploy: {name} enabled and running")
+    return ok
+
+
+def _run_declared_services(node: dict) -> bool:
+    """#566 (the lead 12-07): a service named in running_units is enabled and started once when it is not enabled
+    (kura-thumb.service was written by the tick and never started). Never restarted here — as every other service,
+    a running one keeps its process; only the ones named are touched (16 declared services with [Install] are off on
+    purpose)."""
+    ok = True
+    for name in node.get("running_units", []):
+        if _systemctl("is-enabled", "--quiet", name).returncode == 0:
+            continue
+        result = _systemctl("enable", "--now", name)
+        if result.returncode != 0:
+            print(f"tagger-deploy: enable --now {name} failed ({(result.stderr or '').strip()})", file=sys.stderr)
+            ok = False
+        else:
+            print(f"tagger-deploy: {name} enabled and started")
+    return ok
 
 
 def apply(decl: dict, host: str, home: Path, *, dry_run: bool = False,
@@ -209,11 +458,16 @@ def apply(decl: dict, host: str, home: Path, *, dry_run: bool = False,
             print(f"tagger-deploy: could not disable and stop {unit}: {result.stderr}",
                   file=sys.stderr)
             return 1
+    for problem in check_bounds(node):
+        print(f"tagger-deploy: {host}: venv bound broken — {problem} (tagger/deploy/nodes.json venv_bounds)",
+              file=sys.stderr)
+    models_ok = dry_run or _ensure_models(node)
     changed, absorbed = _drift(decl, host, home)
     pending = home / PENDING
     if not changed and not absorbed and not pending.exists():
         _check_roles(host, node["profiles"])
-        return 0
+        timers_ok = dry_run or (_run_declared_timers(node, []) & _run_declared_services(node))
+        return 0 if models_ok and timers_ok else 1
     if pending.exists():
         print("tagger-deploy: a previous run did not finish reload/restart — retrying")
         running = [u for u in pending.read_text(encoding="utf-8").split() if u.endswith(".service")]
@@ -221,6 +475,8 @@ def apply(decl: dict, host: str, home: Path, *, dry_run: bool = False,
         running = [f"kura-tagger@{p}.service" for p in node["profiles"]
                    if _systemctl("is-active", "--quiet", f"kura-tagger@{p}.service").returncode == 0]
     running = [unit for unit in running if unit not in stopped_units]
+    if not pending.exists() and not absorbed and set(changed) <= _aux_units(node):
+        running = []   # only the guard or a node unit changed: it is restarted below, the workers are not
     for rel in changed:
         print(f"tagger-deploy: {'would write' if dry_run else 'write'} {rel}")
     for rel in absorbed:
@@ -247,6 +503,37 @@ def apply(decl: dict, host: str, home: Path, *, dry_run: bool = False,
               "will retry on the next run", file=sys.stderr)
         return 1
     failed = False
+    if GUARD_UNIT in changed:
+        # The guard runs whenever it is declared: enable it and (re)start it with the new arguments.
+        for verb in (("enable", "kura-thermal-guard.service"), ("restart", "kura-thermal-guard.service")):
+            result = _systemctl(*verb)
+            if result.returncode != 0:
+                print(f"tagger-deploy: {verb[0]} kura-thermal-guard failed ({(result.stderr or '').strip()})",
+                      file=sys.stderr)
+                failed = True
+        if not failed:
+            print("tagger-deploy: (re)started kura-thermal-guard.service")
+    failed = not _run_declared_timers(node, changed) or failed
+    failed = not _run_declared_services(node) or failed
+    for name in node.get("repo_units", []):
+        if name.endswith(".timer"):
+            continue
+        if _repo_unit_path(name) in changed:
+            print(f"tagger-deploy: {name} changed — in effect at its next start (services are not restarted here)")
+    for name in node.get("machine_callers", []):
+        if not name.startswith("kura-tagger@") and _machine_dropin_path(name) in changed:
+            print(f"tagger-deploy: {name} reads the canonical origin from its next start (services are not restarted here)")
+    for name in sorted(node.get("units") or {}):
+        if _node_unit_path(name) not in changed:
+            continue
+        for verb in (("enable", f"{name}.service"), ("restart", f"{name}.service")):
+            result = _systemctl(*verb)
+            if result.returncode != 0:
+                print(f"tagger-deploy: {verb[0]} {name} failed ({(result.stderr or '').strip()})", file=sys.stderr)
+                failed = True
+                break
+        else:
+            print(f"tagger-deploy: (re)started {name}.service")
     # Units that were not running when the change began are left stopped: the new unit
     # applies when they next start. Those that were running are restarted (restart, not
     # try-restart: a retry must also bring back one a failed restart left stopped).
@@ -265,7 +552,7 @@ def apply(decl: dict, host: str, home: Path, *, dry_run: bool = False,
         return 1
     pending.unlink(missing_ok=True)
     _check_roles(host, node["profiles"])
-    return 0
+    return 0 if models_ok else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -281,7 +568,7 @@ def main(argv: list[str] | None = None) -> int:
     if host not in decl["nodes"]:
         if a.command == "apply":
             return 0      # not a tagger node: nothing to deploy here
-        print(f"tagger-deploy: {host} is not declared in {DECLARATION.relative_to(REPO)}", file=sys.stderr)
+        print(f"tagger-deploy: {host} is not declared in {DECLARATION}", file=sys.stderr)
         return 2
     if a.command == "render":
         for rel, body in render(decl, host).items():

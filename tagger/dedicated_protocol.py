@@ -18,11 +18,29 @@ from api.tagger_core.learning_artifacts import (
     SNAPSHOT_SCHEMA as SCHEMA, ProtocolError, digest, read_verified, write_bytes_once, write_once,
 )
 
-POLICY = "all-pools-primary-duplicate-sha256-confirmed-pair+work-edges/v2"
+POLICY = "post-work-group/v5"
+# v5 (#281, docs/notes/post-work.md): the groups are read from post_work.group_id — the connected components of the
+# top-level collections, kept by triggers since 0260 — instead of rebuilding every edge of the library for each job
+# (9.0 s x 24 on 12-05). The snapshot stores them as star edges (post -> its group's least post), so every reader of
+# graph_nodes / graph_edges is unchanged, and records the grouping pass it read and how many posts were still waiting
+# to be regrouped.
+# v4 (kuralead 2026-12-02, option A): a group is a work, not an author. A creator's pool (a user page URL, …,
+# a creator of a subscription source — api.site_rules.scope 'creator', and 'collection' searches) joined every work of one artist into
+# one component: dildo_riding held 179 of 198 negatives in Hiretsu_AI's 16 works, so no whole-group holdout existed
+# and 7 tags stayed held however many labels people gave. Each work's own pool, duplicates, identical bytes, confirmed
+# censor pairs and installed work edges (the files of one acquired item) still join, so near-identical images of one
+# work never straddle train and holdout. The author's share of the measurement is recorded instead (by_author).
+# v3 (2026-11-28): a pool is one work only when it has a source. Collections people and agents put together
+# (`manual:pool/<id>` placeholder identity, api/pool_identity.py: [検証], [LoRA候補], mined/verify lists) are not
+# works; their memberships chained the source pools into one component (fellatio: 917 of 932 labels in one
+# group, so no whole-group holdout existed). Primary-pool and duplicate/pair/item edges are unchanged.
 # The v1 policy (sha256 of its name) grouped one more kind of same-work pair by
 # name; it now comes from tagger/work_edges. A snapshot stores its own edges, so
 # v1 snapshots stay valid.
-_EARLIER_POLICIES = {"cb7a26f0ab04c9eaeda1577db90071dc87faff720f5e4a25dd816f16b364de75"}
+_EARLIER_POLICIES = {"cb7a26f0ab04c9eaeda1577db90071dc87faff720f5e4a25dd816f16b364de75",
+                     "8373ee551aefa47206541a511f6cafe700cdbef21e873596e6ad354e33e52b84",   # v2: every pool
+                     "4d06092a3a50e06f62e71afacdcc3078af31dac2e8842a4c780d73b86552f07b",   # v3: creator pools joined works
+                     "b1c9b1c1684c9a28b256a1111296b9664a30c7ed6c33f10cef63ee04aebfe73e"}  # v4: each job rebuilt the edges
 # Same-work pairs an installed extension knows (e.g. the files of one item it
 # fetched): each tagger/work_edges/*.sql is one SELECT of (post id, post id).
 WORK_EDGES = Path(__file__).with_name("work_edges")
@@ -30,6 +48,82 @@ WORK_EDGES = Path(__file__).with_name("work_edges")
 
 def _known_policy(policy) -> bool:
     return policy == POLICY or hashlib.sha256(str(policy).encode()).hexdigest() in _EARLIER_POLICIES
+
+
+
+AUTHOR_SCOPES = ("creator", "collection")
+
+
+def author_pool_ids(conn) -> list[int]:
+    """Pools that stand for an author or a search, not a work (api.site_rules.scope of the primary URL)."""
+    from api import site_rules
+    from tagger.vnext_arms import q
+    return sorted(pid for pid, url in q(conn, "SELECT pool_id,url FROM pool_url WHERE is_primary")
+                  if site_rules.scope(url) in AUTHOR_SCOPES)
+
+
+AUTHORS_SQL = r"""
+SELECT pp.post_id,
+       coalesce(min(lower(substring(pn.name from '^\[([^]]+)\]')))
+                    FILTER (WHERE u.url ~ %s),
+                'pool:' || min(pp.pool_id) FILTER (WHERE pp.pool_id = ANY(%s)),
+                'pool:' || min(pp.pool_id)) AS author
+FROM pool_post pp JOIN pool_name pn ON pn.pool_id=pp.pool_id
+LEFT JOIN pool_url u ON u.pool_id=pp.pool_id AND u.is_primary
+WHERE pp.post_id = ANY(%s) AND coalesce(u.url, '') !~ '^manual:pool/'   -- a collection is nobody's work
+GROUP BY pp.post_id"""
+
+
+def gt_authors(conn, ids, author_pools) -> dict:
+    """{post id: author} for the frozen GT: a gallery site's leading [artist], else the creator's pool, else the
+    work's own pool; a post in no pool is its own author (absent from the map). Recorded so the measurement shows
+    how much of the holdout one author is (kuralead 2026-12-02)."""
+    from api import site_rules
+    from tagger.vnext_arms import q
+    return {str(pid): a for pid, a in q(conn, AUTHORS_SQL,
+                                       (site_rules.gallery_host_regex(), list(author_pools), sorted(ids)))}
+
+
+def by_author(scores, labels, threshold, authors):
+    """Holdout counts and precision per author, the largest first, and the largest author's share of the holdout."""
+    from collections import defaultdict
+    rows = defaultdict(lambda: {"n": 0, "positive": 0, "tp": 0, "fp": 0})
+    for i, y in labels.items():
+        r = rows[authors.get(str(i), f"post:{i}")]
+        r["n"] += 1; r["positive"] += int(y)
+        if scores[i] >= threshold:
+            r["tp" if y else "fp"] += 1
+    out = sorted(({"author": a, **r, "precision": r["tp"] / (r["tp"] + r["fp"]) if r["tp"] + r["fp"] else None}
+                  for a, r in rows.items()), key=lambda r: (-r["n"], r["author"]))
+    total = sum(r["n"] for r in out)
+    return {"largest_share": out[0]["n"] / total if total else None, "authors": len(out), "top": out[:20]}
+
+
+# The groups as star edges from post_work (0260): a post that joins nothing has no row and stays its own group; both ends
+# must still be posts (post_work has no foreign key — a deleted post waits for the refresh).
+GROUP_EDGES_SQL = """SELECT w.post_id, w.group_id FROM post_work w
+    JOIN post p ON p.id = w.post_id JOIN post g ON g.id = w.group_id
+    WHERE w.group_id <> w.post_id ORDER BY w.post_id"""
+
+
+def grouping_edges_sql(extra_links: str = "", author_pools=()) -> str:
+    """Same-work edges between posts (POLICY v4): work pools, primary pools, duplicates, identical bytes,
+    confirmed censor pairs and installed work edges. Collections without a source, and author pools, are not works."""
+    authors = ",".join(str(int(p)) for p in author_pools) or "-1"   # never NULL: NOT IN (NULL) drops every row
+    return f"""WITH memberships AS (
+              SELECT post_id,pool_id FROM pool_post pp
+              WHERE NOT EXISTS (SELECT 1 FROM pool_url u WHERE u.pool_id=pp.pool_id AND u.is_primary
+                                AND u.url ~ '^manual:pool/')
+                AND pp.pool_id NOT IN ({authors})
+              UNION
+              SELECT id,primary_pool_id FROM post WHERE primary_pool_id IS NOT NULL AND primary_pool_id NOT IN ({authors})),
+            links AS (
+              SELECT post_id a,min(post_id) OVER (PARTITION BY pool_id) b FROM memberships
+              UNION ALL SELECT id,duplicate_of FROM post WHERE duplicate_of IS NOT NULL
+              UNION ALL SELECT id,min(id) OVER (PARTITION BY sha256) FROM post
+                WHERE sha256 IS NOT NULL AND octet_length(sha256)>0
+              UNION ALL SELECT censored_post_id,uncensored_post_id FROM censor_pair WHERE confirmed{extra_links})
+            SELECT DISTINCT least(a,b),greatest(a,b) FROM links WHERE a<>b ORDER BY 1,2"""
 
 
 def work_edge_sql() -> dict[str, str]:
@@ -124,6 +218,25 @@ def fixed_split(labels, groups, *, positive=300, negative=1000, seed=802081,
     return {"train": train, "heldout": held, "heldout_positive": p, "heldout_negative": n}
 
 
+def whole_split(labels, groups, *, positive, negative, seed, tolerance, floor):
+    """fixed_split, lowering an unreachable negative target in steps (never below the held-out support floor).
+
+    The positive target is already fitted to the groups; the negative one was not, so a tag whose negatives sit in a
+    few large works held forever although a smaller whole-group negative sample was well above the floor
+    (2026-11-28 golden_shower: best +58/-39 against a target of -58, floor 20). Deterministic, so a frozen snapshot
+    re-derives the same split."""
+    minimum = math.ceil(float(floor["min_held_out_samples"]))
+    target = negative
+    while True:
+        try:
+            return fixed_split(labels, groups, positive=positive, negative=target, seed=seed, tolerance=tolerance)
+        except ProtocolError as exc:
+            lower = max(minimum, min(target - 1, math.floor(target * .9)))
+            if "infeasible" not in str(exc) or lower >= target:
+                raise
+            target = lower
+
+
 def feasible_holdout(labels, groups, *, positive, negative, seed, tolerance, floor):
     """Reduce an unreachable preferred positive target using label groups only."""
     counts = defaultdict(Counter)
@@ -133,9 +246,9 @@ def feasible_holdout(labels, groups, *, positive, negative, seed, tolerance, flo
                        if count[1] <= positive * (1 + tolerance)
                        and count[0] <= negative * (1 + tolerance))
     selected = max(1, eligible_cap) if eligible_cap < positive * (1 - tolerance) else positive
-    split = fixed_split(labels, groups, positive=selected, negative=negative,
-                        seed=seed, tolerance=tolerance)
-    if selected != positive:
+    split = whole_split(labels, groups, positive=selected, negative=negative,
+                        seed=seed, tolerance=tolerance, floor=floor)
+    if selected != positive or split["heldout_negative"] < negative * (1 - tolerance):
         require_holdout_support(labels, split, floor)
     return selected, split
 
@@ -169,8 +282,8 @@ def calibratable_holdout(labels, groups, *, positive, negative, seed, tolerance,
         if next_target >= target:
             break
         target = next_target
-        candidate = fixed_split(labels, groups, positive=target, negative=negative,
-                                seed=seed, tolerance=tolerance)
+        candidate = whole_split(labels, groups, positive=target, negative=negative,
+                                seed=seed, tolerance=tolerance, floor=floor)
     raise ProtocolError("whole-group holdout leaves a calibration fold without both classes")
 
 
@@ -202,6 +315,7 @@ def prepare(tag, path, *, seed=802081, positive=300, negative=1000,
     from tagger.vnext_arms import connect_primary, q
     from api.tagger_core import training_eligibility as eligibility
     from api.tagger_core.post_exclusion import not_excluded, training_label
+    from api.tagger_core.tag_origin import teaches
     if Path(path).exists():
         raise ProtocolError("snapshot already exists; reuse it or choose a new explicit snapshot path")
     if precision_n < 1:
@@ -214,27 +328,22 @@ def prepare(tag, path, *, seed=802081, positive=300, negative=1000,
         gt = q(conn, "SELECT post_id,verdict,derived_from,source_pool_id,verified_at "
                      "FROM tagger_gt_label g WHERE tag=%s AND " + training_label("g") + " ORDER BY post_id", (tag,))
         training_eligibility = eligibility.load(lambda sql, args: q(conn, sql, args), tag)
-        nodes = [i for (i,) in q(conn, "SELECT id FROM post ORDER BY id")]
+        # a learning job's whole-archive read, named so the slow-query watch counts it as background (#431); the
+        # predicate only gives the statement its own shape (id is the primary key, never null)
+        nodes = [i for (i,) in q(conn, "/* kura:background dedicated_protocol_nodes */ "
+                                       "SELECT id FROM post WHERE id IS NOT NULL ORDER BY id")]
         excluded = {i for (i,) in q(conn, "SELECT p.id FROM post p WHERE NOT (" + not_excluded("p.id") + ")")}
         # Window star edges preserve all memberships, with linear edge count.
-        extra = work_edge_sql()
-        extra_links = "".join(f"\n              UNION ALL SELECT * FROM ({sql}) AS work_edge_{n}"
-                              for n, sql in enumerate(extra.values()))
-        edges = q(conn, f"""WITH memberships AS (
-              SELECT post_id,pool_id FROM pool_post UNION
-              SELECT id,primary_pool_id FROM post WHERE primary_pool_id IS NOT NULL),
-            links AS (
-              SELECT post_id a,min(post_id) OVER (PARTITION BY pool_id) b FROM memberships
-              UNION ALL SELECT id,duplicate_of FROM post WHERE duplicate_of IS NOT NULL
-              UNION ALL SELECT id,min(id) OVER (PARTITION BY sha256) FROM post
-                WHERE sha256 IS NOT NULL AND octet_length(sha256)>0
-              UNION ALL SELECT censored_post_id,uncensored_post_id FROM censor_pair WHERE confirmed{extra_links})
-            SELECT DISTINCT least(a,b),greatest(a,b) FROM links WHERE a<>b ORDER BY 1,2""")
+        authors = author_pool_ids(conn)
+        edges = q(conn, GROUP_EDGES_SQL)
         groups = connected_groups(nodes, edges)
+        grouping_pass = q(conn, "SELECT completed_at, works, groups, drift FROM work_pass ORDER BY id DESC LIMIT 1")
+        grouping_dirty = q(conn, "SELECT count(*) FROM post_work_dirty")[0][0]
         corpus = [i for (i,) in q(conn, "SELECT DISTINCT pt.post_id FROM post_tag pt "
                     "JOIN tag_name tn ON tn.tag_id=pt.tag_id WHERE tn.ord=0 AND tn.name=%s "
-                    "AND " + not_excluded("pt.post_id") + " ORDER BY pt.post_id", (tag,))]
+                    "AND " + teaches("pt") + " AND " + not_excluded("pt.post_id") + " ORDER BY pt.post_id", (tag,))]
         gt_ids = {row[0] for row in gt}
+        authors_of_gt = gt_authors(conn, gt_ids, authors)
         # Missing GT posts are explicitly accounted, never vanish in an inner join.
         for i in gt_ids:
             groups.setdefault(i, i)
@@ -266,7 +375,10 @@ def prepare(tag, path, *, seed=802081, positive=300, negative=1000,
             labels[i] = int(verdict == "positive")
     body = {"schema": SCHEMA, "tag": tag, "seed": seed,
             "canonical_at": str(stamp[0]), "transaction_snapshot": str(stamp[1]),
-            "grouping_policy": POLICY, "work_edge_sources": sorted(extra),
+            "grouping_policy": POLICY, "work_edge_sources": [], "author_pools": authors,
+            "grouping_pass": [str(x) for x in grouping_pass[0]] if grouping_pass else None,
+            "grouping_dirty": int(grouping_dirty),
+            "authors": authors_of_gt,
             "graph_nodes": nodes, "graph_edges": edges,
             "gt": records, "media": media, "production_frame": corpus,
             "training_eligibility": training_eligibility,
@@ -403,7 +515,57 @@ def point_metrics(scores, labels, threshold):
                            [scores[i] for i in labels if not labels[i]]) if pos and neg else None}
 
 
-def fit_candidate(getv, labels, groups, split, *, tag, seed):
+def catalog_prevalence(doc):
+    """Share of all posts that carry the tag now — the rate the head will run at in the catalog."""
+    return len(doc["production_frame"]) / len(doc["graph_nodes"]) if doc["graph_nodes"] else 0.0
+
+
+OPERATING_KEYS = {"operating_point_at_catalog_prevalence": 0}   # tagger_config; absent = the default here
+
+
+def deploy_threshold(sc, y, *, pi, floor, at_prevalence=False):
+    """The operating threshold: the highest training-OOF recall whose precision reaches `floor`.
+
+    The lead 12-07 (#62, mosaic_censoring: held-out precision 0.99 and recall 0.64 at AUC 0.97): the precision is the
+    OOF's own (tp / (tp + fp)), measured directly as the owner ruled on 12-06 「Measure directly」 — the owner's sample of
+    the production frame then decides. tagger_config `operating_point_at_catalog_prevalence` = 1 brings back the rule
+    below (precision extrapolated to catalog prevalence); absent or 0 is the direct rule, for every tag from the next
+    training. The earlier rule:
+
+    the highest training-OOF recall whose precision at catalog prevalence
+    (P_deploy = πR / (πR + (1−π)FPR)) reaches `floor`.
+
+    Owner 2026-12-02 「タグは空振りより誤検知のほうが罪が大きい」, and 「外していい」 lifting the rule that the threshold
+    code is not touched — for this selection rule only (via kuralead 2026-12-02; floor values and every other threshold
+    code stay as they were). It replaces max-F1 on the OOF itself: that balanced the held-out's ~40% positives, and three
+    candidates passing at P .89–.96 there measured .08/.02/.00 in production (1.427.0). Applies from the next training;
+    approved heads are not re-judged.
+
+    When no threshold reaches the floor the candidate does not stand: the most precise threshold is still returned so
+    the bundle can be qualified, with met=False, and qualification rejects it (`deploy_precision`)."""
+    from tagger import vnext_arms as arms
+    p = [sc[i] for i in sc if y[i] == 1]
+    n = [sc[i] for i in sc if y[i] == 0]
+    best = None
+    fallback = None
+    for t in arms.THRS:
+        tp, fp = arms.fire(p, t), arms.fire(n, t)
+        if tp == 0:
+            continue
+        recall, fpr = tp / len(p), (fp / len(n) if n else 0.0)
+        precision = arms.p_deploy(recall, fpr, pi) if at_prevalence else tp / (tp + fp)
+        point = {"threshold": t, "recall": recall, "fpr": fpr, "p_deploy": precision}
+        if fallback is None or (precision, t) > (fallback["p_deploy"], fallback["threshold"]):
+            fallback = point
+        if precision >= floor and (best is None or recall > best["recall"]):
+            best = point
+    chosen = best or fallback or {"threshold": arms.THRS[-1], "recall": 0.0, "fpr": 0.0, "p_deploy": 0.0}
+    return chosen["threshold"], {**chosen, "pi": pi, "floor": floor, "met": best is not None,
+                                 "rule": ("max-recall-at-catalog-precision>=min_precision" if at_prevalence
+                                          else "max-recall-at-oof-precision>=min_precision")}
+
+
+def fit_candidate(getv, labels, groups, split, *, tag, seed, pi, floor, at_prevalence=False):
     """Only the training partition enters calibration or the final fit."""
     from tagger import vnext_arms as arms
     tr, te = split["train"], split["heldout"]
@@ -415,9 +577,9 @@ def fit_candidate(getv, labels, groups, split, *, tag, seed):
     if set(sc) != set(tr):
         raise ProtocolError("incomplete training OOF calibration; inspect group stratification")
     validate_scores(tr, sc)
-    threshold = arms.thr_rules(sc, y)["max_f1"]
+    threshold, operating = deploy_threshold(sc, y, pi=pi, floor=floor, at_prevalence=at_prevalence)
     tensors = arms.fit_deployable(getv, pos, neg, seed=seed)
-    return tensors, threshold, manifest
+    return tensors, threshold, manifest, operating
 
 
 def measure(tag, snapshot_path, out_path, *, media_dir=None):
@@ -448,8 +610,10 @@ def measure(tag, snapshot_path, out_path, *, media_dir=None):
     finally:
         if conn is not None:
             conn.close()
-    tensors, threshold, manifest = fit_candidate(emb.__getitem__, labels, groups, doc["split"],
-                                                 tag=tag, seed=doc["seed"])
+    tensors, threshold, manifest, operating = fit_candidate(
+        emb.__getitem__, labels, groups, doc["split"], tag=tag, seed=doc["seed"],
+        pi=catalog_prevalence(doc), floor=float(doc["floor_snapshot"]["min_precision"]),
+        at_prevalence=bool(float(doc["floor_snapshot"].get("operating_point_at_catalog_prevalence") or 0)))
     pos, neg = [i for i in tr if labels[i]], [i for i in tr if not labels[i]]
     model_path = Path(str(out_path)+".safetensors")
     if model_path.exists():
@@ -475,7 +639,8 @@ def measure(tag, snapshot_path, out_path, *, media_dir=None):
     frozen = write_once(str(out_path)+".candidate.json", {"schema": "dedicated-candidate/1", "tag": tag,
           "snapshot_sha256": doc["sha256"], "model_sha256": model_sha,
           "bundle_sha256": bundle_sha, "bundle_path": str(bundle_path),
-          "threshold": threshold, "rule": "training-grouped-OOF:max_f1", "train_ids": tr,
+          "threshold": threshold, "rule": "training-grouped-OOF:" + operating["rule"],
+          "operating_point": operating, "train_ids": tr,
           "backbone_sha256": backbone["sha256"],
           "calibration_manifest": manifest})
     with torch.no_grad():
@@ -484,9 +649,10 @@ def measure(tag, snapshot_path, out_path, *, media_dir=None):
     return write_once(out_path, {"schema": "vnext-dedicated-measurement/1", "tag": tag,
             "snapshot_sha256": doc["sha256"], "candidate_sha256": frozen["sha256"],
             "model_sha256": model_sha, "bundle_sha256": bundle_sha,
-            "threshold": threshold, "feature_contract": backbone["identity"],
+            "threshold": threshold, "operating_point": operating, "feature_contract": backbone["identity"],
             "heldout_scores": {str(i): scores[i] for i in te},
             "heldout": point_metrics(scores, {i: labels[i] for i in te}, threshold),
+            "heldout_by_author": by_author(scores, {i: labels[i] for i in te}, threshold, doc.get("authors", {})),
             "train_counts": {"positive": len(pos), "negative": len(neg)},
             "human_media_exclusions": [r for r in doc["gt"] if r["derived_from"] == "human_correction" and r["media_exclusion"]],
             "production_precision": {"status": "pending_sampling_and_human_review"},

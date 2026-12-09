@@ -97,6 +97,11 @@ def export_frozen_media(output, expected, binding, *, max_bytes=16 * 1024**3, re
                     raise protocol.ProtocolError("dataset byte budget exceeded")
             for pid, data in rows:
                 protocol.write_bytes_once(root / f"{pid}.bin", data)
+            # One snapshot per chunk, not one for the whole export (2026-11-29: an export of an
+            # hour held a REPEATABLE READ snapshot on primary throughout, with the HTTP fetches of
+            # the display bytes inside it). Nothing is lost: every byte written is checked against
+            # its frozen sha256 above, and require_current ran on the first snapshot.
+            conn.rollback()
             print(json.dumps({"state":"exporting", "images":min(start+32,len(ids)), "bytes":total}), flush=True)
     finally:
         conn.rollback(); conn.close()

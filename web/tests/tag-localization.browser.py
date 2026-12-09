@@ -65,7 +65,7 @@ with tempfile.TemporaryFile() as log:
   cookie=payload+'.'+enc(hmac.new(SECRET.encode(),payload.encode(),hashlib.sha256).digest())
   with sync_playwright() as pw:
    browser=pw.chromium.launch(executable_path=os.environ.get('CHROMIUM'),headless=True)
-   context=browser.new_context(viewport={'width':1280,'height':900})
+   context=browser.new_context(locale='ja-JP',viewport={'width':1280,'height':900})
    context.add_cookies([dict(name='kura_session',value=cookie,url=base),dict(name='kura_cachefix1',value='1',url=base)])
    page=context.new_page();page.on('pageerror',lambda e:errors.append(str(e)))
    page.goto(base+'/tags',wait_until='networkidle')
@@ -113,7 +113,7 @@ with tempfile.TemporaryFile() as log:
    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), 'mobile horizontal overflow'
    page.get_by_label('タグの表示言語').select_option('en')
    # Check inner scroll containers too: the body can fit while an editor is clipped.
-   touch=browser.new_context(viewport={'width':390,'height':844},has_touch=True,is_mobile=True)
+   touch=browser.new_context(locale='ja-JP',viewport={'width':390,'height':844},has_touch=True,is_mobile=True)
    touch.add_cookies([dict(name='kura_session',value=cookie,url=base)])
    mobile=touch.new_page();mobile.on('pageerror',lambda e:errors.append(str(e)))
    for width in (390,320):
@@ -133,7 +133,7 @@ with tempfile.TemporaryFile() as log:
     menu=mobile.locator('.menu').bounding_box();assert menu and menu['x']>=0 and menu['x']+menu['width']<=width,menu
    touch.close()
    # A second SSR session must not inherit the first session's English locale.
-   fresh=browser.new_context();fresh.add_cookies([dict(name='kura_session',value=cookie,url=base)])
+   fresh=browser.new_context(locale='ja-JP',);fresh.add_cookies([dict(name='kura_session',value=cookie,url=base)])
    p2=fresh.new_page();p2.goto(base+'/tags',wait_until='networkidle');expect(p2.locator('.tc-pill').filter(has_text='新しい表示名')).to_have_count(1)
    assert not errors,errors
    browser.close()

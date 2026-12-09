@@ -4,6 +4,8 @@ After=network-online.target kura-api.service
 Wants=network-online.target
 
 [Service]
+# who holds a DB connection in pg_stat_activity: libpq (psycopg2) reads PGAPPNAME; %N is this unit (kura #437)
+Environment=PGAPPNAME=%N
 Type=simple
 # Without an active tagger release the worker refuses to start; it retries instead of giving up.
 Restart=always

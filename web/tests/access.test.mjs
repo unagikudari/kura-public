@@ -32,7 +32,7 @@ test('shared access verifies revocation, bounds read cache and refuses cookie CS
   const server = http.createServer((_req, res) => { calls++; res.writeHead(status); res.end(); });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
-  const m = await moduleSource('access', `import crypto from 'node:crypto'; const env={INTERNAL_API_URL:'http://127.0.0.1:${server.address().port}',KURA_API_KEY:'machine-key'};
+  const m = await moduleSource('access', `import crypto from 'node:crypto'; const RETRY_DELAYS_MS=[5,5,5]; const isConnectionFailure=e=>['ECONNREFUSED','ECONNRESET'].includes(e?.cause?.code); const sleep=(ms,s)=>new Promise(r=>setTimeout(r,ms)); const env={INTERNAL_API_URL:'http://127.0.0.1:${server.address().port}',KURA_API_KEY:'machine-key'};
     const SESSION_COOKIE='session'; const readSession=x=>x==='signed'?{u:'person',t:'token'}:null;
     const authHeaderFromSession=s=>s?'Token synthetic-human':null;`);
   const request = (method, headers={}) => new Request('https://kura.invalid/api/action', { method, headers });
@@ -57,12 +57,47 @@ test('shared access verifies revocation, bounds read cache and refuses cookie CS
 
 test('a machine key equal to a session or filename secret opens nothing (kura#145)', async () => {
   for (const other of ['KURA_SESSION_SECRET', 'KURA_SECRET', 'KURA_FS_NAME_SALT']) {
-    const m = await moduleSource('access', `import crypto from 'node:crypto'; const env={INTERNAL_API_URL:'http://127.0.0.1:9',KURA_API_KEY:'same',${other}:'same'};
+    const m = await moduleSource('access', `import crypto from 'node:crypto'; const RETRY_DELAYS_MS=[5,5,5]; const isConnectionFailure=e=>['ECONNREFUSED','ECONNRESET'].includes(e?.cause?.code); const sleep=(ms,s)=>new Promise(r=>setTimeout(r,ms)); const env={INTERNAL_API_URL:'http://127.0.0.1:9',KURA_API_KEY:'same',${other}:'same'};
       const SESSION_COOKIE='session'; const readSession=()=>null; const authHeaderFromSession=()=>null;`);
     const request = new Request('https://kura.invalid/post/1', { headers: { 'x-api-key': 'same' } });
     assert.equal(await m.credential(request, undefined), null, other);
   }
-  const unset = await moduleSource('access', `import crypto from 'node:crypto'; const env={INTERNAL_API_URL:'http://127.0.0.1:9'};
+  const unset = await moduleSource('access', `import crypto from 'node:crypto'; const RETRY_DELAYS_MS=[5,5,5]; const isConnectionFailure=e=>['ECONNREFUSED','ECONNRESET'].includes(e?.cause?.code); const sleep=(ms,s)=>new Promise(r=>setTimeout(r,ms)); const env={INTERNAL_API_URL:'http://127.0.0.1:9'};
     const SESSION_COOKIE='session'; const readSession=()=>null; const authHeaderFromSession=()=>null;`);
   assert.equal(await unset.credential(new Request('https://kura.invalid/post/1', { headers: { 'x-api-key': '' } }), undefined), null);
+});
+
+test('the sign-in check waits out an API reload instead of failing (kuralead 12-05: no 503 during a reload)', { timeout: 5000 }, async t => {
+  // the API is down (refused), then starting (503), then up: the check answers yes once it is back
+  let phase = 'down', calls = 0;
+  const server = http.createServer((_req, res) => { calls++; res.writeHead(phase === 'starting' ? 503 : 200); res.end(); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  server.close();                                                    // nothing listens: refused at connect
+  t.after(() => { server.closeAllConnections(); if (server.listening) server.close(); });
+  const m = await moduleSource('access', `import crypto from 'node:crypto';
+    const RETRY_DELAYS_MS=[40,40,40,40,40,40]; const isConnectionFailure=e=>['ECONNREFUSED','ECONNRESET'].includes(e?.cause?.code);
+    const sleep=(ms,s)=>new Promise(r=>setTimeout(r,ms));
+    const env={INTERNAL_API_URL:'http://127.0.0.1:${port}'};
+    const SESSION_COOKIE='session'; const readSession=x=>x==='signed'?{u:'person',t:'token'}:null;
+    const authHeaderFromSession=s=>s?'Token synthetic-human':null;`);
+  const read = m.credential(new Request('https://kura.invalid/data/posts/1.webp'), 'signed').catch(e => e);  // held to the end
+  await new Promise(r => setTimeout(r, 60));
+  phase = 'starting';
+  await new Promise(resolve => server.listen(port, '127.0.0.1', resolve));
+  await new Promise(r => setTimeout(r, 60));
+  phase = 'up';
+  const got = await read;
+  assert.ok(got && !(got instanceof Error), `the read is signed in once the API is back (${got})`);
+  assert.ok(calls >= 2, 'it asked again while the API was starting');
+
+  // a write waits too (whoami is a read; the write itself is sent once, after)
+  phase = 'starting';
+  const write = m.credential(new Request('https://kura.invalid/api/age/answers', { method: 'POST', headers: { origin: 'https://kura.invalid' } }), 'signed');
+  setTimeout(() => { phase = 'up'; }, 60);
+  assert.ok(await write);
+
+  // an API that stays down past the whole wait is still reported, not waited on for ever
+  phase = 'starting';
+  await assert.rejects(m.credential(new Request('https://kura.invalid/api/x', { method: 'POST', headers: { origin: 'https://kura.invalid' } }), 'signed'), /authentication_unavailable/);
 });

@@ -8,6 +8,23 @@ from api.routers.pools import review_queues
 from tests.test_review_queues import item, write
 
 
+@pytest.fixture(autouse=True)
+def _file_queues(monkeypatch):
+    """These tests cover the file-based queues. The review registry (the DB catalog, 2026-11-26) is consulted first
+    and the stand-in database has none of its tables: no registry, no catalog, no retirements, no origin table."""
+    from api.services import review_reselection, review_set_registry as registry
+
+    async def no(*a, **k):
+        return False
+
+    async def none(*a, **k):
+        return None
+    monkeypatch.setattr(registry, "available", no)
+    monkeypatch.setattr(registry, "catalog_available", no)
+    monkeypatch.setattr(registry, "legacy_lora_refs", none)
+    monkeypatch.setattr(review_reselection, "retired_refs", none)
+
+
 def frozen(q):
     return dict(schema='frozen-review-scores/1',queue_sha256=q['queue_sha256'],model_sha256=q['model_sha256'],frame_sha256=q['frame_sha256'],threshold=.5,scores={'3':.7,'8':.6,'12':.2})
 
@@ -60,7 +77,7 @@ def test_missing_score_is_not_perfect_score(tmp_path):
 def test_api_compares_the_same_pin_rows_as_progress(tmp_path,monkeypatch):
     qr,sr,q=setup(tmp_path);write(sr,frozen(q))
     monkeypatch.setenv('KURA_REVIEW_QUEUE_DIR',str(qr));monkeypatch.setenv('KURA_REVIEW_SCORE_DIR',str(sr))
-    db=SimpleNamespace(execute=AsyncMock(side_effect=[SimpleNamespace(all=lambda:[(41,'some_tag')]),SimpleNamespace(all=lambda:[(3,'present'),(8,'absent')])]))
+    db=SimpleNamespace(execute=AsyncMock(side_effect=[SimpleNamespace(all=lambda:[('some_tag',41,'some_tag')]),SimpleNamespace(all=lambda:[(3,'present'),(8,'absent')])]))
     a=asyncio.run(review_queues(db,SimpleNamespace(name='reader')))['queues'][0]
     assert a['comparison']['compared']==2 and a['comparison']['remaining']==a['remaining']==1
     assert db.execute.call_count==2
@@ -72,7 +89,7 @@ def test_broken_scores_do_not_hide_live_review_progress(tmp_path,monkeypatch,fai
     monkeypatch.setenv('KURA_REVIEW_QUEUE_DIR',str(qr))
     def broken(*args):raise failure
     monkeypatch.setattr('api.services.review_comparison.load_scores',broken)
-    db=SimpleNamespace(execute=AsyncMock(side_effect=[SimpleNamespace(all=lambda:[(41,'some_tag')]),SimpleNamespace(all=lambda:[(3,'present')])]))
+    db=SimpleNamespace(execute=AsyncMock(side_effect=[SimpleNamespace(all=lambda:[('some_tag',41,'some_tag')]),SimpleNamespace(all=lambda:[(3,'present')])]))
     a=asyncio.run(review_queues(db,SimpleNamespace(name='reader')))['queues'][0]
     assert a['remaining']==2 and a['judged']=={'present':1}
     assert a['comparison']=={'state':'unavailable','reason':'score_read_failed'}
@@ -81,7 +98,7 @@ def test_broken_scores_do_not_hide_live_review_progress(tmp_path,monkeypatch,fai
 def test_api_absent_scores_are_explicitly_not_supplied(tmp_path,monkeypatch):
     qr,sr,q=setup(tmp_path)
     monkeypatch.setenv('KURA_REVIEW_QUEUE_DIR',str(qr));monkeypatch.setenv('KURA_REVIEW_SCORE_DIR',str(sr))
-    db=SimpleNamespace(execute=AsyncMock(side_effect=[SimpleNamespace(all=lambda:[(41,'some_tag')]),SimpleNamespace(all=lambda:[])]))
+    db=SimpleNamespace(execute=AsyncMock(side_effect=[SimpleNamespace(all=lambda:[('some_tag',41,'some_tag')]),SimpleNamespace(all=lambda:[])]))
     a=asyncio.run(review_queues(db,SimpleNamespace(name='reader')))['queues'][0]
     assert a['remaining']==3 and a['comparison']=={'state':'not_supplied'}
 

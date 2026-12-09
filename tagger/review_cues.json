@@ -1,0 +1,8 @@
+{
+  "_doc": "Owner principle 2026-12-02: a review set asks a tag only of posts where it plausibly applies. Besides the tag itself (machine or human), a present pin, or the tagger having added it once, a post is plausible when it carries one of these cue tags (and tag_relation 'related' / tag_implication). Extend per tag; api/tagger_core/plausibility.py reads it.",
+  "bar_censor": ["censored", "mosaic_censoring", "heart_censor", "novelty_censor"],
+  "mosaic_censoring": ["censored", "bar_censor"],
+  "censored": ["bar_censor", "mosaic_censoring", "heart_censor", "novelty_censor"],
+  "otoko_no_ko": ["crossdressing", "josou_seme", "androgynous", "trap", "femboy"],
+  "dark_penis": ["penis"]
+}

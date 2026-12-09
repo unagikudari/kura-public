@@ -1,6 +1,7 @@
 <script lang="ts">
   import { uploadPost } from '#lib/api.ts';
   import { droppedFiles, type ImportFile } from '#lib/collector/importFiles.ts';
+  import { expandZips } from '#lib/collector/zipFiles.ts';
   import { planDropImport, duplicateUpload, existingPost, POSTS_ADDED_EVENT } from '#lib/dropImport.ts';
   import { t } from '#lib/i18n/index.ts';
   import { ownPosts } from '#lib/activityFeed.ts';
@@ -35,9 +36,11 @@
     close();setBusy(true);enumerating=true;
     try {
       // Enumeration captures browser entry handles before the drop event ends.
-      const plan=planDropImport(await read(), m);
+      // A dropped zip stands for its members, like a folder; a broken one says why and adds nothing.
+      const expanded=await expandZips(await read(), m.home.drop.zip);
+      const plan=planDropImport(expanded.files, m);
       skipped=plan.skipped;items=plan.files.map(input=>({...input,state:'pending'}));
-      if (!items.length) error=m.home.drop.nothingToImport;
+      error=[...expanded.errors, ...(items.length ? [] : [m.home.drop.nothingToImport])].join('\n');
     } catch(e) { error=(e as Error).message; }
     finally { enumerating=false;setBusy(false); }
     if (items.length) await run();
@@ -51,7 +54,13 @@
         if (stop) break;
         if (item.state!=='pending' && item.state!=='failed') continue;
         item.state='uploading';item.reason=undefined;
-        try { const result=await uploadPost(item.file);lastId=result.id;ownPosts([result.id]);item.state='added';addedNow++; }
+        // A zip member is read now, one at a time; a damaged member fails alone.
+        let file=item.file;
+        if (item.open) {
+          try { file=await item.open(); }
+          catch(e) { item.state='failed';item.reason=(e as Error).message || m.home.drop.importFailed;continue; }
+        }
+        try { const result=await uploadPost(file);lastId=result.id;ownPosts([result.id]);item.state='added';addedNow++; }
         catch(e) {
           if (duplicateUpload(e)) { item.state='duplicate';item.existing=existingPost(e);continue; }
           item.state='failed';item.reason=(e as Error).message || m.home.drop.importFailed;
@@ -93,5 +102,5 @@
   .import-panel { pointer-events:auto;width:100%;box-sizing:border-box;padding:14px;background:var(--surface,#20252b);color:var(--text,#eee);border:1px solid var(--border,#46505a);border-radius:10px;box-shadow:0 6px 28px #0007;font-size:13px;flex-shrink:0; }
   .heading,.counts,.actions { display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap; }.heading strong { font-size:14px; }.counts { justify-content:flex-start;color:var(--muted,#aaa);margin:8px 0; }.counts b { color:var(--text,#eee);font-variant-numeric:tabular-nums; }
   li a { margin-left:8px;color:var(--accent,#8cc4ff);white-space:nowrap; }.note { margin:8px 0 2px;color:var(--muted,#aaa); }
-  progress { width:100%;height:5px;margin:10px 0 2px;accent-color:var(--accent,#8cc4ff); }.filename { overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted,#aaa);font-size:12px; }.error { color:#ffb4b4; }p { overflow-wrap:anywhere; }.actions { justify-content:flex-start;margin-top:8px; }.actions:empty { display:none; }button,a { font:inherit; }button { cursor:pointer;padding:6px 10px;border:1px solid var(--border,#46505a);border-radius:5px;background:var(--bg,#181d22);color:inherit; }.quiet { background:transparent;border:0;padding:3px; }.details { margin-top:6px; }small { display:block;font-size:11px;color:var(--muted,#aaa);margin-top:8px; }ul { padding-left:16px;margin:8px 0; }li { margin:8px 0;overflow-wrap:anywhere; }li span { display:block;color:#ffb4b4; }
+  progress { width:100%;height:5px;margin:10px 0 2px;accent-color:var(--accent,#8cc4ff); }.filename { overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted,#aaa);font-size:12px; }.error { color:#ffb4b4; }p { overflow-wrap:anywhere;white-space:pre-line; }.actions { justify-content:flex-start;margin-top:8px; }.actions:empty { display:none; }button,a { font:inherit; }button { cursor:pointer;padding:6px 10px;border:1px solid var(--border,#46505a);border-radius:5px;background:var(--bg,#181d22);color:inherit; }.quiet { background:transparent;border:0;padding:3px; }.details { margin-top:6px; }small { display:block;font-size:11px;color:var(--muted,#aaa);margin-top:8px; }ul { padding-left:16px;margin:8px 0; }li { margin:8px 0;overflow-wrap:anywhere; }li span { display:block;color:#ffb4b4; }
 </style>

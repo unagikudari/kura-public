@@ -14,11 +14,14 @@ def test_human_churn_uses_actor_not_operation_name():
     if not dsn:
         pytest.skip('KURA_TEST_DSN required for PostgreSQL aggregation regression')
     import psycopg2
-    tree = ast.parse((Path(__file__).resolve().parents[1] / 'api/routers/pools.py').read_text())
+    # The tag_churn SQL used to be an inline text(...) assignment in
+    # api/routers/pools.py; it now lives as the TAG_CHURN constant in
+    # api/services/dashboard_stats.py (served through _stats.read). Extract
+    # it from there — same "run the dashboard's actual SQL" intent.
+    tree = ast.parse((Path(__file__).resolve().parents[1] / 'api/services/dashboard_stats.py').read_text())
     assignment = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
-                      and any(isinstance(t, ast.Name) and t.id == 'tag_churn' for t in n.targets))
-    sql = next(ast.literal_eval(n.args[0]) for n in ast.walk(assignment)
-               if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == 'text')
+                      and any(isinstance(t, ast.Name) and t.id == 'TAG_CHURN' for t in n.targets))
+    sql = ast.literal_eval(assignment.value)
     with psycopg2.connect(dsn) as db:
         with db.cursor() as cur:
             cur.execute('SET LOCAL search_path TO pg_temp')

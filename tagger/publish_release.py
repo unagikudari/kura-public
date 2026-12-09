@@ -35,6 +35,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
+from api.db.appname import server_settings  # noqa: E402  (kura #437)
 
 
 class PublishError(Exception):
@@ -73,7 +74,7 @@ async def publish(build_dir: Path, created_by: str | None) -> int:
     from api.config import DATABASE_URL  # noqa: PLC0415
 
     release = _load_build(build_dir)
-    engine = create_async_engine(DATABASE_URL)
+    engine = create_async_engine(DATABASE_URL, connect_args={"server_settings": server_settings()})
     try:
         async with engine.begin() as conn:
             from tagger.character_inheritance import lock_predecessor, attach

@@ -56,6 +56,11 @@ export const en = {
     searchPlaceholder: 'Tags, keywords / #ID',
     search: 'Search',
     menu: 'Menu',
+    ageWaiting: (n: number) => `Age check: ${n.toLocaleString()} waiting`,
+    backgroundImports: (n: number) => `${n.toLocaleString()} ${n === 1 ? 'post' : 'posts'} imported in the background`,
+    showNewest: 'Show newest',
+    backgroundProblems: (n: number) => `${n.toLocaleString()} ${n === 1 ? 'report' : 'reports'} from background imports`,
+    openReports: 'Open',
     uiLanguage: 'Language',
     tagLanguage: 'Tag names in',
     tagOriginal: 'Original',
@@ -65,6 +70,7 @@ export const en = {
     sourceCode: 'Source code (AGPL-3.0) ↗',
     pages: 'Pages',
     taggerDashboard: 'tagger',
+    dashboards: 'Dashboards',
     hideVerifyPools: 'Hide archived review pools',
     modes: 'Modes',
     safeModeSwitching: 'Switching safe mode…',
@@ -92,6 +98,7 @@ export const en = {
     sortBy: (label: string, dir: 'asc' | 'desc' | null) =>
       `Sort by ${label}${dir === 'desc' ? ', descending' : dir === 'asc' ? ', ascending' : ''}`,
     showEmpty: 'Show not yet fetched',
+    includeCandidates: 'Include character candidates',
     storage: 'Size',
     type: 'Type',
     typeCustom: 'Set in the search box',
@@ -109,6 +116,7 @@ export const en = {
     poolViewLabel: 'Results as pools',
     poolView: 'Pools',
     itemsUnit: (n: number) => (n === 1 ? 'item' : 'items'),
+    approx: '≈',
   },
 };
 

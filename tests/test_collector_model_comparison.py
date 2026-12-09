@@ -1,7 +1,10 @@
 """Opt-in same-corpus actual API read comparison + collector label WAL budget.
 
-Legacy ORM tables have no domain triggers/FKs. This is a read-path experiment,
-not a legacy ingestion/write benchmark or a full production schema simulation.
+The public schema is migration-built (full_schema head): the current read
+APIs read the post_listing projection and friends, which an ORM
+create_all cluster no longer provides. collector_next rides along from the
+same migration chain (schema_version 6). This remains a read-path
+experiment over a synthetic corpus — not a legacy ingestion benchmark.
 """
 import asyncio
 from io import BytesIO
@@ -17,11 +20,25 @@ from PIL import Image
 import sqlalchemy as sa
 from httpx import AsyncClient,ASGITransport
 from fastapi import FastAPI
-from test_collector_next import database,postgres,run  # noqa:F401
+from full_schema import cluster,load
+from test_collector_next import run  # noqa:F401
 from test_collector_capacity import distribution
 from api.collector import router as C,label_service
-from api.db.models import Base
 from api.routers import posts as P
+
+
+@pytest.fixture(scope="module")
+def database():
+    """Migration-built public schema (head) on a disposable cluster.
+
+    Replaces the ORM create_all cluster this test used to share with
+    test_collector_next: the legacy read API now reads post_listing (a
+    migration-managed projection table populated by origin triggers), so
+    only a migration-built schema matches the code under test.
+    collector_next is part of the same chain (schema_version 6).
+    """
+    with cluster() as (home,port):
+        yield load(home,port,head=True).replace("postgresql+asyncpg:","postgresql:")
 
 pytestmark=pytest.mark.skipif(os.environ.get('KURA_MODEL_COMPARISON')!='1',reason='explicit isolated comparison only')
 
@@ -34,17 +51,10 @@ def canonical(body,legacy):
 
 
 async def seed(sessions,count):
-    # Only the current read graph: ORM column definitions and indexes, no
-    # pretended reproduction of legacy governance/aggregation triggers.
-    metadata=sa.MetaData()
-    for model in Base.metadata.tables.values():
-        table=model.to_metadata(metadata)
-        table.constraints={c for c in table.constraints if not isinstance(c,sa.ForeignKeyConstraint)}
-        table.foreign_keys.clear()
-        for column in table.columns:column.foreign_keys.clear()
+    # Public schema is migration-built by the `database` fixture (head), so
+    # the origin triggers maintain post_listing as rows land. Only the
+    # synthetic corpus inserts happen here.
     engine=sessions.kw['bind']
-    async with engine.begin() as db:
-        await db.run_sync(metadata.create_all)
     async with sessions.begin() as db:
         script='\n'.join(line for line in Path(__file__).with_name('collector_comparison_seed.sql').read_text().splitlines() if not line.lstrip().startswith('--'))
         for statement in script.split(';'):
@@ -193,7 +203,7 @@ def test_same_corpus_read_apis_and_incremental_label_writes(database,tmp_path,mo
         cgroup=Path('/sys/fs/cgroup')/Path('/proc/self/cgroup').read_text().strip().split('::',1)[1].lstrip('/')
         limits={k:(cgroup/k).read_text().strip() for k in ('cpu.max','memory.max','memory.swap.max','memory.peak') if (cgroup/k).exists()}
         result={'rows':count,'samples':samples,'limits':limits,'cache':'warm; storage backing must be verified by runner', 'storage_path':str(tmp_path), 'storage_device':os.stat(tmp_path).st_dev,'postgres_shared_buffers':'16MB',
-            'scope':'actual read APIs; synthetic corpus; legacy ORM/FKs/triggers not a full migration; concurrent writer is collector-only',
+            'scope':'actual read APIs; synthetic corpus on migration-built schema; concurrent writer is collector-only',
             'baseline':{key:{side:distribution(values) for side,values in case.items()} for key,case in baseline.items()},
             'baseline_sql_statements':counts,'with_collector_ingest':{key:{side:distribution(values) for side,values in case.items()} for key,case in competing.items()},
             'uploads':distribution(uploads),'collector_label_writes':writes,

@@ -15,6 +15,7 @@ f = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(f)
 original_response = f.original_response
 CATEGORIES = ('general', 'character', 'artist')
+WIDTHS = (320, 390, 844, 1280)   # a test may set its own (#289: 360 430 820 932 1440)
 
 
 def tag(i, category, name):
@@ -65,7 +66,10 @@ def toolbar_check(page, base, width, phone, evidence):
     f.f.wait_full_image(page,1000)
     bar=page.locator('.lb-top'); scroller=page.locator('.lb-toolbar-scroll')
     primary=scroller.locator('.lb-detail')
-    assert primary.all_text_contents()==['詳細','原寸','タグ','マンガ']
+    # symbols instead of words (cb242c73): the buttons are named by aria-label; the tag switch is the one tag button
+    # beside them (dc6c52e7), not a fourth toolbar button
+    labels=[e.get_attribute('aria-label') for e in primary.all()]
+    assert labels==['詳細','原寸','マンガ'],labels
     geometry=bar.evaluate("e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return {height:r.height,bottom:r.bottom,paddingTop:s.paddingTop,paddingBottom:s.paddingBottom}}")
     control_height=bar.evaluate('e=>parseFloat(getComputedStyle(e).getPropertyValue("--control-height"))')
     assert abs(geometry['height']-(control_height+1))<1,geometry
@@ -83,7 +87,7 @@ def toolbar_check(page, base, width, phone, evidence):
     scroller.get_by_role('button',name='原寸',exact=True).click()
     expect(page.locator('.lb-backdrop')).to_have_class(re.compile(r'\bzoomed\b'))
     scroller.get_by_role('button',name='全体',exact=True).click()
-    toggle=scroller.get_by_role('button',name='タグ',exact=True)
+    toggle=page.get_by_role('button',name='タグ',exact=True)
     initial=toggle.get_attribute('aria-pressed')
     toggle.click();expect(toggle).to_have_attribute('aria-pressed','false' if initial=='true' else 'true')
     toggle.click();expect(toggle).to_have_attribute('aria-pressed',initial)
@@ -237,14 +241,15 @@ def main():
             with sync_playwright() as pw:
                 browser=pw.chromium.launch(headless=True,**({'executable_path':os.environ['CHROMIUM']} if os.environ.get('CHROMIUM') else {}))
                 results=[]
-                for width in (320,390,844,1280):
-                    phone=width!=1280
-                    context=browser.new_context(viewport=dict(width=width,height=390 if width==844 else 900),has_touch=phone,is_mobile=phone,reduced_motion='reduce')
+                for width in WIDTHS:
+                    phone=width<1024
+                    context=browser.new_context(locale='ja-JP',viewport=dict(width=width,height=390 if width==844 else 900),has_touch=phone,is_mobile=phone,reduced_motion='reduce')
                     context.add_cookies([dict(name='kura_session',value=f.f.session_cookie(),url=base),dict(name='kura_cachefix1',value='1',url=base)])
                     def route(req):
                         u=urlparse(req.request.url)
                         if u.hostname!='127.0.0.1' or u.port not in (port,api.server_port):
                             f.f.EXTERNAL.append(req.request.url);return req.abort()
+                        if u.path.endswith('/client-timing'):return req.fulfill(status=204,body='')  # load-timing telemetry, not a write
                         if req.request.method not in ('GET','HEAD'):
                             f.f.WRITES.append((req.request.method,u.path));return req.fulfill(status=405,json={'error':'writes forbidden'})
                         if u.path.startswith('/fixture/'):

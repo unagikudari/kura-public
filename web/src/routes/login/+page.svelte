@@ -36,8 +36,8 @@
 </main>
 
 <style>
-  .login-wrap { height: 100vh; height: 100dvh; overflow: auto; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; padding: 32px 20px; background: var(--background); }
-  .login-panel { flex-shrink: 0; margin-block: auto; box-sizing: border-box; width: 100%; max-width: 420px; padding: 12px; border: 1px solid #373f45; border-radius: var(--control-radius); background: var(--surface); }
+  .login-wrap { min-height: 100dvh; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; padding: 32px 20px; background: var(--background); }
+  .login-panel { flex-shrink: 0; margin-block: auto; box-sizing: border-box; width: 100%; max-width: 26.25rem; padding: 12px; border: 1px solid #373f45; border-radius: var(--control-radius); background: var(--surface); }
   .brand { display: flex; align-items: center; gap: 10px; color: #f0e9db; font-size: 22px; font-weight: 650; margin-bottom: 28px; }
   .brand-mark { color: var(--accent); font-size: 32px; line-height: 1; }
   h1 { margin: 0 0 10px; font-size: 23px; font-weight: 650; color: #f0ece5; letter-spacing: .02em; }
@@ -56,7 +56,7 @@
   .recovery { margin-top: 10px; padding-top: 8px; border-top: 1px solid #373f45; font-size: 12px; line-height: 1.8; }
   .recovery a { color: var(--accent); text-underline-offset: 3px; }
   .recovery p { color: #aeb8c0; margin: 10px 0 0; }
-  @media (max-width: 480px) { .login-wrap { padding: 12px 8px; } .login-panel { padding: 12px; } }
+  @media (max-width: 30em) { .login-wrap { padding: 12px 8px; } .login-panel { padding: 12px; } }
 
   .login-wrap { background: radial-gradient(ellipse at 50% 0%, #e2c58c0c, transparent 65%), var(--background);  padding: 12px 8px; }
   .login-panel { box-shadow: var(--shadow); border-top-color: #e2c58c66;  padding: 12px; }

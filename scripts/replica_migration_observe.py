@@ -14,6 +14,7 @@ from pathlib import Path
 
 from scripts.canonical_migration_committed_check import REPO, committed_revisions, fetch_origin
 from ops.install.database import settings
+from ops.install.node_files import node_file  # kura #91: api/env from the main checkout, also from a worktree
 from tagger.kura_db import canonical_dsn
 
 REVISION = re.compile(r'[0-9]{4}')
@@ -52,7 +53,7 @@ def read_head(**connection) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--environment', type=Path, default=REPO / 'api/env')
+    parser.add_argument('--environment', type=Path, default=node_file('api/env'))
     parser.add_argument('--verified-main-ref',
                         help='Exact already verified main SHA; skips fetching locally')
     args = parser.parse_args()

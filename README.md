@@ -41,7 +41,7 @@ by Hokusai and Hiroshige from the Art Institute of Chicago's public-domain colle
 - Linux with systemd (tested on Ubuntu 26.04)
 - PostgreSQL 18 with `pgvector` (`pg_trgm` and `fuzzystrmatch` ship with PostgreSQL itself),
   and `sudo` to run `psql` as `postgres`
-- Python 3.14, Node.js 22.23.4, 24.22.1, 26.12.1 or newer (Node's October 2026 security
+- Python 3.14, Node.js 22.23.5, 24.22.3, 26.13.1 or newer (Node's November 2026 security
   releases; `npm ci` refuses a lower version number, including a distribution build that
   backports fixes), `ffmpeg`, `git`
 
@@ -363,6 +363,9 @@ systemctl --user start kura-api kura-web
 `database.py upgrade` is needed because some schema changes replace objects owned by a
 separate database role; the API's own role is never given that privilege
 (`docs/notes/fresh-install-baseline.md`).
+Copy the line as it is, without `sudo`: the script asks for `sudo` itself where it needs the
+superuser. Any `python3` works: under one without alembic, it re-runs itself under kura-api's own
+python (read from the kura-api unit), or stops and prints the exact command to run.
 
 ## A lost sign-in key
 

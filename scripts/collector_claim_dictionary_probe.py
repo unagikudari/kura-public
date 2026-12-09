@@ -10,6 +10,7 @@ import tempfile
 import time
 import asyncpg
 from api.collector.adapters.legacy_evidence import verify_snapshot
+from api.db.appname import server_settings  # noqa: E402  (kura #437)
 from scripts.collector_legacy_evidence import MAX_INPUT_BYTES
 
 
@@ -19,7 +20,7 @@ async def measure(socket, snapshot, *, port=65442, user='probe'):
         raise ValueError('No source claims to compare')
     actors = sorted({row['actor_id'] for row in rows})
     ids = {actor: i+1 for i, actor in enumerate(actors)}
-    conn = await asyncpg.connect(user=user, database='postgres', host=str(socket), port=port)
+    conn = await asyncpg.connect(user=user, database='postgres', host=str(socket), port=port, server_settings=server_settings())
     try:
         await conn.execute('''
           CREATE TABLE old_claim(post_id int,tag_id int,actor_id text,claimed_at timestamptz NOT NULL,

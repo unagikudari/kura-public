@@ -70,15 +70,15 @@ def test_database_hold_refreshes_without_restart_and_does_not_clear_incident_flo
     async def scenario(sessions):
         await initialize_completion_database(sessions)
         async with sessions() as db:
-            assert await held_names(db) == frozenset({'smegma', 'dark_labia_majora', 'dark_penis', 'dark_labia_minora'})
+            assert await held_names(db) == frozenset({'smegma', 'dark_labia_majora', 'dark_penis', 'dark_labia_minora', 'foreskin', 'no_humans', 'male_pubic_hair', 'chastity_cage', 'horse_penis', 'phimosis'})
         async with sessions.begin() as db:
             await db.execute(text("INSERT INTO tag_quarantine(tag,reason) VALUES('new','measured bad predictions')"))
         async with sessions() as db:
-            assert await held_names(db) == frozenset({'smegma','dark_labia_majora','dark_penis','dark_labia_minora','new'})
+            assert await held_names(db) == frozenset({'smegma','dark_labia_majora','dark_penis','dark_labia_minora','foreskin','no_humans','male_pubic_hair','chastity_cage','horse_penis','phimosis','new'})
         async with sessions.begin() as db:
             await db.execute(text("UPDATE tag_quarantine SET active=false"))
         async with sessions() as db:
-            assert await held_names(db) == frozenset({'smegma', 'dark_labia_majora', 'dark_penis', 'dark_labia_minora'})
+            assert await held_names(db) == frozenset({'smegma', 'dark_labia_majora', 'dark_penis', 'dark_labia_minora', 'foreskin', 'no_humans', 'male_pubic_hair', 'chastity_cage', 'horse_penis', 'phimosis'})
             await db.execute(text('DROP TABLE tag_quarantine'))
             with pytest.raises(Exception):
                 await tagging.complete_auto_tag(db,1,'ok',[TagItem(name='new')],None,source='actor-a')

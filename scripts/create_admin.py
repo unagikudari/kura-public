@@ -20,13 +20,15 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from api.db.appname import server_settings  # noqa: E402  (kura #437)
+from ops.install.node_files import node_file  # noqa: E402  kura #91: api/env from the main checkout, also from a worktree
 from scripts.human_login_keys import stage_key  # noqa: E402
 from scripts.human_login_source import environment  # noqa: E402
 
 
 def arguments():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--environment", type=Path, default=Path(__file__).resolve().parents[1] / "api/env")
+    p.add_argument("--environment", type=Path, default=node_file("api/env"))
     sub = p.add_subparsers(dest="operation", required=True)
     q = sub.add_parser("create")
     q.add_argument("--name", required=True)
@@ -47,7 +49,7 @@ async def run(args) -> dict:
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
     from api.human_login import active_digest, change_key, create_first_admin, key_digest
     url = config["DATABASE_URL"].replace("postgresql://", "postgresql+asyncpg://", 1)
-    engine = create_async_engine(url, hide_parameters=True)
+    engine = create_async_engine(url, hide_parameters=True, connect_args={"server_settings": server_settings()})
     factory = async_sessionmaker(engine, expire_on_commit=False)
     try:
         predecessor = None

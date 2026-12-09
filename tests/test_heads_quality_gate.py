@@ -69,8 +69,7 @@ def test_cycle_refreshes_exclusions_and_keeps_all_published_heads(tmp_path, trai
     (scripts / "record_generation.py").write_text(
         'from pathlib import Path\nPath("generations.jsonl").touch()\n'
     )
-    for name in ("retire_pools.py", "cycle_signal.py"):
-        (scripts / name).touch()
+    (scripts / "retire_pools.py").touch()
     (tmp_path / "generation").write_text("12\n")
     summary = tmp_path / "heads" / "summary.json"
     summary.parent.mkdir()

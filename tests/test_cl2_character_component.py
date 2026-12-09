@@ -1,6 +1,8 @@
 """CL contract controls; no network, API or production database access."""
 import copy
 from types import SimpleNamespace
+import pytest  # noqa: E402
+pytest.importorskip("numpy")  # the tagger venv's inference runtime, absent from the API venv
 import numpy as np
 import pytest
 from PIL import Image

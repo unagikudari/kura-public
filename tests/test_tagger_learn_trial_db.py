@@ -120,7 +120,8 @@ def test_single_tag_preview_reuses_gates_without_side_effects(world, monkeypatch
     monkeypatch.setattr(reconciler, 'async_session', async_sessionmaker(engine))
     monkeypatch.setattr(reconciler, '_gt_state', AsyncMock(return_value=(100, 100, '0' * 64)))
     monkeypatch.setattr(reconciler, '_corpus_positive_count', AsyncMock(return_value=100))
-    monkeypatch.setattr(reconciler, 'DISPOSITION_PATH', tmp_path/'must-not-exist.json')
+    import api.services.tagger_progress as _tp
+    monkeypatch.setattr(_tp, 'write_state', AsyncMock(side_effect=AssertionError('a preview writes no state')))
     async def forbidden(*args, **kwargs):
         raise AssertionError('preview must not run housekeeping or dispatch')
     for name in ('settle_judged_training', '_reap_approved_without_head', '_release_held',
@@ -136,9 +137,26 @@ def test_single_tag_preview_reuses_gates_without_side_effects(world, monkeypatch
     assert list(result['decisions']) == ['monochrome']
     assert result['decisions']['monochrome']['disposition'] == ('hold' if held else 'eligible')
     assert sql(world, 'SELECT count(*) FROM tagger_lifecycle_event') == before
-    assert not (tmp_path/'must-not-exist.json').exists()
     asyncio.run(engine.dispose())
 
+
+
+def test_quarantined_tag_is_trained_not_held(world, monkeypatch, tmp_path):
+    """kuralead 2026-12-01: quarantine was to be lifted once a reliable head existed, while the reconciler refused
+    to train quarantined tags -- circular (condom_on_penis / mosaic_censoring / bar_censor stood still from 07-20).
+    A quarantined tag now dispatches like any tag; trials/publication still refuse it until the owner lifts it."""
+    from unittest.mock import AsyncMock
+    from tagger import reconciler
+    engine = create_async_engine(world.replace('postgres@', 'kura@', 1), poolclass=NullPool)
+    monkeypatch.setattr(reconciler, 'async_session', async_sessionmaker(engine))
+    monkeypatch.setattr(reconciler, '_gt_state', AsyncMock(return_value=(100, 100, '0' * 64)))
+    monkeypatch.setattr(reconciler, '_corpus_positive_count', AsyncMock(return_value=100))
+    import api.services.tagger_progress as _tp
+    monkeypatch.setattr(_tp, 'write_state', AsyncMock(side_effect=AssertionError('a preview writes no state')))
+    monkeypatch.setattr(reconciler, 'QUARANTINE_TAGS', frozenset({'monochrome'}))
+    result = asyncio.run(reconciler.run_reconcile(preview_tag='monochrome'))
+    assert result['decisions']['monochrome']['disposition'] == 'eligible'
+    asyncio.run(engine.dispose())
 
 
 def test_lifecycle_publication_event_rolls_back_with_transaction(world):

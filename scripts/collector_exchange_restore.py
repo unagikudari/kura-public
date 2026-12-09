@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from api.collector.restore import RestoreError, restore
+from api.db.appname import server_settings  # noqa: E402  (kura #437)
 from api.collector.storage import StorageIntegrityError
 
 
@@ -35,7 +36,7 @@ def database_url(value):
 
 
 async def run(args):
-    engine = create_async_engine(args.database, poolclass=NullPool)
+    engine = create_async_engine(args.database, poolclass=NullPool, connect_args={"server_settings": server_settings()})
     try:
         async with AsyncSession(engine) as db:
             async with db.begin():

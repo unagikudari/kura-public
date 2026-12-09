@@ -89,7 +89,7 @@
     text-decoration: underline;
   }
   .spinner {
-    width: 14px; height: 14px;
+    width: .875rem; height: 14px;
     border: 2px solid #4af;
     border-top-color: transparent;
     border-radius: 50%;

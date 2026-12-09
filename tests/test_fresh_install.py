@@ -9,9 +9,11 @@ import base64
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from uuid import uuid4
@@ -53,6 +55,23 @@ def _free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def _free_port_on_both():
+    """A port free on 127.0.0.1 and ::1 at once (#561: a fixed 65442 made the two parameters of the shared-port test
+    collide when xdist ran them side by side)."""
+    for _ in range(50):
+        with socket.socket(socket.AF_INET6) as s6:
+            s6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            s6.bind(("::1", 0))
+            port = s6.getsockname()[1]
+            with socket.socket() as s4:
+                try:
+                    s4.bind(("127.0.0.1", port))
+                except OSError:
+                    continue
+                return port
+    raise RuntimeError("no port free on both 127.0.0.1 and ::1")
 
 
 def _install(cluster, tmp_path):
@@ -305,7 +324,9 @@ def test_a_url_naming_another_local_cluster_writes_nothing_to_either(cluster, tm
     """codex 1.282.0 re-review: create wrote roles and a database before checking the server.
     Two clusters on one machine: the superuser path reaches A, DATABASE_URL names B."""
     binary = Path("/usr/lib/postgresql/18/bin")
-    other = tmp_path / "b"
+    # Short root: tmp_path carries the long test name, which pushes the Unix
+    # socket path past the ~107-byte sun_path limit and pg_ctl cannot start.
+    other = Path(tempfile.mkdtemp(prefix="fic-b-"))
     (other / "socket").mkdir(parents=True)
     subprocess.run([str(binary / "initdb"), "-D", str(other / "data"), "-A", "trust", "-U", "b_admin", "--no-locale"],
                    check=True, capture_output=True)
@@ -330,11 +351,13 @@ def test_a_url_naming_another_local_cluster_writes_nothing_to_either(cluster, tm
         assert b == ["0", "0"]
     finally:
         subprocess.run([str(binary / "pg_ctl"), "-D", str(other / "data"), "-m", "immediate", "-w", "stop"], capture_output=True)
+        shutil.rmtree(other, ignore_errors=True)
 
 
 def _start(tmp_path, tag, port, listen):
     binary = Path("/usr/lib/postgresql/18/bin")
-    root = tmp_path / tag
+    # Short root for the same sun_path reason as test_a_url_naming_another_local_cluster.
+    root = Path(tempfile.mkdtemp(prefix=f"fic-{tag}-"))
     (root / "socket").mkdir(parents=True)
     subprocess.run([str(binary / "initdb"), "-D", str(root / "data"), "-A", "trust", "-U", f"{tag}_admin", "--no-locale"],
                    check=True, capture_output=True)
@@ -347,13 +370,14 @@ def _start(tmp_path, tag, port, listen):
 def _stop(root):
     subprocess.run(["/usr/lib/postgresql/18/bin/pg_ctl", "-D", str(root / "data"), "-m", "immediate", "-w", "stop"],
                    capture_output=True)
+    shutil.rmtree(root, ignore_errors=True)
 
 
 @pytest.mark.parametrize("a_listen", ["127.0.0.1", "*"])
 def test_two_servers_on_one_port_but_different_addresses_are_told_apart_before_writing(tmp_path, a_listen):
     """codex 1.282.0 re-review 2: A on 127.0.0.1:P and B on [::1]:P share a port; a URL naming
     [::1]:P must not let the superuser path (reaching A) write anything."""
-    port = 65442
+    port = _free_port_on_both()
     # b first: with "*" a is configured for ::1 too, fails to bind it, and starts anyway (codex
     # re-review 3: configured intent is not the endpoint).
     b = _start(tmp_path, "b", port, "::1")

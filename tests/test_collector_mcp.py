@@ -165,7 +165,21 @@ def test_old_operational_toolset_remains_read_only_and_auth_failures_are_sanitiz
     from api.routers import mcp_server as old
     async def scenario():
         names={tool.name for tool in await old.mcp.list_tools()}
-        assert names=={'tagger_lifecycle','tagger_fleet','tagger_releases','kura_whats_happening'}
+        core={'tagger_lifecycle','tagger_fleet','tagger_releases','kura_whats_happening',
+              # the library (#178, api/mcp_library.py): pool_create/pool_add write only with the caller's own token
+              'kura_search_posts','kura_post','kura_tags','kura_pools','kura_pool','kura_pool_create','kura_pool_add',
+              # dashboard information, read-only (land acceptance 2026-12-10, api/mcp_dashboard.py)
+              'kura_dashboards','kura_slow_queries','kura_tasks','kura_task','kura_grab_sources','kura_grab_needs_fix'}
+        assert core<=names
+        # Installed extensions add their own tools to this server (kura-lora: api/lora_mcp.py register — scope, status,
+        # drafts, teacher sets, training requests); never an approval or a policy amendment, which stay with people.
+        import json
+        from pathlib import Path
+        state=Path(__file__).resolve().parents[1]/'.kura-extensions.json'
+        installed={e['id'] for e in json.loads(state.read_text())['extensions']} if state.exists() else set()
+        extra=names-core
+        assert all(n.startswith('lora_') for n in extra) and (not extra or 'lora' in installed),extra
+        assert not any('approve' in n or 'amend' in n for n in names),names
         async def broken(scope):raise RuntimeError('private token and database path')
         monkeypatch.setattr(A,'identity',broken)
         app=A.TokenAuthMiddleware(FastAPI())

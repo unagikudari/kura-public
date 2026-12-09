@@ -1,0 +1,13 @@
+# trainer only; installed as a symlink into ~/.config/systemd/user (with trainer-vision-judge.socket and
+# trainer-vision-judge.service.d/70-gate.conf), then systemctl --user daemon-reload.
+# kura-cc-tagger 2026-12-01 (kuralead): the judge's front door, started by trainer-vision-judge.socket. It answers
+# 503 at once while a LoRA training window holds the GPU, otherwise starts the judge and relays to 127.0.0.1:8095
+# (tagger/trainer_judge_gate.py). It exits after 20 min without a connection and then stops the judge. Stopping the
+# socket (train-window.sh does, for the training) stops it too.
+# Revert: point the socket back at trainer-vision-judge-proxy.service, rm 70-gate.conf, daemon-reload.
+[Unit]
+Description=trainer-vision-judge gate (:8094): 503 while a LoRA training holds the GPU, else start the judge and relay
+PartOf=trainer-vision-judge.socket
+[Service]
+ExecStart=/usr/bin/python3 %h/kura/tagger/trainer_judge_gate.py
+ExecStopPost=/bin/systemctl --user stop trainer-vision-judge.service

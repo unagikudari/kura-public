@@ -3,6 +3,8 @@ Description=kura tagger learning pass (README "Learning from your corrections")
 After=network-online.target kura-api.service
 
 [Service]
+# who holds a DB connection in pg_stat_activity: libpq (psycopg2) reads PGAPPNAME; %N is this unit (kura #437)
+Environment=PGAPPNAME=%N
 Type=oneshot
 WorkingDirectory=%h/kura
 EnvironmentFile=%h/kura/api/env

@@ -33,10 +33,10 @@
   {/if}
 </main></div>
 <style>
-  .page { height:100dvh;overflow-y:auto;background:var(--background); }main { max-width:760px;margin:0 auto;padding:16px; }.back { color:var(--muted);font-size:12px; }h1 { font-size:22px;margin:12px 0; }h2 { font-size:15px;margin:4px 0 10px; }
+  .page { background:var(--background); }main { max-width:47.5rem;margin:0 auto;padding:16px; }.back { color:var(--muted);font-size:12px; }h1 { font-size:22px;margin:12px 0; }h2 { font-size:15px;margin:4px 0 10px; }
   section { border:1px solid var(--line);border-radius:8px;background:var(--surface);padding:18px;margin-bottom:16px; }.intro,.muted { color:var(--muted);font-size:13px;line-height:1.6; }.notice { color:#e0be82;font-size:13px; }
   ul { margin:0 0 4px;padding-left:18px;font-size:14px;line-height:1.8; }.owner { font-size:14px;margin:0 0 16px; }
-  dl { display:grid;grid-template-columns:minmax(0,260px) minmax(0,1fr);gap:8px 12px;margin:0;font-size:13px; }dt { color:var(--muted);font-family:ui-monospace,monospace;overflow-wrap:anywhere; }dd { margin:0;overflow-wrap:anywhere; }
+  dl { display:grid;grid-template-columns:minmax(0,16.25rem) minmax(0,1fr);gap:8px 12px;margin:0;font-size:13px; }dt { color:var(--muted);font-family:ui-monospace,monospace;overflow-wrap:anywhere; }dd { margin:0;overflow-wrap:anywhere; }
   .src { font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:4px;padding:0 5px;margin-left:4px; }
-  @media(max-width:520px) { main { padding:12px; }section { padding:14px; }dl { grid-template-columns:1fr;gap:2px; }dd { margin-bottom:8px; } }
+  @media(max-width: 32.5em) { main { padding:12px; }section { padding:14px; }dl { grid-template-columns:1fr;gap:2px; }dd { margin-bottom:8px; } }
 </style>

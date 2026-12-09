@@ -1,4 +1,6 @@
+import { CAND_COOKIE, candidatesFrom, candParam } from '#lib/candidates.ts';
 import * as env from '$app/env/private';
+import { screenFetch } from '#lib/server/access.ts';
 import { gridScope, gridCookie, readGridSettings, defaultGridSettings } from '#lib/gridSettings.ts';
 import { error } from '@sveltejs/kit';
 import { messagesFor, resolveUiLocale, UI_LOCALE_COOKIE } from '#lib/i18n/index.ts';
@@ -28,18 +30,19 @@ export const load: PageServerLoad = async ({ params, url, cookies, request }) =>
   // index lookup and the nearby strip all resolve against the SAME safe set the
   // grid used — otherwise the viewer opens on the wrong neighbours.
   const safe = cookies.get('kura_safe') === '1';
-  const sp = safe ? '&safe=1' : '';
+  const candidates = candidatesFrom(cookies.get(CAND_COOKIE));
+  const sp = (safe ? '&safe=1' : '') + candParam(candidates);
 
   // Post fetch starts immediately regardless of idx availability
-  const postPromise = fetch(`${INTERNAL_API}/api/post/${id}?localize=true${safe ? '&safe=1' : ''}`);
+  const postPromise = screenFetch(`${INTERNAL_API}/api/post/${id}?localize=true${safe ? '&safe=1' : ''}`);
 
   const fetchIdx = async (): Promise<number> => {
-    const idxRes = await fetch(
+    const idxRes = await screenFetch(
       `${INTERNAL_API}/api/post/${id}/index?query=${encodeURIComponent(q)}${op}${sp}`);
     return idxRes.ok ? (await idxRes.json()).idx : 0;
   };
   const fetchNearby = async (at: number) => {
-    const res = await fetch(
+    const res = await screenFetch(
       `${INTERNAL_API}/api/posts?localize=true&query=${encodeURIComponent(q)}&offset=${Math.max(0, at - 20)}&limit=40${op}${sp}`);
     return res.ok ? await res.json() : { results: [], total: 0 };
   };
@@ -72,5 +75,5 @@ export const load: PageServerLoad = async ({ params, url, cookies, request }) =>
     }
   }
 
-  return { post, nearby, query: q, idx, sort, dir };
+  return { post, nearby, query: q, idx, sort, dir, candidates };
 };

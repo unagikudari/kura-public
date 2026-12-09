@@ -19,7 +19,10 @@ ExecStopPost=-/usr/bin/fuser -k 8001/tcp
 WorkingDirectory=%h/kura
 EnvironmentFile=%h/kura/api/env
 Environment=PYTHONUNBUFFERED=1
-ExecStart=%h/.local/share/kura-api/venv/bin/uvicorn \
+Environment=PGAPPNAME=%N
+# runtimes/current is a symlink scripts/api_runtime.py keeps on the runtime built from api/requirements.lock (kura
+# #441); `python -m uvicorn` through it, so a reload's new workers take the runtime the link points at now.
+ExecStart=%h/.local/share/kura-api/runtimes/current/bin/python -m uvicorn \
     api.main:app \
     --host 127.0.0.1 \
     --port 8001 \

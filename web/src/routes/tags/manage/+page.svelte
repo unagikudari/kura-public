@@ -1,4 +1,7 @@
 <script lang="ts">
+  import Screen from '#lib/layout/Screen.svelte';
+  import Stack from '#lib/layout/Stack.svelte';
+  import Row from '#lib/layout/Row.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import { onDestroy } from 'svelte';
   import Header from '#lib/components/Header.svelte';
@@ -186,6 +189,7 @@
 
 </script>
 
+
 <svelte:head><title>{m.tags.manage.title}</title></svelte:head>
 
 {#snippet tagCard(tag: TagDetail)}
@@ -195,12 +199,12 @@
         <img src={mediaUrl(tag.thumbnailUrl)} alt="" loading="lazy" />
       </a>
     {/if}
-    <div class="meta">
+    <Stack gap=".2rem" style="flex:1;min-width:0">
       <a class="name" href={`/?q=${encodeURIComponent(tag.names[0])}`} style="color:{tag.categoryColor}">{tag.names[0]}</a>
       {#if tag.names.length > 1}<div class="aliases" title={tag.names.slice(1).join(', ')}>{tag.names.slice(1).join(', ')}</div>{/if}
       {#if tag.description && data.view !== 'list'}<div class="desc">{tag.description}</div>{/if}
-      <div class="tag-summary"><span class="category-name">{tag.category}</span><span class="count">{m.tags.manage.usages(tag.usages)}</span></div>
-    </div>
+      <Row gap=".5rem" style="margin-top:auto"><span class="category-name">{tag.category}</span><span class="count">{m.tags.manage.usages(tag.usages)}</span></Row>
+    </Stack>
     <div class="card-actions">
       <a href={`/?q=${encodeURIComponent(tag.names[0])}`} aria-label={m.tags.manage.viewImages} title={m.tags.manage.viewImages}><Icon name="images" /></a>
       <a href={`/?mode=pools&q=${encodeURIComponent('tag:' + tag.names[0])}`} title={m.tags.manage.poolsTitle} aria-label={m.tags.manage.pools}><Icon name="pool" /></a>
@@ -210,7 +214,8 @@
   </article>
 {/snippet}
 
-<div class="page">
+<Screen bodyClass="scroll-area" busy={categoryPending} pad="0 8px max(8px, env(safe-area-inset-bottom))">
+  {#snippet head()}
   <Header showSearch={false} />
   <SectionTabs label={m.tags.common.tabsLabel} tabs={[{label: m.tags.common.tabList,href:"/tags/manage",active:true},{label:m.tags.common.tabEdit,href:editHref(),active:false}]} />
   <div class="topbar">
@@ -237,7 +242,7 @@
   {#if showLoading}<p class="category-loading" role="status">{m.tags.manage.updating}</p>{/if}
 
   {#if loadMoreError}<p role="alert">{loadMoreError}</p>{/if}
-  <div class="scroll-area" aria-busy={categoryPending}>
+  {/snippet}
     {#if tags.length === 0}
       <p class="msg">
         {m.tags.manage.noMatch}{#if activeCategory}{m.tags.manage.inCategory(activeCategory)}{/if}
@@ -262,39 +267,35 @@
         {/each}
       </div>
       {#if tags.length < total}
-        <div class="more"><button disabled={loadMoreLoading} onclick={loadMore}>{loadMoreLoading ? '…' : m.tags.manage.loadMore(tags.length, total)}</button></div>
+        <Row justify="center" style="margin:.25rem 0"><button class="more-btn" disabled={loadMoreLoading} onclick={loadMore}>{loadMoreLoading ? '…' : m.tags.manage.loadMore(tags.length, total)}</button></Row>
       {/if}
     {/if}
-  </div>
-</div>
+  </Screen>
 
 <style>
-  :global(html), :global(body) { overflow: hidden; }
 
-  .page { position: relative; display: flex; flex-direction: column; height: 100dvh; background: var(--background); color: var(--text); }
-  .scroll-area { flex: 1; min-height: 0; overflow-y: auto; padding: 0 8px max(8px, env(safe-area-inset-bottom)); }
 
   .topbar { display: flex; align-items: center; gap: var(--control-gap); flex-wrap: wrap; padding: 2px 8px; }
   .title { font-weight: 600; color: #bbb;  font-size: 14px; }
   .search-wrap { flex: 1; min-width: 12rem; }
   .search-wrap input { width: 100%; max-width: 26rem; box-sizing: border-box; min-height: var(--control-height); font-size: 16px; background: var(--surface); color: var(--text); border: 1px solid var(--surface-hover); border-radius: var(--control-radius); padding: 0 var(--control-padding-x); }
   .stat { font-size: var(--control-count-font); color: var(--muted); }
-  .category-tabs { display: flex; flex-shrink: 0; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: thin; border-bottom: 1px solid var(--line); padding: 0 8px; gap: 4px; }
+  .category-tabs { display: flex; flex-wrap: wrap; flex-shrink: 0; border-bottom: 1px solid var(--line); padding: 0 8px; gap: 4px; }
   .category-tab { display: inline-flex; flex-shrink: 0; align-items: center; justify-content: center; min-height: var(--control-height); padding: 4px 12px; box-sizing: border-box; border-bottom: 3px solid transparent; color: var(--muted); text-decoration: none; white-space: nowrap; font-size: var(--control-font); }
   .category-tab:hover { color: var(--text); background: var(--surface); }
   .category-tab.active { color: var(--text); border-bottom-color: var(--c, var(--accent)); background: var(--surface); font-weight: 600; }
   .category-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
-  .category-loading { position: absolute; right: 12px; bottom: max(12px, env(safe-area-inset-bottom)); z-index: 5; max-width: calc(100% - 24px); box-sizing: border-box; margin: 0; padding: 6px 10px; background: var(--surface-raised); border: 1px solid var(--line); border-radius: var(--control-radius); box-shadow: var(--shadow); color: var(--text); font-size: var(--control-font); pointer-events: none; }
+  .category-loading { position: absolute; right: 12px; bottom: max(12px, env(safe-area-inset-bottom)); z-index: 5; max-width: calc(100% - 1.5rem); box-sizing: border-box; margin: 0; padding: 6px 10px; background: var(--surface-raised); border: 1px solid var(--line); border-radius: var(--control-radius); box-shadow: var(--shadow); color: var(--text); font-size: var(--control-font); pointer-events: none; }
   .msg { color: var(--muted); }
   .cross-cat { background: #1a2a3a; color: #6ab0ff; border: 1px solid #3a5a7a; border-radius: var(--control-radius); padding: 0 var(--control-padding-x); margin-left: 0.4rem; cursor: pointer; font-size: 0.8rem;  min-height: var(--control-compact-height);  box-sizing: border-box; }
   .cross-cat:hover { border-color: #6ab0ff; }
 
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 400px), 1fr)); gap: var(--control-gap); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 25rem), 1fr)); gap: var(--control-gap); }
   /* 関係クラスタの囲み: メンバーカードを隣接させて括るだけ — カードは従来のまま。
      排他を含む族 = 破線 (「同時にひとつ」の隠喩)、関連のみ = 実線。 */
   .rel-group {
     grid-column: 1 / -1;
-    display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 400px), 1fr)); gap: var(--control-gap);
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 25rem), 1fr)); gap: var(--control-gap);
     padding: 4px; border-radius: var(--control-radius);
     border: 1px solid #3a5a7a; background: rgba(58, 90, 122, 0.06);
   }
@@ -309,10 +310,9 @@
   .rel-group.excl .rel-title { color: #c08080; }
   .card { display: flex; align-items: stretch; position: relative; gap: 6px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--control-radius); padding: 4px; text-decoration: none; color: inherit; transition: border-color 0.12s; overflow: hidden; }
   .card:hover { border-color: #4a4a4a; background: var(--surface-raised); }
-  .thumb { flex: 0 0 168px; width: 168px; height: 168px; border-radius: var(--control-radius); overflow: hidden; background: #0e0e0e; display: flex; align-items: center; justify-content: center; }
+  .thumb { flex: 0 0 10.5rem; width: 10.5rem; height: 168px; border-radius: var(--control-radius); overflow: hidden; background: #0e0e0e; display: flex; align-items: center; justify-content: center; }
   .thumb img { width: 100%; height: 100%; object-fit: cover; }
 
-  .meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 0.2rem; padding: 0; }
   .name { text-decoration: none; font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .aliases { font-size: 0.74rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .desc { font-size: 0.8rem; color: #9a9a9a; display: -webkit-box; -webkit-line-clamp: 3; line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
@@ -320,7 +320,6 @@
 
   .display-choice { display: inline-flex; align-items: center; gap: 4px; font-size: var(--control-font); color: var(--muted); }
   .display-choice select { min-height: var(--control-height); background: var(--surface); color: var(--text); border: 1px solid var(--line); border-radius: var(--control-radius); padding: 0 6px; font: inherit; }
-  .tag-summary { display: flex; flex-wrap: wrap; gap: 8px; margin-top: auto; align-items: center; }
   .category-name { font-size: var(--control-font); color: var(--muted); }
   .card-actions { display: flex; flex-direction: column; gap: 6px; justify-content: center; flex-shrink: 0; }
   .card-actions a { min-height: var(--control-height); display: inline-flex; align-items: center; justify-content: center; padding: 0 8px; border: 1px solid var(--line); border-radius: var(--control-radius); color: var(--accent); text-decoration: none; font-size: var(--control-font); }
@@ -329,25 +328,22 @@
   .compact .card { min-height: 52px; padding: 6px 8px; }
   .compact .card-actions { flex-direction: row; align-items: center; }
   .compact .name { white-space: normal; overflow-wrap: anywhere; }
-  @media (max-width: 360px) { .compact .card-actions { flex-basis: 100%; } }
-  @media (max-width: 600px) { .card { flex-wrap: wrap; } .card-actions { flex-direction: row; width: 100%; justify-content: flex-end; } .compact .card-actions { width: auto; } }
+  @media (max-width: 22.5em) { .compact .card-actions { flex-basis: 100%; } }
+  @media (max-width: 37.5em) { .card { flex-wrap: wrap; } .card-actions { flex-direction: row; width: 100%; justify-content: flex-end; } .compact .card-actions { width: auto; } }
 
-  .more { display: flex; justify-content: center; margin: 4px 0; }
-  .more button { background: var(--surface); color: #999; border: 1px solid var(--surface-hover); border-radius: var(--control-radius); padding: 0 var(--control-padding-x); cursor: pointer;  min-height: var(--control-height);  box-sizing: border-box; }
-  .more button:hover:not(:disabled) { border-color: var(--muted); }
-  .more button:disabled { opacity: 0.5; }
+  .more-btn { background: var(--surface); color: #999; border: 1px solid var(--surface-hover); border-radius: var(--control-radius); padding: 0 var(--control-padding-x); cursor: pointer;  min-height: var(--control-height);  box-sizing: border-box; }
+  .more-btn:hover:not(:disabled) { border-color: var(--muted); }
+  .more-btn:disabled { opacity: 0.5; }
 
-  .scroll-area { padding-bottom: max(1.5rem, env(safe-area-inset-bottom));  padding: 0 8px max(8px, env(safe-area-inset-bottom)); }
   .title { color: var(--text); font-size: 14px; }
   .desc { line-height: 1.65; }
-  @media (max-width: 600px) {
+  @media (max-width: 37.5em) {
     .topbar { gap: var(--control-gap); padding: 2px 8px; }
     .search-wrap { flex-basis: 100%; order: 1; min-width: 0; }
     .search-wrap input { max-width: none; min-height: var(--control-height);  padding: 0 var(--control-padding-x);  border-radius: var(--control-radius);  box-sizing: border-box; }
-    .scroll-area { padding-inline: 12px;  padding: 0 8px max(8px, env(safe-area-inset-bottom)); }
-    .cross-cat, .more button { min-height: var(--control-compact-height);  padding: 0 var(--control-padding-x);  border-radius: var(--control-radius);  box-sizing: border-box; }
+    .cross-cat, .more-btn { min-height: var(--control-compact-height);  padding: 0 var(--control-padding-x);  border-radius: var(--control-radius);  box-sizing: border-box; }
     .card { gap: 6px; padding: 4px; }
-    .thumb { flex-basis: 104px; width: 104px; height: 130px; }
+    .thumb { flex-basis: 6.5rem; width: 6.5rem; height: 130px; }
     .name { white-space: normal; overflow-wrap: anywhere; line-height: 1.4;  font-size: 13px; }
   }
 

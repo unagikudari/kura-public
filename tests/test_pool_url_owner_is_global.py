@@ -38,6 +38,7 @@ import urllib.request
 from pathlib import Path
 
 import pytest
+from conftest import REAL_HOME  # the real home, read only (tests run in their own HOME)
 
 REPO = Path(__file__).resolve().parent.parent
 API_BASE = os.environ.get("KURA_API_BASE", "http://127.0.0.1:8001").rstrip("/")
@@ -56,7 +57,7 @@ def _auth_header() -> dict:
     """
     import base64
     env = {}
-    for line in (Path.home() / "kura" / "api" / "env").read_text(encoding="utf-8").splitlines():
+    for line in (REAL_HOME / "kura" / "api" / "env").read_text(encoding="utf-8").splitlines():
         if "=" in line and not line.strip().startswith("#"):
             k, _, v = line.strip().partition("=")
             env[k] = v.strip('"').strip("'")

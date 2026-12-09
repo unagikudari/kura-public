@@ -5,7 +5,7 @@ declare global {
 		// interface Error {}
 		// interface Locals {}
 		// interface PageData {}
-		interface PageState { kuraLightbox?: boolean; lb?: number; lbp?: number; }
+		interface PageState { kuraLightbox?: boolean; lb?: number; lbp?: number; loraFamily?: string; loraCategory?: string; }
 		// interface Platform {}
 	}
 }

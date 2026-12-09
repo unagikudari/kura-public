@@ -65,6 +65,7 @@ def test_search_scope_equivalence_and_bounded_fallback(search_database, monkeypa
                     actual = P._apply_pool_filters(sa.select(P.Pool.pool_id),*terms,hide,resolved)
                     assert set((await db.execute(actual)).scalars()) == set((await db.execute(legacy)).scalars())
         optimized = P._pool_search_candidates
+        P._candidate_memo.clear(); monkeypatch.setattr(P,'CANDIDATE_TTL_S',0)    # each case computes its own
         async def relational(db, base):
             return None
         async with sessions() as db:
@@ -84,18 +85,17 @@ def test_search_scope_equivalence_and_bounded_fallback(search_database, monkeypa
             actual = await P.list_pools(**args)
             assert actual.total == 1 and actual.totalBytes == 300
             assert [r.id for r in actual.results] == [2]
-            # Boundary accepts the whole set, never a truncated total/page.
+            # The candidates are the whole set, computed once: never truncated, whatever the limit (#254).
             base = sa.select(P.Pool)
-            monkeypatch.setattr(P,'POOL_SEARCH_CANDIDATE_LIMIT',8)
+            monkeypatch.setattr(P,'POOL_SEARCH_CANDIDATE_LIMIT',1)
             assert len(await optimized(db,base)) == 8
-            monkeypatch.setattr(P,'POOL_SEARCH_CANDIDATE_LIMIT',7)
-            assert await optimized(db,base) is None
             args['query']='artist'
             monkeypatch.setattr(P,'_pool_search_candidates',relational)
             expected = await P.list_pools(**args)
             monkeypatch.setattr(P,'_pool_search_candidates',optimized)
-            monkeypatch.setattr(P,'POOL_SEARCH_CANDIDATE_LIMIT',1)
-            assert (await P.list_pools(**args)).model_dump() == expected.model_dump()
+            broad = (await P.list_pools(**args)).model_dump()
+            # a search keeping more pools than the limit: same total and page, no total size (it is no use in a list)
+            assert broad['totalBytes'] == 0 and {**broad, 'totalBytes': expected.totalBytes} == expected.model_dump()
     run(search_database,scenario)
 
 
@@ -148,3 +148,22 @@ def test_hidden_pools_are_excluded_from_discovery_and_activity(search_database, 
             assert [(e['pool_id'], e['post_ids']) for e in events] == [(2, [2])]
 
     run(search_database, scenario)
+
+
+def test_a_search_is_remembered_for_minutes(monkeypatch):
+    import asyncio
+    from api.routers import pools as P
+    calls = []
+    async def fake(db, base):
+        calls.append(1); return [3, 2, 1]
+    monkeypatch.setattr(P, '_pool_search_candidates', fake)
+    P._candidate_memo.clear()
+    key = ('censored', False, False, False)
+    assert asyncio.run(P._remembered_candidates(None, None, key)) == [3, 2, 1]
+    assert asyncio.run(P._remembered_candidates(None, None, key)) == [3, 2, 1] and len(calls) == 1
+    asyncio.run(P._remembered_candidates(None, None, ('censored', True, False, False)))
+    assert len(calls) == 2                                  # safe mode is its own search
+    monkeypatch.setattr(P, 'CANDIDATE_TTL_S', 0)
+    asyncio.run(P._remembered_candidates(None, None, key))
+    assert len(calls) == 3
+    P._candidate_memo.clear()

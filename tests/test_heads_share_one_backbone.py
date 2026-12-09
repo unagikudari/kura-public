@@ -34,12 +34,13 @@ import sys
 from pathlib import Path
 
 import pytest
+from conftest import REAL_HOME  # the real home, read only (tests run in their own HOME)
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 ARTIFACTS = Path(os.environ.get("KURA_ARTIFACT_DIR",
-                                Path.home() / ".cache" / "kura-tagger" / "artifacts"))
+                                REAL_HOME / ".cache" / "kura-tagger" / "artifacts"))
 
 
 def _bundles(n: int = 3) -> list[str]:

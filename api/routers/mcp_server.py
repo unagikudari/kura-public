@@ -121,3 +121,19 @@ async def kura_whats_happening() -> str:
         "tagging_queue": queue,
         "reconciler": reconciler[0] if reconciler else None,
     })
+
+
+# The library: posts, tags, pools — with the caller's own token (#178, api/mcp_library.py)
+from api import mcp_library as _mcp_library  # noqa: E402
+_mcp_library.register(mcp)
+
+# Dashboard information, read-only (land acceptance 2026-12-10, api/mcp_dashboard.py):
+# the dashboards' cards, the slow-query watch's snapshot, and the task table's read side.
+from api import mcp_dashboard as _mcp_dashboard  # noqa: E402
+_mcp_dashboard.register(mcp)
+
+# Installed extensions add their tools here (extension_hooks.mcp_tools; with none installed, /mcp offers the tools above
+# only). A failing extension stops the start-up with its name.
+from api import extension_hooks as _extension_hooks  # noqa: E402
+
+EXTENSION_TOOLS = _extension_hooks.mcp_tools(mcp)

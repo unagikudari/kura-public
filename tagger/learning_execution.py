@@ -2,6 +2,7 @@
 from __future__ import annotations
 from contextlib import asynccontextmanager
 import json
+import re
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
@@ -37,6 +38,35 @@ async def measurement_lock(db, event_id):
             # A connection with a session advisory lock must never return to
             # the pool. Invalidate even if the observer is cancelled.
             await conn.invalidate()
+
+
+def interrupted_reason(info):
+    """The lifecycle reason of a concluded interrupted attempt (one line, numbers kept)."""
+    done, total = info.get("features_done"), info.get("features_total")
+    progress = f" at {done}/{total} features" if done is not None and total else ""
+    why = info.get("unit_result") or info.get("receipt_reason") or "stopped"
+    return (f"interrupted: {info.get('stage', 'measure')} stopped{progress} ({why}); "
+            f"a new training event resumes from these features")
+
+
+def refusal(outcome) -> dict:
+    """The observation of a job the worker turned away: its type (disk_free, memory, unreachable) and words."""
+    detail = str((outcome or {}).get("detail") or "")
+    reason = str((outcome or {}).get("reason") or "")
+    kind = ("disk_free" if "bytes free" in detail else
+            "memory" if re.search(r"memory|OOM", detail + reason, re.I) else "unreachable")
+    return {"phase": "refused", "kind": kind, "reason": reason[:80], "detail": detail[:160]}
+
+
+async def _conclude_interrupted(db, tag, lease, advance, info):
+    """Back to candidate instead of retrying an attempt the cycle will never resume
+    (dedicated_cycle 'preserve attempt'); the reconciler opens a new event whose job is
+    seeded with this attempt's features (remote_learning.predecessor)."""
+    from api.tagger_core.transitions import record_lifecycle_event
+    await record_lifecycle_event(db, tag=tag, from_stage="training", to_stage="candidate",
+                                 reason=interrupted_reason(info), lease=lease)
+    await advance("settle")
+    return "settled"
 
 
 async def run(tag, event_id, state, state_path, args):
@@ -94,6 +124,13 @@ async def _run(tag, event_id, state, state_path, args, claim):
                         return "human"
                 return "moved"
             if row and not row["due"]:
+                if remote and row["reason"]=="child_failed":
+                    # An attempt that cannot finish is concluded even during back-off;
+                    # waiting a day would only repeat "stopped without result".
+                    from tagger.remote_learning import probe_interrupted
+                    info=await asyncio.to_thread(probe_interrupted,tag,event_id)
+                    if info is not None:
+                        return await _conclude_interrupted(db,tag,lease,advance,info)
                 return "backoff"
             payload=row["pending_payload"] if row else None
             worker = getattr(args, "worker_profile", None)
@@ -133,6 +170,16 @@ async def _run(tag, event_id, state, state_path, args, claim):
                     await db.rollback()
                     if not queued or current is None or current["revision"] != row["revision"]:
                         return "moved"
+                    # #295 2f (a): what the job directory knows (dispatched, launches, out-of-memory stops, progress)
+                    # becomes steps of this execution, each fact once; the files stay the job's working material
+                    try:
+                        from tagger.learning_facts import record_job_facts
+                        written = await record_job_facts(db, tag, event_id, advance)
+                        if written:
+                            learn.log("learning_facts.recorded", tag=tag, ev=event_id, n=written)
+                    except Exception as e:  # noqa: BLE001 - a record of the files never fails the measurement
+                        await db.rollback()
+                        learn.log("learning_facts.failed", tag=tag, ev=event_id, error=f"{type(e).__name__}: {e}"[:200])
                 kind=(outcome or {}).get("outcome")
                 payload=(outcome or {}).get("registration")
                 if payload is None:
@@ -153,6 +200,19 @@ async def _run(tag, event_id, state, state_path, args, claim):
                             reason="settled: GT unchanged since the last registration",lease=lease)
                         await advance("settle")
                         return "settled"
+                    if kind=="unreachable":
+                        # The worker node did not answer: nothing failed, nothing is counted.
+                        # The event stays where it is and the next pass tries again — and the refusal is recorded,
+                        # so a worker that turns every job away shows (12-05..12-07: a worker refused every measurement
+                        # for two days, 'less than … bytes free', and nothing showed; the lead 12-07)
+                        try:
+                            await advance("progress", refusal(outcome))
+                        except Exception as e:  # noqa: BLE001 - the record never fails the pass
+                            await db.rollback()
+                            learn.log("refusal.record_failed", tag=tag, ev=event_id, error=str(e)[:120])
+                        return "unreachable"
+                    if kind=="interrupted":
+                        return await _conclude_interrupted(db,tag,lease,advance,outcome.get("interruption") or {})
                     if kind=="noop":
                         await advance("child_failed")
                         return "failed"

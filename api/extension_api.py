@@ -74,7 +74,7 @@ async def upload(db, file, *, record=None, **fields):
 
     async def handle(data):
         return upload_response(await store(db, data, record=record, filename=file.filename, **fields))
-    return await receive(file, handle)
+    return await receive(file, handle, db=db)
 
 
 __all__ = ["CORE_API", "adopt_posts_by_source", "canonical_source_url", "ensure_pool",

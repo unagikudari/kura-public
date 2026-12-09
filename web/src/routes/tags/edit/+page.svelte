@@ -1,4 +1,6 @@
 <script lang="ts">
+  import Screen from '#lib/layout/Screen.svelte';
+  import Row from '#lib/layout/Row.svelte';
   import { platforms as sitePlatforms, uncensoredCapable as siteUncensoredCapable } from '#lib/site.ts';
   import { untrack, onDestroy } from 'svelte';
   import { catalogParams, readTagCleanup, categoryTabScroll } from '#lib/tagCatalog.ts';
@@ -315,9 +317,11 @@
   }
 </script>
 
+
 <svelte:head><title>{m.tags.edit.title}</title></svelte:head>
 
-<div class="page">
+<Screen bodyClass="scroll-area" pad="0 0 env(safe-area-inset-bottom)" style="font-size:.9rem">
+  {#snippet head()}
   <Header showSearch={false} />
   <SectionTabs label={m.tags.common.tabsLabel} tabs={[{label: m.tags.common.tabList,href:"/tags/manage",active:false},{label:m.tags.common.tabEdit,href:"/tags/edit",active:true}]} />
   <div class="topbar">
@@ -352,7 +356,7 @@
         >{cat.name}</button>
       {/each}
     </nav>
-  <div class="scroll-area">
+  {/snippet}
     {#if loading}
       <div class="status-msg">{m.tags.common.loading}</div>
     {:else if tags.length === 0}
@@ -401,22 +405,22 @@
                       <div class="panel-col">
                         <div class="panel-label">{m.tags.edit.namesLabel}</div>
                         {#each editNames as _n, i}
-                          <div class="name-row">
+                          <Row class="name-row" gap=".4rem">
                             <span class="badge" class:alias={i > 0}>{i === 0 ? m.tags.edit.primaryBadge : m.tags.edit.aliasBadge}</span>
                             <input class="name-input" bind:value={editNames[i]} placeholder={i === 0 ? m.tags.edit.primaryPlaceholder : m.tags.edit.aliasPlaceholder} />
                             {#if i > 0}<button class="rm-btn" onclick={() => removeAlias(i)} aria-label={m.tags.edit.removeAlias} title={m.tags.edit.removeAlias}>×</button>{/if}
-                          </div>
+                          </Row>
                         {/each}
                         <button class="link-btn" onclick={addAlias} aria-label={m.tags.edit.addAlias} title={m.tags.edit.addAlias}>＋</button>
                       </div>
                       <div class="panel-col">
                         <div class="panel-label">{m.tags.edit.localizedLabel}</div>
                         {#each editLocalizations as row, i}
-                          <div class="name-row">
+                          <Row class="name-row" gap=".4rem">
                             <input aria-label={m.tags.edit.localeCode} class="name-input" bind:value={row.locale} placeholder="ja / en / zh-hant" maxlength="35" />
                             <input aria-label={m.tags.edit.localizedName} class="name-input" bind:value={row.name} placeholder={m.tags.edit.displayNamePlaceholder} maxlength="128" />
                             <button class="rm-btn" aria-label={m.tags.edit.removeLocalized} onclick={() => editLocalizations = editLocalizations.filter((_, idx) => idx !== i)}>×</button>
-                          </div>
+                          </Row>
                         {/each}
                         <button class="link-btn" onclick={() => editLocalizations = [...editLocalizations, { locale: '', name: '' }]} aria-label={m.tags.edit.addLocale} title={m.tags.edit.addLocale}>＋🌐</button>
                       </div>
@@ -506,7 +510,7 @@
                           <div class="panel-label">{m.tags.edit.noLinks}</div>
                         {/if}
 
-                        <div class="nl-form">
+                        <Row gap=".4rem" style="margin-top:.3rem">
                           <select class="nl-sel" bind:value={nlPlatform}
                             onchange={() => { nlUncensored = UNCENSORED_CAPABLE.has(nlPlatform) ? '1' : (nlPlatform === 'other' ? 'unknown' : '0'); }}>
                             {#each PLATFORMS as p}<option value={p}>{p}</option>{/each}
@@ -519,7 +523,7 @@
                           </select>
                           <label class="nl-ver"><input type="checkbox" bind:checked={nlVerified} /> {m.tags.edit.verify}</label>
                           <button class="save-btn" disabled={nlSaving} onclick={() => addLink(tag)}>{nlSaving ? '…' : m.tags.edit.add}</button>
-                        </div>
+                        </Row>
                       {/if}
                       {#if linksError}<div class="err">{linksError}</div>{/if}
                     </div>
@@ -540,22 +544,11 @@
         </div>
       {/if}
     {/if}
-  </div>
-</div>
+  </Screen>
 
 <style>
-  :global(html), :global(body) { overflow: hidden; }
 
-  .page {
-    display: flex;
-    flex-direction: column;
-    height: 100dvh;
-    background: var(--background);
-    color: var(--text);
-    font-size: 0.9rem;
-  }
 
-  .scroll-area { flex: 1; min-height: 0; overflow-y: auto; }
 
   /* topbar */
   .topbar label { display: inline-flex; gap: 4px; align-items: center; color: var(--muted); font-size: var(--control-font); }
@@ -573,7 +566,7 @@
   .title { font-weight: 600; color: #bbb;  font-size: 14px; }
   .links-nav { color: var(--accent); text-decoration: none; font-size: 0.82rem; white-space: nowrap; }
   .links-nav:hover { text-decoration: underline; }
-  .search-wrap { flex: 1; max-width: 340px; }
+  .search-wrap { flex: 1; max-width: 21.25rem; }
   .search-wrap input {
     width: 100%;
     padding: 0 var(--control-padding-x);
@@ -588,8 +581,8 @@
 
   /* Match the management category strip without taking height from editing. */
   .cat-bar {
-    display: flex;
-    flex-shrink: 0; overflow-x: auto; scrollbar-width: thin;
+    display: flex; flex-wrap: wrap;   /* #289: tabs wrap; only comparison tables scroll sideways */
+    flex-shrink: 0;
     gap: 4px;
     padding: 0 8px;
     border-bottom: 1px solid var(--input);
@@ -695,7 +688,6 @@
   .panel-col--btns { justify-content: flex-end; gap: 0.4rem; flex-direction: row; align-self: flex-end; }
   .panel-label { font-size: 0.72rem; color: var(--muted); }
 
-  .name-row { display: flex; align-items: center; gap: 0.4rem; }
   .badge {
     font-size: 0.68rem;
     padding: 0.1rem 0.3rem;
@@ -712,7 +704,7 @@
     color: var(--text);
     border-radius: var(--control-radius);
     font-size: 0.85rem;
-    width: 240px; max-width: 100%; min-width: 0; box-sizing: border-box;
+    width: 15rem; max-width: 100%; min-width: 0; box-sizing: border-box;
    min-height: var(--control-height); }
   .rm-btn { background: none; border: none; color: var(--muted); cursor: pointer; font-size: 0.95rem;  min-height: var(--control-compact-height);  padding: 0 var(--control-padding-x);  border-radius: var(--control-radius);  box-sizing: border-box; }
   .rm-btn:hover { color: #e05050; }
@@ -725,7 +717,7 @@
     color: var(--text);
     border-radius: var(--control-radius);
     font-size: 0.85rem;
-    width: 160px;
+    width: 10rem;
    min-height: var(--control-height);  box-sizing: border-box; }
   .panel-textarea {
     padding: 0.28rem 0.55rem;
@@ -735,7 +727,7 @@
     border-radius: var(--control-radius);
     font-size: 0.85rem;
     resize: vertical;
-    width: 280px; max-width: 100%; box-sizing: border-box;
+    width: 17.5rem; max-width: 100%; box-sizing: border-box;
     font-family: inherit;
   }
   /* merge autocomplete (input+dropdown) の見た目は TagSuggestInput の
@@ -795,20 +787,17 @@
   .unc-badge.unc { border-color: #2e7d32; background: #14301a; color: #7fd48a; }
   .unc-badge.cen { border-color: #7d2e2e; background: #301414; color: #e08a8a; }
   .ver-badge.on { border-color: #b58900; background: #302814; color: #e0c060; }
-  .nl-form { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; margin-top: 0.3rem; }
   .nl-sel { background: var(--surface); color: #ccc; border: 1px solid var(--surface-hover); border-radius: var(--control-radius); padding: 0 var(--control-padding-x); font-size: 0.8rem;  min-height: var(--control-height);  box-sizing: border-box; }
   .nl-url { flex: 1; min-width: 12rem; background: var(--surface); color: var(--text); border: 1px solid var(--surface-hover); border-radius: var(--control-radius); padding: 0 var(--control-padding-x); font-size: 0.8rem;  min-height: var(--control-height);  box-sizing: border-box; }
   .nl-ver { color: #999; font-size: 0.78rem; display: flex; align-items: center; gap: 0.2rem; }
 
   .title { color: var(--text); font-size: 14px; }
   .panel-col { min-width: 0; max-width: 100%;  gap: var(--control-gap); }
-  .name-row { min-width: 0; }
   .tag-name, .aliases { overflow-wrap: anywhere; }
   .save-btn:not(.red) { background: var(--accent); border-color: var(--accent); color: var(--input); }
   .save-btn:not(.red):hover:not(:disabled) { background: #eed6a8; }
   .save-btn, .cancel-btn { min-height: var(--control-height);  padding: 0 var(--control-padding-x);  border-radius: var(--control-radius);  box-sizing: border-box; }
-  .scroll-area { padding-bottom: env(safe-area-inset-bottom); }
-  @media (max-width: 700px) {
+  @media (max-width: 43.75em) {
     .topbar { gap: var(--control-gap); padding: 2px 8px; }
     .search-wrap { order: 1; flex-basis: 100%; max-width: none; }
     .stat { margin-left: 0;  font-size: var(--control-count-font); }
@@ -827,8 +816,7 @@
     .panel { padding: 4px 8px; gap: 6px; }
     .panel-col { width: 100%;  gap: var(--control-gap); }
     .panel-col--btns { justify-content: flex-start; }
-    .name-row { display: flex; flex-wrap: wrap; }
-    .name-input { flex: 1 1 100px; width: auto;  min-height: var(--control-height);  padding: 0 var(--control-padding-x);  border-radius: var(--control-radius);  box-sizing: border-box; }
+    .name-input { flex: 1 1 6.25rem; width: auto;  min-height: var(--control-height);  padding: 0 var(--control-padding-x);  border-radius: var(--control-radius);  box-sizing: border-box; }
     .panel-textarea { width: 100%; }
     .panel-select, .name-input, .panel-textarea, .nl-sel, .nl-url { font-size: 16px; min-height: var(--control-height);  padding: 0 var(--control-padding-x);  border-radius: var(--control-radius);  box-sizing: border-box; }
     .save-btn, .cancel-btn, .load-more-btn { min-height: var(--control-height);  padding: 0 var(--control-padding-x);  border-radius: var(--control-radius);  box-sizing: border-box; }
@@ -839,7 +827,7 @@
   }
 
   @media (pointer: coarse) {
-    .act-btn, .rm-btn { min-height: 44px; min-width: 44px; }
+    .act-btn, .rm-btn { min-height: 44px; min-width: 2.75rem; }
     .panel-select, .name-input, .panel-textarea, .nl-sel, .nl-url { font-size: 16px; }
   }
 </style>

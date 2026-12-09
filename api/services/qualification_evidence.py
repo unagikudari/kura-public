@@ -85,7 +85,7 @@ async def runtime_report_coverage(db, registration_id, *, runtime_plan=None):
             LIMIT 1
         ) r ON true
         WHERE NOT e.opportunistic
-        ORDER BY e.host
+        ORDER BY e.host, e.profile
     """), {"id": registration_id, "context": context_sha})).mappings().all()
     if runtime_plan is not None:
         contract.require(

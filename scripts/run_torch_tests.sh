@@ -27,13 +27,21 @@ PYTEST_PY="${KURA_TEST_PY:-$HOME/.local/share/kura-api/venv/bin/python}"
 # torch を持つ site-packages を探す。見つからなければ **skip ではなく失敗** させる。
 # 見つからないことを「torch テストは無かった」と読ませないため。
 TORCH_SP=""
-for cand in "$HOME/tagger-heads/.venv314" "$HOME/.local/share/comfyui-venv" "$HOME/ComfyUI/.venv" "$HOME/kura1-detect-venv"; do
+# The tagger's own venv first: the tagger tests import onnxruntime as well as torch (the full pipeline's tests,
+# 12-05), and ComfyUI's venv has no onnxruntime — borrowing it made those tests a collection error.
+for cand in "$HOME/.local/share/kura-tagger/venv" "$HOME/tagger-heads/.venv314" "$HOME/.local/share/comfyui-venv" "$HOME/ComfyUI/.venv" "$HOME/kura1-detect-venv"; do
     sp="$cand/lib/python3.14/site-packages"
-    if [ -d "$sp/torch" ]; then TORCH_SP="$sp"; break; fi
+    if [ -d "$sp/torch" ] && [ -d "$sp/onnxruntime" ]; then TORCH_SP="$sp"; break; fi
 done
+if [ -z "$TORCH_SP" ]; then   # no venv with both: take one with torch, and the tests that need onnxruntime say so
+    for cand in "$HOME/tagger-heads/.venv314" "$HOME/.local/share/comfyui-venv" "$HOME/ComfyUI/.venv" "$HOME/kura1-detect-venv"; do
+        sp="$cand/lib/python3.14/site-packages"
+        if [ -d "$sp/torch" ]; then TORCH_SP="$sp"; break; fi
+    done
+fi
 if [ -z "$TORCH_SP" ]; then
     echo "[torch-gate] FAIL: torch を持つ site-packages が見つからない。" >&2
-    echo "  探した場所: ~/tagger-heads/.venv314, ~/.local/share/comfyui-venv, ~/ComfyUI/.venv, ~/kura1-detect-venv" >&2
+    echo "  探した場所: ~/.local/share/kura-tagger/venv, ~/tagger-heads/.venv314, ~/.local/share/comfyui-venv, ~/ComfyUI/.venv, ~/kura1-detect-venv" >&2
     echo "  ここで skip すると、損失の意味を変える変更が無検査で通る。" >&2
     exit 1
 fi

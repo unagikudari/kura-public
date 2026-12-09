@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 
 # **router を import する前に**走らせる。venv が requirements と同期していないと
 # 症状は router の中の ModuleNotFoundError として出るので、原因 (venv が古い) に
-# 辿り着けない。trainer の kura-api が 8 時間落ちた実害がこれ (2026-07-30)。
+# 辿り着けない。replica の kura-api が 8 時間落ちた実害がこれ (2026-07-30)。
 # 既定は警告だけ — 検査の誤検知で自分が停止を作らないため (api/deps_check.py 参照)。
 from api import deps_check as _deps_check
 
@@ -26,6 +26,9 @@ from api.db.session import engine
 from api.routers import (
     auth,
     censor,
+    censor_twins,
+    tag_provenance,
+    source_declarations,
     client_timing,
     activity,
     info,
@@ -514,8 +517,9 @@ async def lifespan(app: FastAPI):
                 await _lock_conn.commit()
         if pre_head is not None and post_head is not None and pre_head != post_head:
             # issue #52 層 2: merge → deploy は必ずここを通るので、新 head の検知点
-            # はこの前後比較が最小。propagation task (runbook テンプレ、台帳段込み)
-            # を自動 dispatch する。fail-soft — broker 不達で起動は止めない。
+            # はこの前後比較が最小。publisher-only の区間は replica の台帳をここから
+            # ssh で進め、DDL を持つ区間は「要手動伝播」として fleet health に出す
+            # (2026-11-29: 依頼先の broker は退役)。別 thread で走り、起動は止めない。
             from api.replica_propagation import dispatch_propagation
             dispatch_propagation(pre_head, post_head)
     await _assert_runtime_role_unprivileged()
@@ -527,8 +531,23 @@ async def lifespan(app: FastAPI):
     if _DB_ROLE != "rehearsal":   # boot hooks prepare a working node (cookies.txt); a rehearsal is not one
         async with async_session() as _db:
             await site_hooks.run_boot_hooks(_db)
-    async with mcp_server.mcp.session_manager.run(), collector_mcp.mcp.session_manager.run():
-        yield
+    import asyncio as _asyncio
+    from api import inflight as _inflight
+    _watcher = _asyncio.create_task(_inflight.watch())
+    _stalls = _asyncio.create_task(_inflight.watch_loop())   # event-loop stalls with what held them (#579)
+    _warm = None
+    # the largest tags' search totals, so the owner's first search does not count them — on the screen workers only
+    if _DB_ROLE != "rehearsal" and os.environ.get("KURA_API_ROLE") != "machine":
+        from api.routers.posts import warm_search_totals_forever
+        _warm = _asyncio.create_task(warm_search_totals_forever(async_session))
+    try:
+        async with mcp_server.mcp.session_manager.run(), collector_mcp.mcp.session_manager.run():
+            yield
+    finally:
+        _watcher.cancel()
+        _stalls.cancel()
+        if _warm is not None:
+            _warm.cancel()
 
 
 app = FastAPI(title="kura", version="0.1.0", docs_url="/api/docs", openapi_url="/api/openapi.json", lifespan=lifespan)
@@ -537,6 +556,8 @@ from api.access import CommandAuthMiddleware
 from api.services.upload_input import UploadBodyLimit
 app.add_middleware(UploadBodyLimit)
 app.add_middleware(CommandAuthMiddleware)
+# Outermost: sees every request and its exception (api/inflight.py, kuralead 2026-11-29).
+from api.inflight import InflightMiddleware  # noqa: E402
 
 
 # ── llm-friendly errors (BOOTSTRAP_COMMON: 裸の error code は dead-end で禁止) ──
@@ -623,18 +644,37 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.add_middleware(InflightMiddleware)   # added last = outermost
+
 app.include_router(auth.router)
 app.include_router(posts.router)
 app.include_router(post_variant.router)
 app.include_router(pools.router)
+from api.routers import pool_png as _pool_png  # noqa: E402
+app.include_router(_pool_png.router)
+from api.routers import dashboards_index as _dashboards_index  # noqa: E402
+app.include_router(_dashboards_index.router)
 app.include_router(similar.router)
 app.include_router(tags.router)
 app.include_router(censor.router)
+app.include_router(censor_twins.router)
+app.include_router(tag_provenance.router)
+app.include_router(source_declarations.router)   # #500: a source's own declaration about a post
 app.include_router(info.router)
 app.include_router(client_timing.router)
 app.include_router(activity.router)
 app.include_router(operator_settings.router)
+from api.routers import tasks as _tasks
+app.include_router(_tasks.router)
+from api.routers import rulings as _rulings
+app.include_router(_rulings.router)
+from api.routers import tag_groups as _tag_groups
+app.include_router(_tag_groups.router)
+from api.routers import nodes as _nodes
+app.include_router(_nodes.router)
 app.include_router(upload.router)
+from api.routers import original_problems as _original_problems  # noqa: E402
+app.include_router(_original_problems.router)   # 0274: a restored original is resolved by a checksum match
 from api.collector.router import router as _collector_router
 app.include_router(_collector_router)
 # Retain the extension routers' machine read gate. All commands, including
@@ -645,7 +685,7 @@ _MACHINE_GATE = [Depends(_require_api_key)]
 # The core archive can start with the image-tagging capability disabled.
 if capabilities.tagging_enabled():
     from api.routers import (
-        dashboard_evaluation, human_review, tagger, tagger_measurements,
+        age, age_pending, characters, comfy_export, dashboard_evaluation, human_review, observations, tagger, tagger_measurements,
         tagger_qualification, tagging, training_readiness,
     )
 
@@ -657,6 +697,11 @@ if capabilities.tagging_enabled():
     app.include_router(pools.dashboard_router)
     app.include_router(dashboard_evaluation.router)
     app.include_router(training_readiness.router)
+    app.include_router(age_pending.router)
+    app.include_router(age.router)            # #194: the owner's age check as questions and answers
+    app.include_router(characters.router)     # #194 §8: a character's age, the owner's answer only
+    app.include_router(comfy_export.router)   # the one road to ComfyUI: characters.json and LoRA triggers
+    app.include_router(observations.router)   # #242: what people, agents' eyes and judges found on a picture
 _extensions = extension_hooks.include_routers(app, machine_gate=_MACHINE_GATE)
 _log.info("extensions loaded: %s", _extensions or "(core only)")
 
@@ -684,12 +729,31 @@ _data_static = VisibleMediaFiles(directory=str(DATA_DIR), follow_symlink=True) i
 # answered; any failure is 503 original_unavailable, never a partial body
 # (docs/notes/kura-on-nodeb-plan.md, "Originals on another host", rev 8).
 # Registered before the /data mount; posts/custom-thumbnails/* has two segments and stays static.
+async def _original_unreachable(name: str) -> None:
+    """Raise for an original whose file cannot be reached now: 404 when there is no such post (or it is hidden),
+    else 503 original_unavailable — 'missing' and 'not reachable now' are different answers (#307)."""
+    from api.services import originals
+    from sqlalchemy import text as _text
+    from api.db.session import async_session
+    post_id = int(originals.NAME.fullmatch(name)[1])
+    async with async_session() as db:
+        exists = (await db.execute(_text("SELECT EXISTS (SELECT 1 FROM post WHERE id = :id)"), {"id": post_id})).scalar()
+        if not exists:
+            raise _KuraError(404, "original_not_found", context={"name": name}, fix="The post no longer exists.")
+        await require_visible_post(db, post_id)
+    raise _KuraError(503, "original_unavailable", context={"name": name, "reason": "the disk holding it is not attached"},
+                     fix="The original is not reachable right now (its disk is detached); retry later. Viewing uses the WebP.")
+
+
 @app.api_route("/data/posts/{name}", methods=["GET", "HEAD"], include_in_schema=False)
 async def _data_posts_original(name: str, request: _Request):
     from api.services import originals
     if _data_static is not None and not originals.remote():
         # The node with the archive disk (and every node without the setting): exactly the
-        # static mount's behaviour, before anything new runs (codex review of 1.269.0).
+        # static mount's behaviour, before anything new runs (codex review of 1.269.0) — except a link whose
+        # disk is detached: 503 "not reachable now" when the post exists, not a bare 404 (#307).
+        if originals.NAME.fullmatch(name) and originals.unreachable(DATA_DIR / "posts" / name):
+            await _original_unreachable(name)
         return await _data_static.get_response(f"posts/{name}", request.scope)
     if _data_static is None or not originals.NAME.fullmatch(name):
         raise _KuraError(404, "original_not_found", context={"name": name},

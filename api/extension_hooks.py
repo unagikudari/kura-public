@@ -125,6 +125,31 @@ async def annotate_tag_links(db, links) -> dict[int, dict[str, dict]]:
     return out
 
 
+class ExtensionMcpError(RuntimeError):
+    """An installed extension's MCP tools failed to register (the server does not start without them)."""
+
+
+def mcp_tools(mcp) -> list[str]:
+    """Let installed extensions add tools to Kura's MCP server (/mcp).
+
+    An extension contributes by defining `mcp_tools(mcp)` in api/optional/<name>.py, which registers its tools with
+    `@mcp.tool()`; the tools are a thin layer over the extension's API (the MCP never goes around the API). With no
+    extension installed /mcp offers exactly the core tools. A failure names the extension and stops the start-up
+    (kura-cc-tagger 2026-11-30: never skipped silently), like a broken router does.
+    """
+    added = []
+    for name in installed():
+        hook = getattr(load(name), 'mcp_tools', None)
+        if hook is None:
+            continue
+        try:
+            hook(mcp)
+        except Exception as exc:
+            raise ExtensionMcpError(f'{name}: its MCP tools failed to register: {type(exc).__name__}: {exc}') from exc
+        added.append(name)
+    return added
+
+
 async def status_cards(db) -> list[dict]:
     """The cards installed extensions add to the pipeline status page.
 
@@ -137,6 +162,20 @@ async def status_cards(db) -> list[dict]:
         if hook is not None:
             cards += [{**card, 'extension': name} for card in await hook(db)]
     return cards
+
+
+def dashboard_summaries() -> dict:
+    """The /dashboards index cards installed extensions answer (docs/notes/dashboards-unification.md (1): core asks,
+    the extension answers). An extension defines `dashboard_summary()` — async, opening its own session, returning
+    {state, line, alarms} like core's summaries — and its card is keyed `ext:<name>`, the key the web's catalogue gives
+    the extension's page. No hook, no card.
+    """
+    out = {}
+    for name in installed():
+        hook = getattr(load(name), 'dashboard_summary', None)
+        if hook is not None:
+            out[f"ext:{name}"] = hook
+    return out
 
 
 _LEVELS = {"info", "error"}

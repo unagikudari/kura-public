@@ -45,6 +45,7 @@ def exercise_mode(context, base, blind):
         page.route(f'**/m/post/{post_id}/content', lambda route: route.fulfill(body=PNG, content_type='image/png'))
 
     with page.expect_request('**/m/post/101/content'):
+        page.add_init_script("sessionStorage.setItem('kura-review-card','page')")  # the page's controls, not the phone card
         page.goto(f'{base}/tagger-review/{REFERENCE}', wait_until='domcontentloaded')
     position = page.get_by_role('navigation', name='確認する画像')
     expect(position).to_contain_text('1 / 3')

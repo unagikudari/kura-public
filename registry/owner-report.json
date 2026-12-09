@@ -1,0 +1,20 @@
+{
+  "schema": "kura-owner-report/1",
+  "about": "The owner's morning report, as data (kura #21, the lead 12-07). Review reads this declaration as it reads registry/watch-checks.json, runs each item's probe at `at` on its machine and shows one page per day on the Console's Owner screen. Each item names a probe of scripts/watch_probe.py with typed arguments — never a command line; a value is a number, a flag, a short token or minutes_by_reason (declared reasons only).",
+  "at": "07:00",
+  "items": [
+    {
+      "id": "lora-idle-by-reason",
+      "what": "Yesterday's training GPU minutes on trainer by reason: training, heat, the owner drawing, window steps, checks, gate, held queue, idle after a failure, empty queue (kura-lora ops/queue/idle_report.py)",
+      "machine": "primary",
+      "source": {
+        "probe": "lora_idle_minutes",
+        "args": {
+          "day": "yesterday"
+        }
+      },
+      "timeout_seconds": 120,
+      "owner_lane": "primary-cc-2"
+    }
+  ]
+}

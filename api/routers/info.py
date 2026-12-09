@@ -32,21 +32,6 @@ async def get_info(db: AsyncSession = Depends(get_db)) -> dict:
 
     return {
         "postCount": post_count,
-        "diskUsage": 0,
-        "serverTime": None,
-        "config": {
-            "name": "kura",
-            "userNameRegex": "^[a-zA-Z0-9_-]{1,32}$",
-            "passwordRegex": "^.{5,}$",
-            "tagNameRegex": "^\\S+$",
-            "tagCategoryNameRegex": "^[^\\s%+#/]+$",
-            "defaultUserRank": "regular",
-            "enableSafety": True,
-            "contactEmail": None,
-            "canSendMails": False,
-        },
-        "featuredPost": None,
-        "featuringUser": None,
         "tagCount": tag_count,
         "poolCount": pool_count,
         "build": _build_info_dict(),
@@ -70,7 +55,11 @@ async def pipeline_status(db: AsyncSession = Depends(get_db)) -> dict:
     h1 = now - timedelta(hours=1)
     h24 = now - timedelta(hours=24)
 
-    total = (await db.execute(select(func.count()).select_from(Post))).scalar() or 0
+    # the planner's row estimate, not count(*): an exact count is a 1.6M-row scan (~106 ms, kura-cc-tagger 12-05) and
+    # a status tile reads it as 約 (0.05% off); an empty or never-analysed table (reltuples < 0) falls back to counting
+    est = (await db.execute(text("SELECT reltuples::bigint FROM pg_class WHERE oid = 'post'::regclass"))).scalar()
+    estimated = est is not None and est >= 0
+    total = est if estimated else ((await db.execute(select(func.count()).select_from(Post))).scalar() or 0)
     last_1h = (await db.execute(
         select(func.count()).select_from(Post).where(Post.creation_time >= h1)
     )).scalar() or 0
@@ -99,6 +88,7 @@ async def pipeline_status(db: AsyncSession = Depends(get_db)) -> dict:
 
     return {
         "totalPosts": total,
+        "totalEstimated": estimated,
         "uploads1h": last_1h,
         "uploads24h": last_24h,
         "latestPost": latest,
@@ -115,3 +105,14 @@ async def get_media_authority() -> dict:
     """Per-worker attestation (kura#50 R2 rev3): the gate compares the pid set
     observed here against the systemd cgroup's live worker pids, exact-equal."""
     return media_role.probe_payload()
+
+
+@router.get("/health/learning-alarms")
+async def learning_alarm_counts(db: AsyncSession = Depends(get_db)) -> dict:
+    """The learning measurement's two alarms as counts only (#180, the lead 12-07): jobs turned away for the same
+    reason `learning_refusal_streak` times in a row, and rows measuring longer than `learning_measuring_max_hours`.
+    The watch reads this without a token, so it carries no tag names — those stay on the lifecycle page."""
+    from api.services.lifecycle_health import learning_alarms
+    async with db.begin_nested():
+        a = await learning_alarms(db)
+    return {"state": a["state"], "refused": len(a["refused"]), "measuring_too_long": len(a["measuring_too_long"])}

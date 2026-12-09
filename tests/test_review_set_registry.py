@@ -22,6 +22,11 @@ from api.errors import KuraError
 M=importlib.import_module("api.alembic.versions.0203_review_set_registry")
 
 
+
+# renumbered at merge (owner bundle): find the migration by its name, not its number
+AGE_CHECK_CAPACITY = next(p.stem for p in __import__("pathlib").Path(__file__).resolve().parent.parent
+                          .joinpath("api/alembic/versions").glob("[0-9][0-9][0-9][0-9]_age_check_review_capacity.py"))
+
 def document():
     q=queue()
     q.pop("queue_sha256")
@@ -380,7 +385,9 @@ def test_fenced_candidate_registration_creates_review_once(url, tmp_path, monkey
                 "api.alembic.versions.0204_direct_candidate_review"), importlib.import_module(
                 "api.alembic.versions.0205_candidate_evaluation_history"), importlib.import_module(
                 "api.alembic.versions.0206_content_head_execution"), importlib.import_module(
-                "api.alembic.versions.0192_tagger_execution_receipt"))
+                "api.alembic.versions.0192_tagger_execution_receipt"), importlib.import_module(
+                # lifecycle_health.snapshot reads it since 1.378.0 (repeated learning failures, 90a7ea7f)
+                "api.alembic.versions.0202_learning_execution"))
             async with sessions() as db:
                 _, legacy = document()
                 await registry.import_sets(db, legacy)
@@ -475,7 +482,7 @@ def test_fenced_candidate_registration_creates_review_once(url, tmp_path, monkey
                 ref = human_review.digest(request)
                 for _ in range(2):
                     assert await refresh_registered_evaluations(db, root=tmp_path) == {
-                        "evaluated": 1, "unavailable": [],
+                        "evaluated": 1, "unavailable": [], "withheld": [],
                     }
                 assert len(list((received / "evaluations").glob("*.json"))) == 1
                 context = await routes.review_image(ref, 101, db, USER)
@@ -484,7 +491,7 @@ def test_fenced_candidate_registration_creates_review_once(url, tmp_path, monkey
                     expected_context_sha256=context["context_sha256"], decision="uncertain",
                 ), db, USER)
                 assert await refresh_registered_evaluations(db, root=tmp_path) == {
-                    "evaluated": 1, "unavailable": [],
+                    "evaluated": 1, "unavailable": [], "withheld": [],
                 }
                 assert len(list((received / "evaluations").glob("*.json"))) == 2
                 assert (await db.execute(text(
@@ -516,7 +523,7 @@ def test_fenced_candidate_registration_creates_review_once(url, tmp_path, monkey
                         db, candidate_row, config, answers_sha256=latest_answers["sha256"])
                 metrics["production_review"]["scope"] = "catalog_sample_outside_frozen_gt_groups"
                 candidate_row["metrics"]["snapshot_sha256"] = "e" * 64
-                with pytest.raises(ValueError, match="production_evaluation_insufficient_support"):
+                with pytest.raises(ValueError, match="production_evaluation_insufficient_support|awaiting_incumbent_comparison"):
                     await require_publication_review(
                         db, candidate_row, config, answers_sha256=latest_answers["sha256"])
                 from tagger.candidate_publication import require_candidate_publication
@@ -534,7 +541,7 @@ def test_fenced_candidate_registration_creates_review_once(url, tmp_path, monkey
                     with pytest.raises(ValueError, match="publication_review_scope_ineligible"):
                         await require_candidate_publication(db, first.id, **publication)
                     return
-                with pytest.raises(ValueError, match="production_evaluation_insufficient_support"):
+                with pytest.raises(ValueError, match="production_evaluation_insufficient_support|awaiting_incumbent_comparison"):
                     await require_candidate_publication(db, first.id, **publication)
                 for revision in range(20):
                     version = dict(request, source_provenance=dict(
@@ -601,12 +608,11 @@ def test_fenced_candidate_registration_creates_review_once(url, tmp_path, monkey
                 monkeypatch.setattr(tagger_routes, "read_head_policy_rows", current_rows)
                 knobs = ("host", "profile", "source_sha256", "device", "provider",
                          "memory_limit_bytes", "threads", "deadline_s")
-                settings = {"submitter_id": 42, "candidate_policies": {
-                    "fixture": {"apply_mode": "replace", "operating_point": "fixture", "gate_tags": []},
-                }, "workers": [{field: runtime[field] for field in knobs}]}
+                bound = {"fixture": {"apply_mode": "replace", "operating_point": "fixture", "gate_tags": []}}
+                settings = {"submitter_id": 42, "workers": [{field: runtime[field] for field in knobs}]}
                 assert not (received / "worker-trial-inputs.json").exists()
                 declaration = await trials.generate_trial_declaration(
-                    sessions, settings, state_root=tmp_path)
+                    sessions, settings, state_root=tmp_path, policies=bound)
                 assert len(declaration["trials"]) == 1
                 path = declaration["trials"][0]["plan_path"]
                 assert trials.protocol.read_verified(path)["total"] == 2
@@ -662,8 +668,10 @@ def test_fenced_candidate_registration_creates_review_once(url, tmp_path, monkey
                 }}, [])
                 assert await trials.derive_candidate_policies(db, exclude={"fixture"}) == ({}, [])
                 derived_declaration = await trials.generate_trial_declaration(
-                    sessions, settings | {"candidate_policies": {}, "derive_policies": True},
-                    state_root=tmp_path / "derived")
+                    sessions, settings, state_root=tmp_path / "derived")
+                with pytest.raises(ValueError, match="candidate_policies is retired"):
+                    await trials.generate_trial_declaration(
+                        sessions, settings | {"candidate_policies": bound}, state_root=tmp_path / "x")
                 assert derived_declaration["candidate_policies"] == {"fixture": {
                     "apply_mode": "replace", "operating_point": "dedicated@0.5", "gate_tags": [],
                 }}
@@ -672,7 +680,8 @@ def test_fenced_candidate_registration_creates_review_once(url, tmp_path, monkey
                 this_tree = trials.deployed_source(mainline="HEAD")
                 monkeypatch.setattr(trials, "deployed_source", lambda: this_tree)
                 deployed = await trials.generate_trial_declaration(
-                    sessions, settings | {"source": "deployed"}, state_root=tmp_path / "deployed")
+                    sessions, settings | {"source": "deployed"}, state_root=tmp_path / "deployed",
+                    policies=bound)
                 assert trials.protocol.read_verified(deployed["trials"][0]["plan_path"])[
                     "source_sha256"] == this_tree[1]
                 with pytest.raises(ValueError, match="publication_domain_changed"):
@@ -808,7 +817,7 @@ def test_fenced_candidate_registration_creates_review_once(url, tmp_path, monkey
                     sessions, {"trusted_reviewer_ids": [43], "policies": {"fixture": policy}},
                     trial_declaration=declaration)
                 assert generated == scheduled
-                assert declaration["candidate_policies"] == settings["candidate_policies"]
+                assert declaration["candidate_policies"] == bound
                 assert await publisher.generate_publication_plan(
                     sessions, {"trusted_reviewer_ids": [43]}, trial_declaration=declaration) == scheduled
                 completed =await publisher.run_publication_plan(sessions, scheduled)
@@ -1019,53 +1028,65 @@ def test_sql_boundary_accepts_a_frozen_successor_for_any_request(url,purpose):
     asyncio.run(go())
 
 
-def test_last_answer_triggers_refill_after_commit(url, monkeypatch):
+def test_last_answer_starts_the_refill_unit_after_commit_without_waiting(url, monkeypatch):
+    """The completing answer asks systemd for the refill (--no-block) after its commit, once; a replay does not. It never
+    runs the refill inside the request (primary 2026-12-04/05: 14 of 14 inline runs timed out at 4 s or hit the lock)."""
     from uuid import uuid4
-    from api.db import session
     from tagger import review_refill
 
     monkeypatch.setenv("KURA_REVIEW_REFILL_ON_COMPLETION", "1")
+    monkeypatch.setenv("KURA_REVIEW_REFILL_UNIT", "test-refill.service")
 
     async def go():
         engine, sessions = await setup(url)
         calls = []
         try:
             await migrate(engine)
-            monkeypatch.setattr(session, "async_session", sessions)
             ref, incoming = document()
-            next_document = queue()
-            next_document.pop("queue_sha256")
-            next_document["frame_sha256"] = "f" * 64
-            raw = json.dumps(next_document, sort_keys=True).encode()
-            next_ref = hashlib.sha256(raw).hexdigest()
             async with sessions() as db:
                 await registry.import_sets(db, incoming)
                 await db.commit()
 
-                async def prepare(refill_db):
-                    assert refill_db is not db
+                async def no_inline_run(*a, **k):
+                    raise AssertionError("the refill must not run inside the request")
+                monkeypatch.setattr(review_refill, "run", no_inline_run)
+
+                class Proc:
+                    returncode = 0
+                    async def communicate(self):
+                        return b"", b""
+
+                async def exec_(*argv, **kw):
                     async with sessions() as observer:
                         count = (await observer.execute(text(
                             "SELECT count(*) FROM tagger_human_review_event WHERE queue_sha256=:ref"
                         ), {"ref": ref})).scalar_one()
-                    calls.append(count)
-                    return {next_ref + ".json": raw}, [{"reference": next_ref}]
-
-                monkeypatch.setattr(review_refill, "prepare", prepare)
+                    calls.append((argv, count))
+                    return Proc()
+                monkeypatch.setattr(routes.asyncio, "create_subprocess_exec", exec_)
                 for post in (101, 102):
                     q = await human_review.resolve_queue(db, ref)
                     ctx = await human_review.context(db, q, post)
                     body = routes.Judgment(request_id=uuid4(),
                         expected_context_sha256=ctx["context_sha256"], decision="uncertain")
                     await routes.judge(ref, post, body, db, USER)
-                    assert calls == ([2] if post == 102 else [])
-                await routes.judge(ref, 102, body, db, USER)
-                assert calls == [2]
-                assert {q["queue_sha256"] for q in await registry.load(db)} == {ref, next_ref}
+                    assert len(calls) == (1 if post == 102 else 0)
+                await routes.judge(ref, 102, body, db, USER)           # the same answer again: a replay starts nothing
+                assert calls == [(("systemctl", "--user", "--no-block", "start", "test-refill.service"), 2)]
         finally:
             await engine.dispose()
 
     asyncio.run(go())
+
+
+async def _failing_exec(*argv, **kw):
+    raise FileNotFoundError("systemctl")
+
+
+def test_a_refill_start_that_fails_leaves_it_to_the_timer(monkeypatch, caplog):
+    monkeypatch.setattr(routes.asyncio, "create_subprocess_exec", _failing_exec)
+    asyncio.run(routes.start_refill())
+    assert "left to its timer: FileNotFoundError" in caplog.text
 
 
 def test_completed_explicit_set_frees_capacity_without_deleting_history(url):
@@ -1121,6 +1142,11 @@ def test_third_reviewer_resolves_disagreement_without_changing_labels(url, monke
             await migrate(engine, importlib.import_module(
                 "api.alembic.versions.0204_direct_candidate_review"))
             async with sessions() as db:
+                # the refill reads the kept pin counts (0258's table; this fixture's schema stops at 0204)
+                await db.execute(text("CREATE TABLE IF NOT EXISTS tag_pin_count (tag_id integer PRIMARY KEY, "
+                                      "present integer NOT NULL DEFAULT 0, absent integer NOT NULL DEFAULT 0, "
+                                      "machine_present integer NOT NULL DEFAULT 0, machine_absent integer NOT NULL DEFAULT 0)"))
+                await db.commit()
                 await registry.import_sets(db, document()[1])
                 media = queue()["media_sha256"]["101"]
                 request = {
@@ -1227,6 +1253,7 @@ def test_stale_adjudications_do_not_consume_ordinary_review_capacity(url):
 
 
 def test_refill_searches_past_recent_images_with_existing_judgments(url):
+    from api import site_rules
     from tagger.review_refill import EXAMPLES
 
     async def go():
@@ -1250,7 +1277,7 @@ def test_refill_searches_past_recent_images_with_existing_judgments(url):
                     INSERT INTO post_tag_pin(post_id,tag_id,state,pinned_by)
                     SELECT i,1,'present','reviewer' FROM generate_series(201,600) i
                 """))
-                rows = (await db.execute(text(EXAMPLES), {"tag_id": 1, "limit": 24})).mappings().all()
+                rows = (await db.execute(text(EXAMPLES), {"tag_id": 1, "limit": 24, "untagged": 2, "gallery_pat": site_rules.gallery_host_regex()})).mappings().all()
                 assert [row["post_id"] for row in rows] == [200]
         finally:
             await engine.dispose()
@@ -1258,7 +1285,9 @@ def test_refill_searches_past_recent_images_with_existing_judgments(url):
     asyncio.run(go())
 
 
-def test_refill_finds_unjudged_images_in_same_series_without_related_tags(url):
+def test_refill_no_longer_draws_a_characters_series(url):
+    """kuralead 2026-12-04: a post of the character's series without the character is not a question for it."""
+    from api import site_rules
     from tagger.review_refill import EXAMPLES
 
     async def go():
@@ -1286,8 +1315,8 @@ def test_refill_finds_unjudged_images_in_same_series_without_related_tags(url):
                     INSERT INTO post_tag_pin(post_id,tag_id,state,pinned_by)
                     VALUES (103,2,'absent','reviewer')
                 """))
-                rows = (await db.execute(text(EXAMPLES), {"tag_id": 2, "limit": 24})).mappings()
-                assert [(row["post_id"], row["tagged"]) for row in rows] == [(102, False), (101, True)]
+                rows = (await db.execute(text(EXAMPLES), {"tag_id": 2, "limit": 24, "untagged": 2, "gallery_pat": site_rules.gallery_host_regex()})).mappings()
+                assert [(row["post_id"], row["tagged"]) for row in rows] == [(101, True)]
         finally:
             await engine.dispose()
 
@@ -1674,4 +1703,89 @@ def test_review_catalog_backfills_then_tracks_latest_answer_transactionally(url)
         finally:
             await privileged.dispose()
             await engine.dispose()
+    asyncio.run(go())
+
+
+def test_age_checks_have_their_own_capacity(url):
+    """kuralead 2026-11-30: child age-check sets (up to 500 images) filled the 20-set registry and stopped every
+    training refill. With 0222 they count apart: 4 open age checks at most, and they never block the other 20."""
+    revisions = (
+        "0204_direct_candidate_review", "0207_review_set_any_purpose",
+        "0208_active_review_capacity", "0209_adjudication_capacity", "0210_review_reselection",
+        "0211_delete_post_gt", "0212_base_comparison_review", "0213_review_origin",
+        "0214_review_lane_capacity", "0216_review_catalog", AGE_CHECK_CAPACITY,
+    )
+
+    def blob(tag, n):
+        q = queue()
+        q.pop("queue_sha256")
+        q.update(tag=tag, frame_sha256=hashlib.sha256(f"{tag}{n}".encode()).hexdigest())
+        raw = json.dumps(q, sort_keys=True).encode()
+        return {hashlib.sha256(raw).hexdigest() + ".json": raw}
+
+    async def go():
+        engine, sessions = await setup(url)
+        try:
+            await migrate(engine, *(importlib.import_module("api.alembic.versions." + n) for n in revisions))
+            async with sessions() as db:
+                await db.execute(text("""INSERT INTO tag(id,category_id,creation_time,version)
+                    VALUES(9,(SELECT id FROM tag_category ORDER BY id LIMIT 1),now(),1)"""))
+                await db.execute(text("INSERT INTO tag_name(tag_name_id,tag_id,name,ord) VALUES(9,9,'child',0)"))
+                await db.commit()
+
+            async def register(tag, n):
+                async with sessions() as db:
+                    await registry.import_sets(db, blob(tag, n))
+                    await db.commit()
+
+            for n in range(4):
+                await register("child", n)
+            with pytest.raises(Exception, match="review_registry_capacity"):
+                await register("child", 4)
+            for n in range(20):          # four open age checks take none of the ordinary 20
+                await register("fixture", n)
+            with pytest.raises(Exception, match="review_registry_capacity"):
+                await register("fixture", 20)
+        finally:
+            await engine.dispose()
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("widened", [False, True])
+def test_refill_recheck_kinds_register_once_the_function_is_widened(url, widened):
+    """kuralead 2026-12-01: the refill's recheck kinds were refused by the registration function
+    (review_provenance_invalid, every refill from 11-30 20:28). The owner-run upgrade admits them."""
+    revisions = (
+        "0204_direct_candidate_review", "0207_review_set_any_purpose",
+        "0208_active_review_capacity", "0209_adjudication_capacity", "0210_review_reselection",
+        "0211_delete_post_gt", "0212_base_comparison_review", "0213_review_origin",
+        "0214_review_lane_capacity", "0216_review_catalog",
+    ) + ((AGE_CHECK_CAPACITY,) if widened else ())
+
+    async def go():
+        engine, sessions = await setup(url)
+        try:
+            await migrate(engine, *(importlib.import_module("api.alembic.versions." + n) for n in revisions))
+            routine = queue()
+            routine.pop("queue_sha256")
+            for kind in ("priority_boundary", "overassigned_recheck", "blocked_group_split"):
+                doc = dict(routine, schema="human-review-set/2", purpose="historical_label_recheck",
+                           model_sha256=None, post_ids=[101], media_sha256={"101": "a" * 64},
+                           frame_sha256=hashlib.sha256(kind.encode()).hexdigest(),
+                           source_provenance={"kind": kind, "artifact_sha256": "b" * 64})
+                raw = json.dumps(doc, sort_keys=True).encode()
+                ref = hashlib.sha256(raw).hexdigest()
+                async with sessions() as db:
+                    if not widened:
+                        with pytest.raises(Exception, match="review_provenance_invalid"):
+                            await registry.import_sets(db, {ref + ".json": raw})
+                        continue
+                    await registry.import_sets(db, {ref + ".json": raw})
+                    await db.commit()
+                    stored = (await db.execute(text(
+                        "SELECT provenance_kind FROM tagger_review_set WHERE queue_sha256=:r"), {"r": ref})).scalar_one()
+                    assert stored == kind
+        finally:
+            await engine.dispose()
+
     asyncio.run(go())

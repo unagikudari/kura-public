@@ -22,6 +22,13 @@ class ReviewQueueRefused(ValueError):
 FROZEN_KIND = {'candidate_evaluation': 'frozen_candidate_sample', 'training_support': 'frozen_training_support',
                'fixed_evaluation': 'frozen_review_set', 'production_precision': 'frozen_review_set',
                'boundary_recheck': 'frozen_review_set'}
+# A historical recheck says where its images came from; every kind here is an ordinary recheck whose answers are
+# plain labels. The refill's own sources (2026-11-29/30: priority-tag borderline images, over-assigned checks,
+# whole-group split holds) were written into review_refill.py and the catalog/dashboard but never admitted here,
+# so from 2026-11-30 20:28 every refill import was refused as provenance_invalid and no new set reached the
+# owner (444 failed runs until 12-01).
+RECHECK_KINDS = frozenset({"historical_human_training", "priority_boundary", "overassigned_recheck",
+                           "blocked_group_split"})
 
 def _require(ok, reason):
     if not ok:
@@ -118,7 +125,8 @@ def parse_queues(blobs, *, canonical=False):
                          and provenance['origin'] == 'lora_findings', 'provenance_invalid')
                 expected.add('origin')
             _require(isinstance(provenance,dict) and set(provenance)==expected
-                     and provenance['kind'] == FROZEN_KIND.get(item['purpose'], 'historical_human_training')
+                     and (provenance['kind'] == FROZEN_KIND[item['purpose']] if superseding
+                          else provenance['kind'] in RECHECK_KINDS)
                      and all(isinstance(provenance[k],str) and re.fullmatch('[a-f0-9]{64}',provenance[k])
                              for k in expected-{'kind', 'origin'}), 'provenance_invalid')
         _require(explicit or item['purpose'] in ('fixed_evaluation', 'production_precision', 'training_support', 'boundary_recheck', 'candidate_evaluation'), 'purpose_invalid')

@@ -1,5 +1,7 @@
 <script lang="ts">
+  import ViewportLock from '#lib/components/ViewportLock.svelte';
   import Header from '#lib/components/Header.svelte';
+  import Row from '#lib/layout/Row.svelte';
   import CensorRegions from '#lib/components/CensorRegions.svelte';
   import { mediaUrl, setTeacherExclusion } from '#lib/api.ts';
   import type { PageData } from './$types';
@@ -40,6 +42,8 @@
   }
 </script>
 
+<ViewportLock />
+
 <div class="page">
   <Header />
   <div class="content">
@@ -47,11 +51,11 @@
       <span class="sub">{sm.sub(data.total.toLocaleString())}</span>
     </h1>
 
-    <div class="modes">
+    <Row gap="var(--control-gap)" style="margin:2px 0 4px">
       {#each MODES as mode}
         <a class="mode" class:active={data.only === mode.key} href={href(mode.key, 0)}>{mode.label}</a>
       {/each}
-    </div>
+    </Row>
 
     {#if items.length === 0}
       <p class="empty">{sm.empty}</p>
@@ -82,22 +86,21 @@
       {/each}
     </div>
 
-    <nav class="pager">
-      {#if data.offset > 0}<a href={href(data.only, data.offset - data.limit)} aria-label={sm.prev} title={sm.prev}>‹</a>{:else}<span class="off" aria-hidden="true">‹</span>{/if}
+    <Row as="nav" class="pager" justify="center" gap="var(--control-gap)" style="padding:4px 0">
+      {#if data.offset > 0}<a class="pager-link" href={href(data.only, data.offset - data.limit)} aria-label={sm.prev} title={sm.prev}>‹</a>{:else}<span class="off" aria-hidden="true">‹</span>{/if}
       <span class="pageno">{pageNo} / {pages}</span>
-      {#if data.offset + data.limit < data.total}<a href={href(data.only, data.offset + data.limit)} aria-label={sm.next} title={sm.next}>›</a>{:else}<span class="off" aria-hidden="true">›</span>{/if}
-    </nav>
+      {#if data.offset + data.limit < data.total}<a class="pager-link" href={href(data.only, data.offset + data.limit)} aria-label={sm.next} title={sm.next}>›</a>{:else}<span class="off" aria-hidden="true">›</span>{/if}
+    </Row>
   </div>
 </div>
 
 <style>
-  :global(html), :global(body) { overflow: hidden; height: 100%; margin: 0; }
+  :global(body) { margin: 0; }
   .page { display: flex; flex-direction: column; height: 100vh; background: var(--background); color: var(--text); }
   .content { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 8px; }
 
   h1 { font-size: 1.2rem; color: #e0c97f; margin: 2px 0 4px; }
   h1 .sub { font-size: 0.78rem; color: var(--muted); font-weight: normal; margin-left: 0.5rem; }
-  .modes { display: flex; gap: var(--control-gap); margin: 2px 0 4px; }
   .mode {
     font-size: 0.8rem; color: #aaa; text-decoration: none; padding: 0 var(--control-padding-x);
     border: 1px solid var(--surface-hover); border-radius: var(--control-radius); background: var(--surface);
@@ -106,7 +109,7 @@
   .mode.active { background: #2a3a52; border-color: #4a9eff; color: #cfe3ff; }
   .empty { color: var(--muted); }
 
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(12.5rem, 1fr)); gap: 10px; }
   .cell { margin: 0; background: #181818; border: 1px solid var(--line); border-radius: var(--control-radius); overflow: hidden;
     display: flex; flex-direction: column; }
   .cell.ex { opacity: 0.5; border-color: #a33; background: #241313; }
@@ -136,8 +139,7 @@
   .row .ex-btn.on { background: #244a24; color: #9f9; }
   .row .ex-btn:disabled { opacity: 0.5; cursor: default; }
 
-  .pager { display: flex; align-items: center; gap: var(--control-gap); justify-content: center; padding: 4px 0; }
-  .pager a { color: #4a9eff; text-decoration: none;  min-height: var(--control-height);  padding: 0 var(--control-padding-x);  border-radius: var(--control-radius);  box-sizing: border-box;  display: inline-flex;  align-items: center; }
-  .pager .off { color: var(--line); }
-  .pager .pageno { color: #aaa; font-size: 0.9rem; }
+  .pager-link { color: #4a9eff; text-decoration: none;  min-height: var(--control-height);  padding: 0 var(--control-padding-x);  border-radius: var(--control-radius);  box-sizing: border-box;  display: inline-flex;  align-items: center; }
+  .off { color: var(--line); }
+  .pageno { color: #aaa; font-size: 0.9rem; }
 </style>

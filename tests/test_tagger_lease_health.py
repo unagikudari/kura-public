@@ -79,6 +79,62 @@ def test_classify_does_not_mutate_input():
 KURA_TEST_DSN = os.environ.get("KURA_TEST_DSN")
 _SCOPE = "lifecycle:__pytest_release__"  # covered by the lifecycle:* allowlist
 
+_EXECUTOR_ROLE = "kura_tagger_test"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _executor_identity():
+    """Give the live-DB tests an allowed executor identity when the DSN user
+    is not one.
+
+    tagger_acquire_lease checks session_user against tagger_allowed_executor,
+    so on a fresh disposable database (isolated slot: user postgres, empty
+    registry) it raises instead of acquiring. When the DSN user is already
+    allowed (production-shaped DSN) this is a no-op. Otherwise: create a
+    LOGIN role, register it for lifecycle:*, grant the two governed
+    functions + the lock-table read the tests do directly, and rewrite the
+    DSN user (SET ROLE cannot change session_user). The role/row are left
+    behind — harmless on a disposable cluster, and this path never runs
+    against a database whose user is already allowed.
+    """
+    original = KURA_TEST_DSN
+    if original:
+        import psycopg2
+        c = psycopg2.connect(original)
+        c.autocommit = True
+        try:
+            with c.cursor() as cur:
+                cur.execute("SELECT session_user")
+                me = cur.fetchone()[0]
+                cur.execute(
+                    "SELECT EXISTS(SELECT 1 FROM tagger_allowed_executor "
+                    "WHERE db_role = %s AND (scope = %s OR scope = 'lifecycle:*'))",
+                    (me, _SCOPE),
+                )
+                if not cur.fetchone()[0]:
+                    cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (_EXECUTOR_ROLE,))
+                    if cur.fetchone() is None:
+                        cur.execute(f"CREATE ROLE {_EXECUTOR_ROLE} LOGIN")
+                    cur.execute(
+                        "INSERT INTO tagger_allowed_executor (db_role, scope, added_by) "
+                        "VALUES (%s, 'lifecycle:*', 'pytest-slot') ON CONFLICT DO NOTHING",
+                        (_EXECUTOR_ROLE,),
+                    )
+                    cur.execute(f"GRANT USAGE ON SCHEMA public TO {_EXECUTOR_ROLE}")
+                    cur.execute(
+                        f"GRANT EXECUTE ON FUNCTION tagger_acquire_lease(text, integer) TO {_EXECUTOR_ROLE}")
+                    cur.execute(
+                        f"GRANT EXECUTE ON FUNCTION tagger_release_lease(text, bigint) TO {_EXECUTOR_ROLE}")
+                    cur.execute(f"GRANT SELECT ON tagger_lifecycle_lock TO {_EXECUTOR_ROLE}")
+                    from urllib.parse import urlsplit, urlunsplit
+                    parts = urlsplit(original)
+                    globals()["KURA_TEST_DSN"] = urlunsplit(
+                        parts._replace(netloc=f"{_EXECUTOR_ROLE}@"))
+        finally:
+            c.close()
+    yield
+    globals()["KURA_TEST_DSN"] = original
+
 
 async def _round_trip(dsn: str) -> dict:
     import asyncpg

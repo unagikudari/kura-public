@@ -121,6 +121,16 @@ async def require_review_variant_eligibility(db, queue):
     ), {"ids":queue["post_ids"], "tag":queue["tag"]})
     if blocked:
         raise ReviewQueueRefused("review_prefer_uncensored_variant")
+    from api.tagger_core import plausibility
+    if plausibility.applies(queue["purpose"], (queue.get("source_provenance") or {}).get("kind"), queue["tag"]):
+        implausible = await db.scalar(text(
+            "SELECT EXISTS(SELECT 1 FROM unnest(CAST(:ids AS integer[])) AS v(post_id) "
+            "JOIN post p ON p.id=v.post_id AND p.status='ok' WHERE NOT "   # a deleted member is never shown anyway
+            + plausibility.plausible("v.post_id", ":tag") + ")"
+        ), {"ids": queue["post_ids"], "tag": queue["tag"]})
+        if implausible:
+            # owner 2026-12-02: a set asks a tag only of posts where it plausibly applies
+            raise ReviewQueueRefused("review_implausible_member")
 
 
 async def import_sets(db, incoming):

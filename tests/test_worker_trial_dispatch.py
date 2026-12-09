@@ -62,6 +62,7 @@ def test_dispatch_transfers_only_declared_inputs_and_does_not_relaunch(tmp_path,
         profiles=["full"], checkout="/srv/kura", trial_checkout="/srv/kura-trial", home="/home/worker",
         venv="/srv/venv", models_dir="/srv/models",
     )}}))
+    _deployed(tmp_path, monkeypatch, json.loads(config.read_text())["nodes"])
     monkeypatch.setattr(dispatch.socket, "gethostname", lambda: "controller")
     ssh = Mock(side_effect=["not-found", "", "", "", "tree", "", "", "loaded",
                             "not-found", "present", "not-found", "", "another-runtime-trial.service"])
@@ -163,8 +164,10 @@ def test_dispatch_defers_before_transfers_when_gpu_capacity_is_reserved(tmp_path
         "profiles": ["wd14"], "checkout": "/srv/kura", "home": "/home/worker",
         "trial_min_free_vram_mib": 3500,
     }}}))
+    _deployed(tmp_path, monkeypatch, json.loads(inventory.read_text())["nodes"])
     worker_command = Mock(side_effect=["not-found", "", "", "2576"])
     monkeypatch.setattr(dispatch, "_worker_command", worker_command)
+    monkeypatch.setattr(dispatch, "yield_flag", lambda host, node: None)  # a node without a flag
     result = dispatch.dispatch(tmp_path, plan, node_inventory=inventory)
     assert result["state"] == "waiting_capacity"
     assert (result["free_vram_mib"], result["required_vram_mib"]) == (2576, 3500)
@@ -263,3 +266,137 @@ def test_main_clears_an_older_reason_records_the_new_one_and_reraises(tmp_path, 
     with pytest.raises(SystemExit):
         worker_trial.main()  # killed/exited without an exception of its own: no stale reason left
     assert not (tmp_path / "failure.json").exists()
+
+
+def _capacity_case(tmp_path, monkeypatch, replies, **node):
+    plan = tmp_path / "plan.json"
+    if not plan.exists():
+        protocol.write_once(plan, {"schema": "tagger-worker-runtime-plan/1", "host": "nodec", "profile": "wd14"})
+    inventory = tmp_path / "nodes.json"
+    inventory.write_text(json.dumps({"nodes": {"nodec": {
+        "profiles": ["wd14"], "checkout": "/srv/kura", "home": "/home/worker",
+        "trial_min_free_vram_mib": 3500, **node}}}))
+    _deployed(tmp_path, monkeypatch, json.loads(inventory.read_text())["nodes"])
+    worker_command = Mock(side_effect=replies)
+    monkeypatch.setattr(dispatch, "_worker_command", worker_command)
+    return plan, inventory, worker_command
+
+
+def test_a_trial_waiting_for_vram_asks_the_worker_to_yield(tmp_path, monkeypatch):
+    flag = "/home/worker/.local/state/kura-tagger/worker-trials/nodec-worker-yield"
+    plan, inventory, worker_command = _capacity_case(
+        tmp_path, monkeypatch, ["not-found", "", "", "", "2576", ""], env={"KURA_TAGGER_YIELD_FLAG": flag})
+    result = dispatch.dispatch(tmp_path, plan, node_inventory=inventory)
+    assert result["state"] == "waiting_capacity" and result["yield_requested"] is True
+    raised = worker_command.call_args_list[-1].args[1]
+    sha = protocol.read_verified(plan, "tagger-worker-runtime-plan/1")["sha256"]
+    assert raised[-2:] == [flag, sha] and "printf %s" in raised[2]
+
+
+def test_a_worker_waiting_on_the_flag_counts_as_out_of_the_way(tmp_path, monkeypatch):
+    flag = "/home/worker/.local/state/kura-tagger/worker-trials/nodec-worker-yield"
+    plan, inventory, worker_command = _capacity_case(
+        tmp_path, monkeypatch, ["not-found", "", "", "", "3650", "loaded\nactive", "yes"],
+        env={"KURA_TAGGER_YIELD_FLAG": flag}, trial_requires_yield=True)
+    monkeypatch.setattr(dispatch, "_auto_trial_checkout", Mock())
+    with pytest.raises(Exception):  # gets past both gates, then needs the (absent) transfer inputs
+        dispatch.dispatch(tmp_path, plan, node_inventory=inventory)
+    assert worker_command.call_args_list[6].args[1][-1] == flag + ".yielded"
+    # Without the acknowledgement it still waits, and keeps the flag raised.
+    plan, inventory, worker_command = _capacity_case(
+        tmp_path, monkeypatch, ["not-found", "", "", "", "3650", "loaded\nactive", "", ""],
+        env={"KURA_TAGGER_YIELD_FLAG": flag}, trial_requires_yield=True)
+    result = dispatch.dispatch(tmp_path, plan, node_inventory=inventory)
+    assert result["state"] == "waiting_yield" and result["yield_requested"] is True
+
+
+def test_the_flag_comes_from_the_deployment_when_the_inventory_has_none():
+    declared = {"nodec": {"env": {"KURA_TAGGER_YIELD_FLAG": "/home/w/flag"}}}
+    assert str(dispatch.yield_flag("nodec", {}, declared=declared)) == "/home/w/flag"
+    assert dispatch.yield_flag("nodec", {"trial_yield_flag": "/x/y"}, declared=declared).as_posix() == "/x/y"
+    assert dispatch.yield_flag("primary", {}, declared=declared) is None
+    with pytest.raises(protocol.ProtocolError):
+        dispatch.yield_flag("nodec", {"trial_yield_flag": "relative/flag"})
+
+
+def test_clearing_only_removes_this_trials_flag(monkeypatch):
+    calls = []
+    monkeypatch.setattr(dispatch, "_worker_command", lambda w, a, timeout=60: calls.append(a) or "")
+    dispatch.clear_yield({"host": "nodec"}, "/home/w/flag", "abc")
+    script, *_, path, sha = calls[0][2], *calls[0][3:]
+    assert '[ "$(cat "$1" 2>/dev/null)" = "$2" ] && rm -f "$1"' in calls[0][2]
+    assert calls[0][-2:] == ["/home/w/flag", "abc"]
+
+
+def _deployed(tmp_path, monkeypatch, nodes):
+    (tmp_path / "tagger/deploy").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "tagger/deploy/nodes.json").write_text(json.dumps({"nodes": nodes}))
+    monkeypatch.setattr(dispatch, "REPO", tmp_path)
+    # the product reads the declaration from KURA_NODES_DECLARATION (tagger/node_declaration.py, #188)
+    monkeypatch.setenv("KURA_NODES_DECLARATION", str(tmp_path / "tagger/deploy/nodes.json"))
+
+
+def test_the_trial_runs_the_deployment_whatever_the_local_inventory_says(tmp_path, monkeypatch):
+    """2026-12-03: the local trial inventory had drifted from nodes.json (trainer's venv and
+    CUDA, nodec's cl2 settings) and every candidate stopped. The trial now builds its node from the
+    deployment; the local file only adds where the trial keeps its files and how it waits."""
+    _deployed(tmp_path, monkeypatch, {"nodeb": {"profiles": ["wd14"], "venv": "/v",
+                                               "env": {"LD_LIBRARY_PATH": "/rocm", "KURA_CL2_PROVIDER": "ROCMExecutionProvider",
+                                                       "KURA_TAGGER_DEVICE": "cuda"}}})
+    inv = tmp_path / "inventory.json"
+    inv.write_text(json.dumps({"nodes": {"nodeb": {"venv": "/borrowed", "trial_min_free_vram_mib": 3000,
+                                                  "env": {"PYTHONPATH": "/pillow-13", "KURA_ARTIFACT_DIR": "/trial/a"}}}}))
+    node = dispatch._trial_node("nodeb", "wd14", inv)
+    assert node["venv"] == "/v" and node["trial_min_free_vram_mib"] == 3000
+    assert node["env"] == {"LD_LIBRARY_PATH": "/rocm", "KURA_CL2_PROVIDER": "ROCMExecutionProvider",
+                           "KURA_TAGGER_DEVICE": "cuda", "KURA_ARTIFACT_DIR": "/trial/a"}
+    plan = {"host": "nodeb", "profile": "wd14", "provider": "ROCMExecutionProvider"}
+    assert dispatch.inventory_problems(plan, inv, "ROCMExecutionProvider") == []
+    assert any("expected to run CPUExecutionProvider" in p for p in dispatch.inventory_problems(
+        plan, inv, "CPUExecutionProvider"))
+    assert dispatch.inventory_problems(dict(plan, host="ghost"), inv, None) == ["ghost: not deployed (tagger/deploy/nodes.json)"]
+
+
+def test_plans_declare_the_deployed_device_and_provider():
+    from tagger.trial_inventory import runtime
+    decl = {"nodes": {
+        "primary": {"profiles": ["full"], "env": {}},
+        "nodec": {"profiles": ["wd14"], "env": {"KURA_TAGGER_DEVICE": "cuda", "KURA_CL2_PROVIDER": "CUDAExecutionProvider"}},
+        "nodeb": {"profiles": ["wd14"], "env": {"KURA_TAGGER_DEVICE": "cuda", "KURA_CL2_PROVIDER": "ROCMExecutionProvider"}},
+        "half": {"profiles": ["wd14"], "env": {"KURA_TAGGER_DEVICE": "cuda"}}}}
+    assert runtime(decl, "primary", "full") == {"device": "cpu", "provider": "CPUExecutionProvider"}
+    assert runtime(decl, "nodec", "wd14") == {"device": "cuda", "provider": "CUDAExecutionProvider"}
+    assert runtime(decl, "nodeb", "wd14") == {"device": "cuda", "provider": "ROCMExecutionProvider"}
+    assert runtime(decl, "half", "wd14") == {"device": "cuda", "provider": "CPUExecutionProvider"}
+
+
+def test_a_trial_waits_while_the_node_learns_or_its_judge_holds_the_gpu(tmp_path, monkeypatch):
+    learning = "/home/worker/.local/state/kura-tagger/learning-yield"
+    training = "/home/worker/.local/state/kura-tagger/lora-training-yield"
+    judge = "/home/worker/.local/state/kura-tagger/judge-yield"
+    plan = tmp_path / "plan.json"
+    protocol.write_once(plan, {"schema": "tagger-worker-runtime-plan/1", "host": "trainer", "profile": "wd14"})
+    _deployed(tmp_path, monkeypatch, {"trainer": {
+        "profiles": ["wd14"], "checkout": "/srv/kura", "home": "/home/worker",
+        "env": {"KURA_TAGGER_YIELD_LEARNING_FLAG": f"{learning}:{training}", "KURA_TAGGER_YIELD_FLAG": judge}}})
+    worker_command = Mock(side_effect=["not-found", "", "", training + "\n"])
+    monkeypatch.setattr(dispatch, "_worker_command", worker_command)
+    result = dispatch.dispatch(tmp_path, plan)
+    assert result["state"] == "waiting_priority" and result["flags"] == [training]
+    assert worker_command.call_args_list[3].args[1][-2:] == [learning, training]
+    # the judge touches an empty flag: that outranks the trial as well
+    worker_command.reset_mock(side_effect=True)
+    worker_command.side_effect = ["not-found", "", "", "", "="]
+    assert dispatch.dispatch(tmp_path, plan) == {**result, "flags": [judge]}
+    # another trial's flag (its plan sha256) is not the judge
+    worker_command.reset_mock(side_effect=True)
+    worker_command.side_effect = ["not-found", "", "", "", "=" + "a" * 64]
+    monkeypatch.setattr(dispatch, "_auto_trial_checkout", Mock())
+    with pytest.raises(Exception):  # past the priority gate, then needs the (absent) transfer inputs
+        dispatch.dispatch(tmp_path, plan)
+
+
+def test_drift_is_checked_before_any_dispatch():
+    import inspect
+    src = inspect.getsource(dispatch.run_trial_plan)
+    assert src.index("to_thread(inventory_problems") < src.index("to_thread(dispatch, directory, plan_path")

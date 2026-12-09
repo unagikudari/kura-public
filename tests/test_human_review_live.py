@@ -19,7 +19,7 @@ def pg():
 @pytest.fixture
 def url(pg):
  u=load(*pg);v=urlsplit(u);q=parse_qs(v.query)
- sql="""ALTER ROLE kura LOGIN; ALTER TABLE pool ADD COLUMN hidden boolean NOT NULL DEFAULT false; INSERT INTO tag(id,category_id,creation_time,version) VALUES(1,(SELECT id FROM tag_category ORDER BY id LIMIT 1),now(),1); INSERT INTO tag_name(tag_name_id,tag_id,name,ord) VALUES(1,1,'fixture',0);
+ sql="""ALTER ROLE kura LOGIN; ALTER TABLE pool ADD COLUMN hidden boolean NOT NULL DEFAULT false; ALTER TABLE pool ADD COLUMN membership_criteria jsonb; ALTER TABLE pool_post ADD COLUMN added_by text; INSERT INTO tag(id,category_id,creation_time,version) VALUES(1,(SELECT id FROM tag_category ORDER BY id LIMIT 1),now(),1); INSERT INTO tag_name(tag_name_id,tag_id,name,ord) VALUES(1,1,'fixture',0);
  INSERT INTO post(id,creation_time,safety,type,checksum,"mime-type",version,status,data,media_location) VALUES(101,now(),'safe','image','fixture101','image/png',1,'ok',decode('010203','hex'),'pg'),(102,now(),'safe','image','fixture102','image/png',1,'ok',decode('010203','hex'),'pg');
  SELECT set_config('kura.tag_actor','human',true); INSERT INTO post_tag(post_id,tag_id) VALUES(101,1); INSERT INTO post_tag_pin(post_id,tag_id,state,pinned_by) VALUES(101,1,'present','old'),(102,1,'absent','old'); SET ROLE kura_reconciler; INSERT INTO tagger_gt_label(tag,post_id,verdict,derived_from,tag_id) VALUES('fixture',101,'positive','human_correction',1),('fixture',102,'negative','human_correction',1); RESET ROLE;"""
  subprocess.run(['/usr/lib/postgresql/18/bin/psql','-h',q['host'][0],'-p',q['port'][0],'-U','postgres','-d',v.path.lstrip('/'),'-XAtq','-v','ON_ERROR_STOP=1','-c',sql],check=True,capture_output=True)
@@ -31,6 +31,12 @@ async def setup(url):
  engine=create_async_engine(url);sessions=async_sessionmaker(engine,expire_on_commit=False)
  async with sessions() as db:
   for stmt in M.STATEMENTS:await db.execute(text(stmt))
+  # listing visibility (0218) and the learning exclusion set (0219) with their triggers, as production has them
+  from api.read_models.post_listing import VISIBILITY_SCHEMA
+  from api.read_models.learning_exclusion import SCHEMA as EXCLUSION
+  for schema in (VISIBILITY_SCHEMA, EXCLUSION):
+   for stmt in schema.read_text().split('-- statement-break'):
+    if stmt.strip():await db.execute(text(stmt))
   await db.commit()
  return engine,sessions
 async def snapshot(db):
@@ -257,6 +263,13 @@ def test_v2_storage_availability_does_not_hide_v1_queue(url,tmp_path,monkeypatch
   if availability=='available':engine,ss=await setup(url)
   else:engine=create_async_engine(url);ss=async_sessionmaker(engine)
   try:
+   if availability=='replica':
+    # Since 1.360.47 (4ba9d0df, 2026-11-26) a replica never reads review queue files: the canonical catalog is the only
+    # source, so a replica's list says not_configured instead of serving file sets that may be stale.
+    write({k:v for k,v in queue().items() if k!='queue_sha256'})
+    async with ss() as db:
+     assert await pools.review_queues(db,USER)=={'state':'not_configured','queues':[]}
+    return
    async with ss() as db:before=(await pools.review_queues(db,USER))['queues']
    write({k:v for k,v in queue().items() if k!='queue_sha256'})
    async with ss() as db:
@@ -517,7 +530,8 @@ def test_group_judgment_is_atomic_without_crossing_the_blind_boundary(url, blind
                 await db.commit()
                 before = await snapshot(db)
                 described = await grouped_review.describe(db,linked,first['queue_sha256'],101)
-                assert set(described['options'][0]) == {'tag','definition','target','answered'}
+                assert set(described['options'][0]) == {'tag','definition','target','answered','previous'}
+                assert all(o['previous'] is None for o in described['options'] if not o['answered'])
                 request = dict(request_id=str(uuid.uuid4()), answer='selected',
                                selected=['similar_tag','extra_tag'],
                                expected_context_sha256=described['context_sha256'])
@@ -539,6 +553,60 @@ def test_group_judgment_is_atomic_without_crossing_the_blind_boundary(url, blind
                         SELECT tag_id,state FROM post_tag_pin WHERE post_id=101 ORDER BY tag_id
                     """))).all()
                     assert pins==[(1,'absent'),(2,'present'),(3,'present')]
+        finally:
+            await engine.dispose()
+
+    asyncio.run(go())
+
+
+def test_group_judgment_corrects_an_earlier_answer(url):
+    """owner 2026-11-28: 「間違えて anilingus を外したものを指定し直したいができない」 — a grouped answer can be
+    changed; the correction is a new event over the earlier one, and the same answer again writes nothing."""
+    from api.services import grouped_review
+    from api.errors import KuraError
+    from test_review_set_registry import migrate
+
+    async def go():
+        engine, sessions = await setup(url)
+        try:
+            await migrate(engine)
+            first = queue()
+            second = dict(first, queue_sha256='e' * 64, tag='similar_tag')
+            config = {'tags':['fixture','similar_tag'], 'mode':'multiple', 'exclusive':[], 'implies':{}}
+            linked = ('example',config,{'fixture':first,'similar_tag':second})
+            async with sessions() as db:
+                await db.execute(text("""
+                    INSERT INTO tag(id,category_id,creation_time,version)
+                    SELECT 2,category_id,now(),1 FROM tag WHERE id=1
+                """))
+                await db.execute(text("INSERT INTO tag_name(tag_name_id,tag_id,name,ord) VALUES(2,2,'similar_tag',0)"))
+                await db.commit()
+                async def answer(selected):
+                    described = await grouped_review.describe(db,linked,first['queue_sha256'],101)
+                    out = await grouped_review.submit(db,linked,first['queue_sha256'],101,dict(
+                        request_id=str(uuid.uuid4()), answer='selected', selected=selected,
+                        expected_context_sha256=described['context_sha256']),USER)
+                    await db.commit()
+                    return described, out
+                _, out = await answer(['similar_tag'])
+                assert out['recorded'] == 2
+                described, out = await answer(['fixture'])          # the correction
+                assert {o['tag']:o['previous'] for o in described['options']} == {'fixture':'absent','similar_tag':'present'}
+                assert out['recorded'] == 2
+                latest = (await db.execute(text("""
+                    SELECT e.queue_sha256, e.decision, e.previous_event_id IS NOT NULL
+                    FROM tagger_human_review_event e
+                    WHERE e.id IN (SELECT max(id) FROM tagger_human_review_event GROUP BY queue_sha256)
+                    ORDER BY e.queue_sha256
+                """))).all()
+                assert latest == [(first['queue_sha256'],'present',True),(second['queue_sha256'],'absent',True)]
+                pins = (await db.execute(text("SELECT tag_id,state FROM post_tag_pin WHERE post_id=101 ORDER BY tag_id"))).all()
+                assert pins == [(1,'present'),(2,'absent')]
+                try:
+                    await answer(['fixture'])                       # the same answer again
+                    raise AssertionError('an unchanged answer must not write')
+                except KuraError as exc:
+                    assert 'grouped_review_already_answered' in str(exc.detail if hasattr(exc, 'detail') else exc)
         finally:
             await engine.dispose()
 

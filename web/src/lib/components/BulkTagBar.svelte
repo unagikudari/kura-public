@@ -329,7 +329,7 @@
   .g .result { font-size: 0.8rem; color: #aaa; }
   .g .error { font-size: 0.75rem; }
   .g .legend-row { gap: 14px; margin-top: 4px; font-size: 0.72rem; }
-  .g .sw { width: 12px; height: 12px; }
+  .g .sw { width: .75rem; height: 12px; }
   .g .plain-label { font-size: 0.8rem; }
 
   /* ── manga variant (旧 post/[id]/+page.svelte .vbulk の見た目) ── */
@@ -351,5 +351,5 @@
   .m .result { font-size: 0.76rem; color: #aaa; }
   .m .error { font-size: 0.72rem; }
   .m .legend-inline { gap: 12px; font-size: 0.7rem; flex-wrap: wrap; }
-  .m .sw { width: 11px; height: 11px; }
+  .m .sw { width: .6875rem; height: 11px; }
 </style>

@@ -145,7 +145,7 @@ async def main() -> int:
     print(f"indexed local={len(local):,} ({LOCAL_POSTS_DIR}) + hdd={len(hdd):,} fallback "
           f"in {time.time()-t_idx:,.0f}s", flush=True)
 
-    engine = create_async_engine(DATABASE_URL)
+    engine = create_async_engine(DATABASE_URL, connect_args={"server_settings": {"application_name": os.environ.get("PGAPPNAME") or "kura:backfill_fingerprints"}})
     counts = {"pending_img": 0, "pending_nonimg": 0, "corrupt": 0, "lost": 0, "mismatch": 0}
     lost_ids, corrupt_ids = [], []
     t0 = time.time()

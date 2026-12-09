@@ -79,7 +79,7 @@ def db(url):
     with eng.begin() as conn:
         conn.execute(sa.text("DROP TABLE IF EXISTS post_tag_pin, tagger_gt_label, tagger_head_candidate, "
                              "tag_merge_identity, post_tag_actor_claim, tagger_registration_request, tagger_lifecycle_event, "
-                             "tagger_candidate_event"))
+                             "tagger_candidate_event, tagger_candidate_disposition CASCADE"))
         md.drop_all(conn)
         md.create_all(conn)
         import importlib.util
@@ -98,7 +98,14 @@ def db(url):
         for table, cols in (("tagger_patch", "tag_id int"), ("tagger_head_policy", "tag_id int"),
                             ("tagger_node_head", "tag_id int"), ("tagger_tag_rule", "tag_id int"),
                             ("tagger_tag_exclusion", "tag_a_id int, tag_b_id int"),
-                            ("tagger_candidate_disposition", "tag_id int"), ("tag_quarantine", "tag_id int"),
+                            ("tagger_candidate_disposition", "seq serial, tag_id int REFERENCES tag(id), disposition text"),
+                            ("tag_quarantine", "tag_id int"),
+                            ("post_tag_audit", "id serial, post_id int, actor_type text, actor_id text, source text, "
+                                               "added_tags text[], removed_tags text[]"),
+                            ("character_candidate", "post_id int, tag_id int, score real, release_id int, "
+                                                    "PRIMARY KEY (post_id, tag_id)"),
+                            ("tag_group_member", "group_name text, tag_id int, added_by text, via text, why text, "
+                                                 "recorded_by_user_id int, PRIMARY KEY (group_name, tag_id)"),
                             ("tagger_registration_request", "id serial, tag_id int REFERENCES tag(id), tag text, status text"),
                             ("tagger_lifecycle_event", "id serial, tag_id int REFERENCES tag(id), tag text, to_stage text, "
                                                        "occurred_at timestamptz DEFAULT now()"),
@@ -111,6 +118,8 @@ def db(url):
         conn.execute(sa.text("CREATE TABLE tagger_allowed_executor (db_role text, scope text)"))
         conn.execute(sa.text("INSERT INTO tagger_allowed_executor VALUES (session_user, 'gt-sync')"))
         conn.execute(sa.text(MERGE_FUNCTION))
+        conn.execute(sa.text("CREATE VIEW tagger_candidate_disposition_current AS SELECT DISTINCT ON (tag_id) * "
+                             "FROM tagger_candidate_disposition ORDER BY tag_id, seq DESC"))
 
         def fill(table, row):
             for col in md.tables[table].columns:
@@ -161,10 +170,6 @@ CONFLICTS = {
     # the issue's case: the source pinned present, the target removed by a person (absent pin)
     "source present, target absent": ("INSERT INTO post_tag VALUES (1, 1, false)",
                                       "INSERT INTO post_tag_pin VALUES (1, 1, 'present', 'owner', NULL), (1, 2, 'absent', 'owner', NULL)"),
-    "source absent, target present": ("INSERT INTO post_tag VALUES (1, 2, false)",
-                                      "INSERT INTO post_tag_pin VALUES (1, 1, 'absent', 'owner', NULL), (1, 2, 'present', 'owner', NULL)"),
-    "source absent, target on the post unpinned": ("INSERT INTO post_tag VALUES (1, 2, false)",
-                                                   "INSERT INTO post_tag_pin VALUES (1, 1, 'absent', 'owner', NULL)"),
     "target absent, source on the post unpinned": ("INSERT INTO post_tag VALUES (1, 1, false)",
                                                    "INSERT INTO post_tag_pin VALUES (1, 2, 'absent', 'owner', NULL)"),
 }
@@ -204,6 +209,75 @@ def test_a_merge_without_a_contradiction_goes_through(db, case):
     # nowhere does the tag sit on a post whose pin says absent
     assert not run(db, """SELECT 1 FROM post_tag_pin p JOIN post_tag t USING (post_id, tag_id)
                           WHERE p.state = 'absent'""")
+
+
+def test_the_sources_absent_pins_are_retired_not_moved(db):
+    """The lead 12-06 (peeinf → peeing, foot_licking → licking_foot): removing the source name said nothing about the
+    target. The source's absent pins are cleared with a pin_clear:<source> audit row each and counted; the target's own
+    pins and posts are untouched; nowhere does a "not <target>" appear that nobody made."""
+    run(db, "INSERT INTO post_tag VALUES (1, 2, false), (2, 2, false)")
+    run(db, "INSERT INTO post_tag_pin VALUES (1, 1, 'absent', 'owner', NULL), (1, 2, 'present', 'owner', NULL), "
+            "(2, 1, 'absent', 'owner', NULL), (3, 1, 'absent', 'owner', NULL)")
+    out = merge(db)
+    assert out["absentPinsRetired"] == 3
+    assert run(db, "SELECT post_id, tag_id, state FROM post_tag_pin ORDER BY 1") == [(1, 2, "present")]
+    assert sorted(run(db, "SELECT post_id, source, actor_id FROM post_tag_audit")) == [
+        (1, "pin_clear:s_tag", "42"), (2, "pin_clear:s_tag", "42"), (3, "pin_clear:s_tag", "42")]
+    assert sorted(run(db, "SELECT post_id FROM post_tag WHERE tag_id = 2")) == [(1,), (2,)]
+
+
+def test_character_candidates_follow_the_merge(db):
+    """#238: a retired source is not deleted, so its candidates are moved — never over a person's absent pin on the
+    target, never over the target's own candidate."""
+    run(db, "INSERT INTO tagger_candidate_event (tag_id, tag, kind) VALUES (1, 's_tag', 'held')")   # source retires
+    run(db, "INSERT INTO character_candidate (post_id, tag_id, score) VALUES (1, 1, 0.8), (2, 1, 0.7), (3, 1, 0.6), "
+            "(3, 2, 0.9)")
+    run(db, "INSERT INTO post_tag_pin VALUES (2, 2, 'absent', 'owner', NULL)")
+    merge(db)
+    assert run(db, "SELECT post_id, tag_id, score::numeric(3,1) FROM character_candidate ORDER BY 1, 2") == [
+        (1, 2, __import__("decimal").Decimal("0.8")), (3, 2, __import__("decimal").Decimal("0.9"))]
+
+
+def test_a_dismissed_candidate_merges_and_its_history_stays_with_the_retired_identity(db):
+    run(db, "INSERT INTO tagger_candidate_disposition (tag_id, disposition) VALUES (1, 'defer'), (1, 'dismiss')")
+    run(db, "INSERT INTO post_tag VALUES (1, 1, false)")
+    merge(db)
+    assert run(db, "SELECT tag_id, disposition FROM tagger_candidate_disposition ORDER BY seq") == [
+        (1, "defer"), (1, "dismiss")]                                   # append-only history: not rewritten
+    assert run(db, "SELECT count(*) FROM tag_name WHERE tag_id = 1") == [(0,)]
+    assert run(db, "SELECT post_count FROM tag WHERE id = 1") == [(0,)]
+
+
+def test_a_candidate_with_a_standing_decision_is_not_merged(db):
+    run(db, "INSERT INTO tagger_candidate_disposition (tag_id, disposition) VALUES (1, 'dismiss'), (1, 'defer')")
+    with pytest.raises(HTTPException) as e:
+        merge(db)
+    assert e.value.detail["error"] == "tag_merge_live_tagger_state" and "candidate disposition" in e.value.detail["state"]
+
+
+def test_a_retired_identity_is_never_listed_or_searched(db):
+    """A nameless retired tag (kept only for the tagger's history) does not appear in the tag list, a search or the
+    unused filter, and the readers that serialize tags do not stumble on it."""
+    run(db, "INSERT INTO tagger_candidate_event (tag_id, tag, kind) VALUES (1, 's_tag', 'held')")
+    run(db, "INSERT INTO post_tag VALUES (1, 1, false)")
+    merge(db)
+    assert run(db, "SELECT count(*) FROM tag WHERE id = 1") == [(1,)]       # the retired identity row stays
+
+    async def listed(**kw):
+        engine = create_async_engine(db[1], poolclass=sa.pool.NullPool)
+        try:
+            async with async_sessionmaker(engine, expire_on_commit=False)() as s:
+                params = dict(localize=False, query="", category="", offset=0, limit=100, sort="usage",
+                              thumbnails=False, cleanup="all", tag_id=None)
+                params.update(kw)
+                return await TR.search_tags(db=s, **params)
+        finally:
+            await engine.dispose()
+    for kw in ({}, {"query": "s_tag", "limit": 10}, {"cleanup": "unused"}, {"tag_id": 1}):
+        out = asyncio.run(listed(**kw))
+        rows = out if isinstance(out, list) else list(out.results)
+        assert all(r.get("names") for r in rows), kw
+        assert 1 not in [r.get("id") for r in rows], kw
 
 
 HISTORY = ("INSERT INTO tagger_lifecycle_event (tag_id, tag, to_stage) VALUES (1, 's_tag', 'candidate')",
@@ -375,9 +449,11 @@ def test_migration_as_api_role_and_replicator_has_no_access(db):
             conn.execute(sa.text("INSERT INTO tag_merge_identity(source_id,target_id,source_name,target_name,actor_user_id) VALUES(1,2,'a','b',42)"))
             assert conn.execute(sa.text('SELECT count(*) FROM tag_merge_identity')).scalar() == 1
             assert not conn.execute(sa.text("SELECT has_table_privilege('replicator','tag_merge_identity','SELECT')")).scalar()
-        with pytest.raises(sa.exc.DBAPIError, match='permission denied'):
+        # by SQLSTATE (42501 insufficient_privilege), not the message: the server speaks its locale's language
+        with pytest.raises(sa.exc.DBAPIError) as denied:
             with eng.begin() as conn:
                 conn.execute(sa.text('SET LOCAL ROLE replicator'))
                 conn.execute(sa.text('SELECT * FROM tag_merge_identity'))
+        assert getattr(denied.value.orig, 'pgcode', None) == '42501', denied.value
     finally:
         eng.dispose()

@@ -450,3 +450,84 @@ def test_a_restore_cut_off_partway_is_finished_by_running_it_again(fixture, monk
     finally:
         with admin.cursor() as q: q.execute('DROP SCHEMA ' + schema + ' CASCADE')
         admin.close()
+
+
+def test_extend_adds_new_originals_and_retires_a_reused_inode(fixture,monkeypatch,database_url):
+    """kuralead 2026-11-29: originals that arrive after the inventory go into the declared plan
+    with its header unchanged. Archiving frees an original's inode and the filesystem reuses the
+    number: the finished row moves to objects_retired, and restore still finds it there."""
+    import psycopg2, sqlite3
+    from psycopg2.extensions import make_dsn
+    from uuid import uuid4
+    f=fixture;schema='archive_'+uuid4().hex
+    base=database_url.replace('+asyncpg','')
+    admin=psycopg2.connect(base);admin.autocommit=True
+    with admin.cursor() as q:q.execute('CREATE SCHEMA '+schema)
+    dsn=make_dsn(base,options='-csearch_path='+schema)
+    b=io.BytesIO();Image.new('RGB',(8,8),'blue').save(b,format='WEBP');webp=b.getvalue()
+    second=png()[:-1]+b'\x01' if False else (lambda: (lambda bb: (Image.new('RGB',(9,9),'red').save(bb,format='PNG'),bb.getvalue())[1])(io.BytesIO()))()
+    new=f.guard.source/'2_aaaaaaaaaaaaaaaa.png'
+    try:
+        with psycopg2.connect(dsn) as pg:
+            with pg.cursor() as q:
+                q.execute('''CREATE TABLE post(id int primary key,sha256 bytea,checksum_md5 text,checksum text,
+                  "mime-type" text,file_size bigint,data bytea,thumbnail bytea,status text,type text,media_location text)''')
+                q.execute('CREATE TABLE post_rendition(post_id int,kind text,sha256 bytea)')
+                q.execute('CREATE TABLE rendition_object(sha256 bytea,mime text,byte_size bigint,width int,height int)')
+                q.execute("INSERT INTO post VALUES(1,%s,%s,%s,'image/png',%s,%s,%s,'ok','image','pg')",(bytes.fromhex(f.row['sha']),f.row['md5'],f.row['md5'],len(f.data),webp,webp))
+                q.execute("INSERT INTO post VALUES(2,%s,%s,%s,'image/png',%s,%s,%s,'ok','image','pg')",(hashlib.sha256(second).digest(),hashlib.md5(second).hexdigest(),hashlib.md5(second).hexdigest(),len(second),webp,webp))
+        monkeypatch.setattr(A,'DATABASE_URL_SYNC',dsn);monkeypatch.setattr(A,'ORIGINAL_ARCHIVE_ROOT',f.guard.root)
+        monkeypatch.setattr(F,'names',lambda kind,pid,mime:[f.one,f.two] if pid==1 else [new])
+        f.guard.header=lambda:dict(root=str(f.guard.root),source=str(f.guard.source),mount=str(f.guard.root))
+        plan=f.guard.root/'plans'/'test.sqlite'
+        assert A.inventory(plan,f.guard)['pending']['files']==1
+        header=sqlite3.connect(plan).execute('SELECT header FROM meta').fetchone()[0]
+        monkeypatch.setattr(A,'MountGuard',lambda *args:f.guard)
+        monkeypatch.setattr(A,'runtime_attestation',lambda:lambda:None)
+        assert A.run_plan(plan,limit=5,seconds=20)['done']['files']==1
+        # A new original arrives on the inode number the archived one held.
+        new.write_bytes(second);st=new.stat()
+        db=sqlite3.connect(plan)
+        with db:
+            db.execute('UPDATE aliases SET ino=? WHERE ino=?',(st.st_ino,f.row['ino']))
+            db.execute('UPDATE objects SET ino=? WHERE ino=?',(st.st_ino,f.row['ino']))
+        db.close()
+        out=A.extend(plan,wait_s=0)
+        assert out['extended']==dict(added=1,retired=1,inode_in_use=0,name_in_use=0)
+        assert out['plan']['pending']['files']==1
+        assert sqlite3.connect(plan).execute('SELECT header FROM meta').fetchone()[0]==header
+        assert A.extend(plan,wait_s=0)['extended']['added']==0          # already known
+        assert A.run_plan(plan,limit=5,seconds=20)['done']['files']==1
+        assert new.is_symlink() and new.read_bytes()==second
+        A.restore(plan,1)                                                  # from the retired record
+        assert not f.one.is_symlink() and f.one.read_bytes()==f.data
+        assert sqlite3.connect(plan).execute("SELECT status FROM objects_retired WHERE pid=1").fetchone()[0]=='restored'
+    finally:
+        with admin.cursor() as q:q.execute('DROP SCHEMA '+schema+' CASCADE')
+        admin.close()
+
+
+def test_a_reused_inode_whose_old_row_is_unfinished_is_left_alone(fixture,monkeypatch,tmp_path):
+    import sqlite3
+    f=fixture
+    plan=tmp_path/'p.sqlite';db=sqlite3.connect(plan)
+    db.executescript('''CREATE TABLE meta (header text);
+      CREATE TABLE objects (dev int,ino int,pid int,ext text,size int,mtime int,nlink int,allocated int,
+        status text DEFAULT 'unclassified',reason text,sha text,md5 text,archive_sha text,PRIMARY KEY(dev,ino));
+      CREATE TABLE aliases (name text PRIMARY KEY,dev int,ino int);''')
+    new=f.guard.source/'3_bbbbbbbbbbbbbbbb.png';new.write_bytes(b'x');st=new.stat()
+    with db:
+        db.execute('INSERT INTO meta VALUES(?)',(json.dumps(dict(mount='m',root='r',source='s')),))
+        db.execute("INSERT INTO objects(dev,ino,pid,status) VALUES(?,?,9,'pending')",(st.st_dev,st.st_ino))
+        db.execute("INSERT INTO aliases VALUES('9_cccccccccccccccc.png',?,?)",(st.st_dev,st.st_ino))
+        for n in f.names:
+            s=(f.guard.source/n).stat();db.execute("INSERT OR IGNORE INTO objects(dev,ino,pid,status) VALUES(?,?,1,'pending')",(s.st_dev,s.st_ino))
+            db.execute("INSERT INTO aliases VALUES(?,?,?)",(n,s.st_dev,s.st_ino))
+    db.close()
+    monkeypatch.setattr(A,'MountGuard',lambda *args:f.guard);monkeypatch.setattr(A,'ORIGINAL_ARCHIVE_ROOT',f.guard.root)
+    class PG:
+        def set_session(self,**k):pass
+        def close(self):pass
+    monkeypatch.setattr(A.psycopg2,'connect',lambda *a,**k:PG())
+    out=A.extend(plan,wait_s=0)
+    assert out['extended']['inode_in_use']==1 and out['extended']['added']==0

@@ -65,10 +65,10 @@
   .identity-summary:hover { background: #20272bf2; border-color: #d9bd8770; }
   .identity-row { display: flex; align-items: center; gap: 5px; min-width: 0; }
   .category-icon { display: inline-flex; color: var(--accent); flex-shrink: 0; }
-  .category-icon :global(svg) { width: 13px; height: 13px; }
+  .category-icon :global(svg) { width: .8125rem; height: 13px; }
   .identity-names { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; }
   .identity-more { flex-shrink: 0; margin-left: auto; color: #c8bdab; font-size: var(--control-count-font); }
-  .identity-dialog { width: min(520px, calc(100vw - 32px)); max-height: calc(100dvh - 48px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); box-sizing: border-box; padding: 20px; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 16px; box-shadow: var(--shadow); overflow-y: auto; overscroll-behavior: contain; }
+  .identity-dialog { width: min(32.5rem, calc(100vw - 2rem)); max-height: calc(100dvh - 48px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); box-sizing: border-box; padding: 20px; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 16px; box-shadow: var(--shadow); overflow-y: auto; overscroll-behavior: contain; }
   .identity-dialog::backdrop { background: #0009; }
   .dialog-heading { display: flex; align-items: start; gap: 12px; }
   .eyebrow { color: var(--muted); font-size: 12px; }

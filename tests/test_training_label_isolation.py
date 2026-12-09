@@ -23,7 +23,19 @@ def test_training_label_combines_post_exclusion_and_evaluation_isolation():
 
 def test_every_training_gt_reader_uses_it():
     for path in READERS:
-        assert 'training_label("g")' in (REPO / path).read_text() or "training_label('g')" in (REPO / path).read_text(), path
+        src = (REPO / path).read_text()
+        # training_label_in is the same filter with the evaluation audit ids passed in (1.440.1), also under a
+        # driver's own placeholder (remote_learning: training_label_in("g","%s"), 1.510.13)
+        assert any(f in src for f in ('training_label("g")', "training_label('g')", 'training_label_in("g")',
+                                      'training_label_in("g",')), path
+
+
+def test_the_parameterised_filter_is_the_same_filter():
+    from api.tagger_core.post_exclusion import training_label, training_label_in, EVALUATION_AUDITS
+    full, param = training_label("g"), training_label_in("g")
+    assert full.split(" AND ")[0] == param.split(" AND ")[0]                       # not_excluded
+    assert full.rsplit(" AND ", 1)[-1] == param.rsplit(" AND ", 1)[-1]            # count_label_teaches
+    assert EVALUATION_AUDITS.strip() in full and "ANY(CAST(:evaluation_audits AS bigint[]))" in param
 
 
 def test_heads_use_the_same_evaluation_list():

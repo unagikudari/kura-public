@@ -11,6 +11,23 @@ from api.services.review_queues import load_queues
 from api.routers import pools
 
 
+@pytest.fixture(autouse=True)
+def _file_queues(monkeypatch):
+    """These tests cover the file-based queues. The review registry (the DB catalog, 2026-11-26) is consulted first
+    and the stand-in database has none of its tables: no registry, no catalog, no retirements, no origin table."""
+    from api.services import review_reselection, review_set_registry as registry
+
+    async def no(*a, **k):
+        return False
+
+    async def none(*a, **k):
+        return None
+    monkeypatch.setattr(registry, "available", no)
+    monkeypatch.setattr(registry, "catalog_available", no)
+    monkeypatch.setattr(registry, "legacy_lora_refs", none)
+    monkeypatch.setattr(review_reselection, "retired_refs", none)
+
+
 def queue():
     return dict(schema='human-review-set/1',purpose='training_support',tag='fixture',
                 frame_sha256='a'*64,model_sha256=None,post_ids=[3,8])
@@ -79,9 +96,9 @@ def test_endpoint_keeps_pin_semantics_and_exposes_unknown_request_state(tmp_path
     qr,rr,q,item,_=fixture(tmp_path)
     if kind!='empty':write(rr,item if kind=='valid' else dict(item,frame_sha256='c'*64))
     monkeypatch.setenv('KURA_REVIEW_QUEUE_DIR',str(qr));monkeypatch.setenv('KURA_REVIEW_REQUEST_DIR',str(rr))
+    # the frozen names resolved in one statement (requested, tag_id, canonical; 2026-11-23), then the pins
     db=SimpleNamespace(execute=AsyncMock(side_effect=[
-        SimpleNamespace(scalar_one=lambda: False),
-        SimpleNamespace(all=lambda:[(41,'fixture')]),
+        SimpleNamespace(all=lambda:[('fixture',41,'fixture')]),
         SimpleNamespace(all=lambda:[(3,'present')]),
     ]))
     result=asyncio.run(pools.review_queues(db,SimpleNamespace(name='reader')));got,=result['queues']
@@ -135,7 +152,7 @@ def test_invalid_metadata_preserves_existing_purpose_request(tmp_path,monkeypatc
             return SimpleNamespace(scalar_one=lambda: True)
         if 'SELECT EXISTS(SELECT FROM tagger_review_registry_activation)' in sql:
             return SimpleNamespace(scalar_one=lambda: False)
-        if 'canonical.name' in sql:return SimpleNamespace(all=lambda:[(41,params['tag'])])
+        if 'canonical.name' in sql:return SimpleNamespace(all=lambda:[(n,41,n) for n in params['names']])
         return SimpleNamespace(all=lambda:[(3,'present')])
     db=SimpleNamespace(execute=AsyncMock(side_effect=query))
     result=asyncio.run(pools.review_queues(db,SimpleNamespace(name='reader')))

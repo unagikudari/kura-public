@@ -8,8 +8,8 @@ and KURA_TOKEN, written as an exclusive new 0600 file and fsynced before any SQL
 stdout. Then one transaction adds the token to user_token (no expiry; disable the row to revoke
 it) and the host to tagger_expected_worker — the API refuses a claim from a host it does not
 expect (409). The host defaults to this machine's name; the file names it, so the worker reports
-the host that was added. A host already on the list under another profile is refused before
-anything is written: its claims would be refused (409) with a token that works. A failure after SQL started keeps the file: the commit may
+the host that was added. The row is (host, wd14): a host already listed under another profile
+(primary: full) gets this one beside it (0221). A failure after SQL started keeps the file: the commit may
 have landed, and the file is then the only copy of the token.
 """
 from __future__ import annotations
@@ -24,12 +24,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from api.db.appname import server_settings  # noqa: E402  (kura #437)
+from ops.install.node_files import node_file  # noqa: E402  kura #91: api/env from the main checkout, also from a worktree
 from scripts.human_login_source import environment  # noqa: E402
 
 
 def arguments():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--environment", type=Path, default=Path(__file__).resolve().parents[1] / "api/env")
+    p.add_argument("--environment", type=Path, default=node_file("api/env"))
     p.add_argument("--user", required=True, help="the kura user the worker acts as")
     p.add_argument("--output", type=Path, required=True, help="Exclusive new owned 0600 file; never stdout")
     p.add_argument("--host", default=os.environ.get("KURA_AUTOTAG_HOST") or os.uname().nodename)
@@ -42,11 +44,9 @@ PROFILE = "wd14"
 
 
 async def profile_check(c, host: str) -> None:
-    from sqlalchemy import text
-    row = (await c.execute(text("SELECT profile FROM tagger_expected_worker WHERE host = :h"),
-                           {"h": host})).one_or_none()
-    if row is not None and row.profile != PROFILE:   # NULL too: the claim guard refuses it
-        raise LookupError(f"host_has_profile_{row.profile}")
+    """Since 0221 a host may hold several (host, profile) rows (primary: full and wd14); adding
+    this worker's profile beside another is allowed. Nothing to refuse here any more."""
+    return None
 
 
 def stage(path: Path, text: str) -> None:
@@ -71,7 +71,7 @@ async def run(args) -> dict:
     from sqlalchemy import text
     from sqlalchemy.ext.asyncio import create_async_engine
     url = config["DATABASE_URL"].replace("postgresql://", "postgresql+asyncpg://", 1)
-    engine = create_async_engine(url, hide_parameters=True)
+    engine = create_async_engine(url, hide_parameters=True, connect_args={"server_settings": server_settings()})
     try:
         async with engine.connect() as c:          # refuse before the file exists
             user_id = (await c.execute(text('SELECT id FROM "user" WHERE name = :n'), {"n": args.user})).scalar()
@@ -90,7 +90,7 @@ async def run(args) -> dict:
                 added = (await c.execute(text(
                     "INSERT INTO tagger_expected_worker (host, description, added_by, profile) "
                     "VALUES (:h, 'tagger worker (scripts/tagger_worker_setup.py)', :by, :p) "
-                    "ON CONFLICT (host) DO NOTHING RETURNING host"),
+                    "ON CONFLICT (host, profile) DO NOTHING RETURNING host"),
                     {"h": args.host, "by": args.user, "p": PROFILE})).scalar() is not None
                 await profile_check(c, args.host)    # a row added since the first check
         except LookupError:                         # refused inside the transaction: rolled back

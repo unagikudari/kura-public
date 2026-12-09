@@ -37,7 +37,33 @@ print('verified snapshot published')
 '''
 
 
-def run(host,root,state,*,backup=None,publish=None):
+# After a verified run (the lead 12-06): a failed run's leftover (.incomplete-*) is moved to <root>-archive (same disk,
+# can be put back), and an archived leftover is deleted only once two verified snapshots are newer than it — never by
+# age, and never by a person remembering to.
+PRUNE='''import json,re,shutil,sys
+from pathlib import Path
+root=Path(sys.argv[1]);archive=root.parent/(root.name+'-archive')
+if not root.is_absolute() or '..' in root.parts or not root.name.startswith('kura-recovery'):raise ValueError('Not a recovery root')
+snap=re.compile(r'^[0-9]{8}T[0-9]{6}$');left=re.compile(r'^[.]incomplete-([0-9]{8}T[0-9]{6})$')
+verified=sorted(d.name for d in root.iterdir() if d.is_dir() and snap.match(d.name) and (d/'restore-proof.json').is_file())
+moved,deleted,kept=[],[],[]
+archive.mkdir(mode=0o700,exist_ok=True)
+for d in sorted(root.iterdir()):
+    m=left.match(d.name)
+    if m and d.is_dir() and not (archive/d.name).exists():
+        d.rename(archive/d.name);moved.append(d.name)
+for d in sorted(archive.iterdir()):
+    m=left.match(d.name)
+    if not (m and d.is_dir()):continue
+    newer=[v for v in verified if v>m.group(1)]
+    if len(newer)>=2:
+        shutil.rmtree(d);deleted.append(d.name)
+    else:kept.append(d.name)
+print(json.dumps({'stage':'leftovers','moved':moved,'deleted':deleted,'kept':kept,'verified':verified[-3:]}))
+'''
+
+
+def run(host,root,state,*,backup=None,publish=None,prune=None):
     if not root.is_absolute() or root==Path('/data') or not root.is_relative_to('/data') or '..' in root.parts:
         raise ValueError('Recovery root must be beneath /data')
     state.mkdir(parents=True,exist_ok=True,mode=0o700)
@@ -58,10 +84,22 @@ def run(host,root,state,*,backup=None,publish=None):
             backup(host,pending)
             publish(pending,root/snapshot)
         except BaseException as error:
-            write_receipt(receipt,value|{'state':'failed','finished_at':stamp(),'error_type':type(error).__name__})
-            # Exceptions from DB/SSH can embed credentials or archive contents.
-            print(json.dumps({'stage':'scheduled recovery failed','error_type':type(error).__name__}),flush=True)
+            # Exceptions from DB/SSH can embed credentials: the message is kept masked (#273, 12-06: the type alone hid
+            # a missing grant for five hours).
+            from scripts.library_recovery_backup import mask
+            said=mask(str(error))
+            write_receipt(receipt,value|{'state':'failed','finished_at':stamp(),'error_type':type(error).__name__,'error':said})
+            print(json.dumps({'stage':'scheduled recovery failed','error_type':type(error).__name__,'error':said},
+                             ensure_ascii=False),flush=True)
             raise RuntimeError('Scheduled recovery failed; previous published snapshots retained') from None
+        try:            # a failed tidy-up never makes the verified run a failure; the next run tries again
+            if prune is None:
+                from scripts.library_recovery_backup import remote
+                prune=lambda r:print(remote(host,PRUNE,r).stdout.decode().strip(),flush=True)
+            prune(root)
+        except Exception as error:
+            from scripts.library_recovery_backup import mask
+            print(json.dumps({'stage':'leftovers not tidied','error':mask(str(error))},ensure_ascii=False),flush=True)
         write_receipt(receipt,value|{'state':'verified','finished_at':stamp()})
         return value|{'state':'verified','finished_at':stamp()}
 

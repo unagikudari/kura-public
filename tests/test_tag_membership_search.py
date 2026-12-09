@@ -38,7 +38,7 @@ def test_membership_filters_and_total_on_private_postgres(search_database, monke
         async with sessions() as db:
             cases = {
                 "parent": {1, 6, 7}, "ALIAS": {1, 6, 7},
-                "child": {1, 2, 6, 7, 8}, "grandchild": {2, 3},
+                "child": {1, 2, 6, 7, 8}, "CHILD": {1, 2, 6, 7, 8}, "grandchild": {2, 3},
                 "child glasses": {6}, "-child": {3, 4, 5, 9},
                 "-missing": set(range(1, 10)), "par*": {1, 6, 7},
                 "parent -glasses": {1, 7}, "missing": set(),

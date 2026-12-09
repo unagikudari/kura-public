@@ -4,11 +4,14 @@
   import IdentitySummary from './IdentitySummary.svelte';
   import { untrack, onMount } from 'svelte';
   import { beforeNavigate, goto } from '$app/navigation';
-  import { fetchPosts, getCensorPair, getPairSearch, mediaUrl, patchPost, putPairSearch, putTagPin, regenerateThumbnail, toggleFavorite } from '#lib/api.ts';
+  import { fetchPosts, getArchivedOriginals, getCensorPair, getPairSearch, mediaUrl, patchPost, putPairSearch, putTagPin, regenerateThumbnail, toggleFavorite } from '#lib/api.ts';
   import { poolDisplayName } from '#lib/site.ts';
   import { singleTagSidebarOn, verifyTarget, postHasTag, viewerTagPanel } from '#lib/verify.ts';
   import CensorRegions from '#lib/components/CensorRegions.svelte';
   import TagChip from '#lib/components/TagChip.svelte';
+  import TagMarks from '#lib/components/TagMarks.svelte';
+  import DisagreementTotal from '#lib/components/DisagreementTotal.svelte';
+  import { tagProvenance, type TagProvenance } from '#lib/tagProvenance.ts';
   import TagSuggestInput from '#lib/components/TagSuggestInput.svelte';
   import type { MicroTag, Post, TagSuggestion } from '#lib/types.ts';
   import { t } from '#lib/i18n/index.ts';
@@ -51,7 +54,7 @@
   let sidebarChosen = false;   // the person toggled it: their choice wins over the default
   const sidebarVisible = $derived(compactViewer ? mobileSidebarOpen : $singleTagSidebarOn);
   onMount(() => {
-    const media = matchMedia('(max-width: 600px), (pointer: coarse)');
+    const media = matchMedia('(max-width: 37.5em), (pointer: coarse)');
     const tablet = () => matchMedia('(pointer: coarse)').matches && Math.min(screen.width, screen.height) > 600;
     const sync = () => {
       compactViewer = media.matches;
@@ -132,6 +135,18 @@
     return () => { current = false; };
   });
 
+  // モザイク版の原本 (post_archive): 表示しない原本の場所だけを示す。
+  let originals = $state<any[]>([]);
+  $effect(() => {
+    const id = displayId;
+    originals = [];
+    if (!id) return;
+    let current = true;
+    getArchivedOriginals(id).then((rows) => { if (current) originals = rows; }).catch(() => {});
+    return () => { current = false; };
+  });
+  const originalWhere = (o: any) => [o.pools?.map((p: any) => p.name ?? `#${p.id}`).join(', '), o.originalFilename]
+    .filter(Boolean).join(' · ') || `#${o.postId}`;
 
   // ペアが無い post の探索状態 (censor_pair_search)。human は 探索対象 pending ⇔
   // 対象外 excluded を UI からトグルできる (found/not_found/review は探索プロセスが書く)。
@@ -544,7 +559,7 @@
   // 補足情報: グリッドと同じくファイル名（無ければ source のベース名）。
   const fname = $derived(
     displayPost?.originalFilename ??
-    (displayPost?.source ? displayPost.source.split('?')[0].split('/').pop() : null),
+    (displayPost?.source ? displayPost.source.split('\n')[0].split('?')[0].split('/').pop() : null),
   );
 
   function onKeydown(e: KeyboardEvent) {
@@ -645,6 +660,17 @@
       if (dx > 0) go(-1); else go(1);
     }
   }
+  // Each tag's origin and its disagreements with the tagger (#250), for the post on screen; view-only.
+  let provenance = $state<TagProvenance | null>(null);
+  // the tagger's character candidates not already among the tags being edited (#403)
+  const offeredCandidates = $derived((provenance?.candidates ?? []).filter(c => !pendingTags.some(t => t.names.includes(c.tag))));
+  // design §3 矛盾: a solo picture with two or more character candidates — said in one line, not resolved here
+  const candidatesConflict = $derived(pendingTags.some(t => t.names.includes('solo')) && (provenance?.candidates?.length ?? 0) >= 2);
+  $effect(() => {
+    const id = displayPost?.id;
+    provenance = null;
+    if (id) tagProvenance(id).then(p => { if (displayPost?.id === id) provenance = p; });
+  });
 </script>
 
 <svelte:window onkeydown={onKeydown} onbeforeunload={beforeUnload} />
@@ -732,7 +758,6 @@
       <p>{displayPost.mimeType ?? ''} {displayPost.fileSize ?? 0} bytes</p>
       <p>{displayPost.canvasWidth ?? '?'} × {displayPost.canvasHeight ?? '?'}</p>
       {#if displayPost.creationTime}<p>{m.home.viewer.created}: {displayPost.creationTime}</p>{/if}
-      {#if displayPost.score}<p>score: {displayPost.score}</p>{/if}
       {#if related.length}
         <nav class="related-images" aria-label={m.home.viewer.samePool}>
           {#each related as item, at (item.id)}
@@ -742,7 +767,12 @@
           {/each}
         </nav>
       {/if}
-      {#if displayPost.source}<a href={displayPost.source} target="_blank" rel="noopener noreferrer">source ↗</a>{/if}
+      <!-- a source may name several urls, one per line (a chat permalink, then the CDN path); link the first -->
+      {#if displayPost.source}<a href={displayPost.source.split('\n')[0]} target="_blank" rel="noopener noreferrer">source ↗</a>{/if}
+      {#each originals as o (o.postId)}
+        {#if o.source}<a href={o.source.split('\n')[0]} target="_blank" rel="noopener noreferrer" title={m.home.viewer.archivedOriginalTitle(originalWhere(o))}>{m.home.viewer.archivedOriginal}</a>
+        {:else}<p title={m.home.viewer.archivedOriginalTitle(originalWhere(o))}>{m.home.viewer.archivedOriginal.replace(' ↗', '')}: {originalWhere(o)}</p>{/if}
+      {/each}
       {#if displayPost.taggingSource}<p title={displayPost.taggingTagsWritten?.join(', ')}>tagged: {displayPost.taggingSource} {displayPost.taggingCompletedAt ?? ''}</p>{/if}
     </aside>
   {/if}
@@ -868,6 +898,7 @@
     {@const isV = isVideo(dp)}
     <aside class="lb-tag-sidebar" class:mobile-open={mobileSidebarOpen} style:top={`${toolbarHeight + 8}px`} style:--tag-sidebar-top={`${toolbarHeight + topOffset + 8}px`} class:focused={sugOpen} aria-label={m.home.viewer.tagEdit}>
       <div class="lb-tag-heading"><strong>{m.home.viewer.tags}</strong><span>{pendingTags.length}</span>
+        <DisagreementTotal postId={dp.id} {provenance} />
         <button type="button" aria-label={m.home.viewer.closeTagEdit} onclick={() => setSidebar(false)}>×</button>
       </div>
       <!-- タグ chip 一覧だけをスクロール対象にする — 入力欄・サジェスト・save は
@@ -880,16 +911,28 @@
           <div class="lb-tag-fam">
             <span class="lb-tag-fam-label">{fam.label}</span>
             {#each fam.tags as tag (tag.names[0])}
-              <TagChip variant="lightbox" name={tag.names[0]} localizedNames={tag.localizedNames} color={catColor(tag.category)}
+              <span class="lb-tag-with-marks"><TagChip variant="lightbox" name={tag.names[0]} localizedNames={tag.localizedNames} color={catColor(tag.category)}
                 onclick={() => goto(`/?q=${encodeURIComponent(tag.names[0])}`)}
                 pinned={tag.pinned ?? null}
                 onpointerenter={(e) => tipRef?.enter(e, tag.names[0])}
                 onpointerleave={() => tipRef?.hide()}
                 onlock={displayPost?.tags.some(saved => saved.names[0] === tag.names[0]) ? () => toggleLock(tag) : null}
-                onremove={() => removeTag(tag.names[0])} />
+                onremove={() => removeTag(tag.names[0])} /><TagMarks {provenance} tag={tag.names[0]} /></span>
             {/each}
           </div>
         {/each}
+        {#if offeredCandidates.length}
+          <!-- the tagger's character candidates (#403, design §3): guesses, not tags — apart from the tags above, never
+               mixed in; a press adds the character to the tags, and save makes it the person's own -->
+          <div class="lb-tag-fam lb-cand" data-tag-candidates>
+            <span class="lb-tag-fam-label">{m.home.viewer.candidates}</span>
+            {#each offeredCandidates as c (c.tag)}
+              <button type="button" class="lb-cand-chip" data-candidate={c.tag} title={m.home.viewer.candidateHint(c.tag)}
+                onclick={() => addTagByName(c.tag)}>候 {c.tag}{c.score != null ? ` ${c.score.toFixed(2)}` : ''}</button>
+            {/each}
+            {#if candidatesConflict}<span class="lb-cand-note" data-candidates-conflict>{m.home.viewer.candidatesConflict}</span>{/if}
+          </div>
+        {/if}
       </div>
       <div class="lb-tag-controls">
         {#if isV}
@@ -943,7 +986,7 @@
 <style>
   .image-details { position: absolute; top: 3.5rem; right: 1rem; z-index: 10; width: min(22rem, calc(100vw - 2rem)); max-height: 65vh; overflow: auto; padding: .5rem; background: #18181fee; border: 1px solid #555; border-radius: .5rem; overflow-wrap: anywhere; }
   .related-images { display: flex; gap: .3rem; overflow-x: auto; }
-  .related-images img { width: 64px; height: 80px; object-fit: contain; }
+  .related-images img { width: 4rem; height: 5rem; object-fit: contain; }
   .image-details a { color: #acd5ff; }
   .viewer-target { font-size: .75rem; color: #aaa; }
   .viewer-target.has { color: #60a5fa; }
@@ -1006,7 +1049,7 @@
     display: inline-flex; align-items: center; justify-content: center;
     min-height: var(--control-height); min-width: var(--control-height); box-sizing: border-box;
     flex-shrink: 0; cursor: pointer; padding: 0 var(--control-padding-x); border-radius: var(--control-radius); font-size: var(--control-font); }
-  .lb-detail :global(svg) { width: 18px; height: 18px; vertical-align: middle; }
+  .lb-detail :global(svg) { width: 1.125rem; height: 1.125rem; vertical-align: middle; }
   .lb-detail {
     color: var(--accent); text-decoration: none; padding: 0 var(--control-padding-x);
     border: 0; border-radius: var(--control-radius); background: none; font-size: var(--control-font); min-height: var(--control-height); box-sizing: border-box; }
@@ -1021,8 +1064,8 @@
   }
   .lb-close:hover { color: #fff; }
 
-  .viewer-identities { position: absolute; top: 8px; left: max(8px, env(safe-area-inset-left)); width: min(340px, calc(100% - 96px)); z-index: 4; }
-  .viewer-identities.with-pools { max-width: calc(45% - 16px); }
+  .viewer-identities { position: absolute; top: 8px; left: max(8px, env(safe-area-inset-left)); width: min(21.25rem, calc(100% - 6rem)); z-index: 4; }
+  .viewer-identities.with-pools { max-width: calc(45% - 1rem); }
   .lb-stage {
     position: relative;
     flex: 1;
@@ -1153,7 +1196,7 @@
     gap: 1rem;
   }
   .lb-pdf-thumb {
-    max-width: min(80vw, 600px);
+    max-width: min(80vw, 37.5rem);
     max-height: 70vh;
     border: 1px solid #333;
   }
@@ -1183,7 +1226,7 @@
     background: rgba(0, 0, 0, 0.35);
     color: #ddd;
     border: none;
-    width: 56px;
+    width: 3.5rem;
     height: 88px;
     font-size: 2.2rem;
     cursor: pointer;
@@ -1202,6 +1245,7 @@
   .lb-next { right: 0.5rem; }
 
   /* One left editor; controls stay outside the scroll area. */
+  .lb-tag-with-marks { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 3px; max-width: 100%; min-width: 0; }
   .lb-tag-sidebar {
     position: absolute;
     left: max(.5rem, env(safe-area-inset-left));
@@ -1277,6 +1321,11 @@
     padding-left: 0.4rem;
     border-left: 2px solid rgba(255, 255, 255, 0.18);
   }
+  .lb-cand { border-left-style: dashed; border-left-color: #b9a6f0aa; }
+  .lb-cand-chip { font-size: 0.72rem; line-height: 1.4; padding: 0.05rem 0.45rem; border-radius: 999px; cursor: pointer;
+    background: #3a2f5a99; color: #e0d4ff; border: 1px dashed #b9a6f0; }
+  .lb-cand-chip:hover { background: #4a3d72; }
+  .lb-cand-note { flex-basis: 100%; font-size: 0.72rem; color: #ffd27a; }
   .lb-tag-fam-label {
     width: 100%;
     font-size: 0.64rem;
@@ -1352,23 +1401,23 @@
 
   /* CSS also protects the server-rendered first paint, before onMount.
      Coarse-pointer phones retain image-first behavior after landscape rotation. */
-  @media (max-width: 600px), (pointer: coarse) {
+  @media (max-width: 37.5em), (pointer: coarse) {
     .lb-tag-sidebar:not(.mobile-open), .viewer-identities { display: none; }
     .lb-stage { padding: 0; }
   }
-  @media (max-width: 600px) {
-    .lb-nav { width: 44px; height: 72px; font-size: 1.8rem; }
+  @media (max-width: 37.5em) {
+    .lb-nav { width: 2.75rem; height: 4.5rem; font-size: 1.8rem; }
     .lb-fname, .lb-dim { display: none; }
     .lb-detail { white-space: nowrap; min-height: var(--control-height); box-sizing: border-box; padding: 0 var(--control-padding-x); border-radius: var(--control-radius); font-size: var(--control-font); }
     /* .lb-tag-input { width: 6rem; } → TagSuggestInput lightbox variant へ移設 */
   }
 
   .lb-dim, .lb-pos, .lb-fname { color: var(--muted); }
-  @media (max-width: 600px), (pointer: coarse) {
+  @media (max-width: 37.5em), (pointer: coarse) {
     .lb-fav, .lb-detail, .lb-close { min-height: var(--control-height); min-width: var(--control-height); box-sizing: border-box; padding: 0 var(--control-padding-x); border-radius: var(--control-radius); font-size: var(--control-font); }
   }
 
-  @media (max-width: 600px), (pointer: coarse) {
+  @media (max-width: 37.5em), (pointer: coarse) {
     .lb-top, .lb-id, .lb-detail { font-size: 12px; }
     .lb-pos, .lb-dim { font-size: 11px; }
   }

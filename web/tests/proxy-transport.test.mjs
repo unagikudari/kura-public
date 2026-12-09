@@ -6,6 +6,8 @@ import ts from 'typescript';
 
 // Execute the production route. Only SvelteKit's environment and session imports
 // are replaced; upstream fetch, request streams and socket failures are real.
+// server/retry.ts (the backoff the sign-in check shares) is inlined with it: it has no imports of its own
+const retrySource = (await readFile(new URL('../src/lib/server/retry.ts', import.meta.url), 'utf8')).replace(/^export /gm, '');
 const source = await readFile(new URL('../src/lib/server/proxy.ts', import.meta.url), 'utf8');
 async function fixture(t, respond, envExtra = {}, identity = { authorization: 'Token synthetic-test', machine: false },
                        { drain = true } = {}) {
@@ -26,14 +28,15 @@ async function fixture(t, respond, envExtra = {}, identity = { authorization: 'T
     await new Promise(resolve => server.close(resolve));
   });
   const prelude = `const env={INTERNAL_API_URL:'http://127.0.0.1:${server.address().port}'${Object.entries(envExtra).map(([k, v]) => `,${k}:${JSON.stringify(v)}`).join('')}};
-    const SESSION_COOKIE='session'; const credential=async()=>(${JSON.stringify(identity)});
+    const SESSION_COOKIE='session'; const SCREEN_HEADER='x-kura-screen'; const credential=async()=>(${JSON.stringify(identity)});
     import { ja as pagesJa } from ${JSON.stringify(new URL('../src/lib/i18n/parts/pages.ts', import.meta.url).href)};
     const UI_LOCALE_COOKIE='kura_ui_locale'; const resolveUiLocale=()=>'ja'; const messagesFor=()=>({ pages: pagesJa });`;
-  const javascript = ts.transpileModule(prelude + source.replace(/^import .*;\r?\n/gm, ''), {
+  const javascript = ts.transpileModule(prelude + retrySource + source.replace(/^import .*;\r?\n/gm, ''), {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   }).outputText;
   const route = await import('data:text/javascript;base64,' + Buffer.from(javascript).toString('base64'));
   return {
+    server,
     requests,
     headersSeen,
     async call(method, body, declaredLength = true, pathname = '/m/action', path = 'action', signal) {
@@ -81,14 +84,49 @@ for (const method of ['GET', 'HEAD']) {
   });
 }
 
-test('GET stops after two connection failures', { timeout: 5000 }, async t => {
+test('GET gives up after its backoff (seven attempts, under 12 s — longer than a migration restart)', { timeout: 20000 }, async t => {
   const f = await fixture(t, req => req.socket.destroy());
+  const started = Date.now();
   const response = await f.call('GET');
   assert.equal(response.status, 502);
   const { detail } = await response.json();
   assert.equal(detail.error, 'upstream_response_unavailable');
   assert.equal(detail.context.retried, true);
-  assert.equal(f.requests.length, 2);
+  assert.equal(f.requests.length, 7);
+  assert.ok(Date.now() - started < 13000);
+});
+
+// kuralead 2026-11-29: while kura-api restarts it refuses connections for seconds; a read
+// waits that out instead of showing the owner an error page.
+async function downThenUp(t, method, body, downMs = 900) {
+  const f = await fixture(t, (req, res) => res.end('ok'));
+  const server = f.server;
+  const port = server.address().port;
+  server.closeAllConnections();
+  await new Promise(resolve => server.close(resolve));
+  const up = new Promise(resolve => setTimeout(() => server.listen(port, '127.0.0.1', resolve), downMs));
+  const response = await f.call(method, body);
+  await up;
+  return { f, response };
+}
+
+test('a read refused while the API restarts is answered once it is back', { timeout: 15000 }, async t => {
+  const { f, response } = await downThenUp(t, 'GET');
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), 'ok');
+  assert.equal(f.requests.length, 1);
+});
+
+test('a body-less write refused at connect never arrived, so it is sent once the API is back', { timeout: 15000 }, async t => {
+  const { f, response } = await downThenUp(t, 'DELETE');
+  assert.equal(response.status, 200);
+  assert.equal(f.requests.length, 1);
+});
+
+test('a write with a body is not replayed, even when refused', { timeout: 15000 }, async t => {
+  const { f, response } = await downThenUp(t, 'POST', '{}', 300);
+  assert.equal(response.status, 502);
+  assert.equal(f.requests.length, 0);
 });
 
 test('a disconnected browser cancels an outstanding library read without a retry', { timeout: 5000 }, async t => {
@@ -168,6 +206,18 @@ test('the machine key is attached server-side, never asked of the browser', { ti
   assert.equal(f.headersSeen[0]['x-api-key'], 'synthetic-key');
 });
 
+test('a signed-in person\'s read carries the screen mark; a caller\'s own token or a machine does not (#432)', async t => {
+  const person = await fixture(t, (_req, res) => res.end('ok'), {}, { authorization: 'Token synthetic-test', machine: false, session: true });
+  await person.call('GET');
+  assert.equal(person.headersSeen[0]['x-kura-screen'], '1');
+  const caller = await fixture(t, (_req, res) => res.end('ok'), {}, { authorization: 'Token synthetic-test', machine: false, session: false });
+  await caller.call('GET');
+  assert.equal(caller.headersSeen[0]['x-kura-screen'], undefined);
+  const machine = await fixture(t, (_req, res) => res.end('ok'), {}, { authorization: null, machine: true });
+  await machine.call('GET');
+  assert.equal(machine.headersSeen[0]['x-kura-screen'], undefined);
+});
+
 test('no key configured attaches no header, so the gate still speaks for itself', { timeout: 5000 }, async t => {
   const f = await fixture(t, (_req, res) => res.end('ok'));
   await f.call('POST', '{}');
@@ -232,4 +282,89 @@ test('worker receives the upstream inventory completeness marker', async t => {
   assert.equal(response.headers.get('x-kura-head-inventory'), 'deployable-complete-v1');
   assert.equal(response.headers.get('x-kura-head-excluded-non-bundles'), '1');
   assert.deepEqual(await response.json(), []);
+});
+
+// #432: thumbnails go to workers of their own after the sign-in check, and to the API when those are not listening.
+async function listener(t, respond) {
+  const seen = [];
+  const server = http.createServer((req, res) => { seen.push(req.url); respond(req, res); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
+  return { url: `http://127.0.0.1:${server.address().port}`, seen };
+}
+
+async function closedPort() {
+  const server = http.createServer();
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  await new Promise(resolve => server.close(resolve));
+  return `http://127.0.0.1:${port}`;
+}
+
+test('a thumbnail goes to the thumbnail workers; anything else to the API', { timeout: 5000 }, async t => {
+  const thumbs = await listener(t, (req, res) => { res.setHeader('cache-control', 'private, max-age=300'); res.end('thumb'); });
+  const f = await fixture(t, (req, res) => res.end('api'), { THUMB_API_URL: thumbs.url });
+  const got = await f.call('GET', undefined, true, '/api/post/7/thumbnail', 'post/7/thumbnail');
+  assert.equal(got.status, 200);
+  assert.equal(await got.text(), 'thumb');
+  assert.equal(got.headers.get('cache-control'), 'private, max-age=300');
+  assert.deepEqual(thumbs.seen, ['/api/post/7/thumbnail']);
+  const list = await f.call('GET', undefined, true, '/api/posts', 'posts');
+  assert.equal(await list.text(), 'api');
+  const content = await f.call('GET', undefined, true, '/api/post/7/content', 'post/7/content');
+  assert.equal(await content.text(), 'api');
+  assert.deepEqual(thumbs.seen, ['/api/post/7/thumbnail']);
+  assert.equal(f.requests.length, 2);
+});
+
+test('the thumbnail workers not listening: the API serves the thumbnail, at once', { timeout: 5000 }, async t => {
+  const f = await fixture(t, (req, res) => res.end('api'), { THUMB_API_URL: await closedPort() });
+  const started = Date.now();
+  const got = await f.call('GET', undefined, true, '/api/post/7/thumbnail', 'post/7/thumbnail');
+  assert.equal(got.status, 200);
+  assert.equal(await got.text(), 'api');
+  assert.ok(Date.now() - started < 200, 'no backoff before the API');
+  assert.equal(f.requests.length, 1);
+});
+
+test('a thumbnail without a session is refused before either server', { timeout: 5000 }, async t => {
+  const thumbs = await listener(t, (req, res) => res.end('thumb'));
+  const f = await fixture(t, (req, res) => res.end('api'), { THUMB_API_URL: thumbs.url }, null);
+  const got = await f.call('GET', undefined, true, '/api/post/7/thumbnail', 'post/7/thumbnail');
+  assert.equal(got.status, 401);
+  assert.deepEqual(thumbs.seen, []);
+  assert.equal(f.requests.length, 0);
+});
+
+// #579: every caller but a person's screen goes to the machine workers; not listening is said, then the API serves it.
+test('a person\'s screen goes to the API, any other caller to the machine workers', { timeout: 5000 }, async t => {
+  const machines = await listener(t, (req, res) => res.end('machine'));
+  const thumbs = await listener(t, (req, res) => res.end('thumb'));
+  const person = await fixture(t, (req, res) => res.end('api'), { MACHINE_API_URL: machines.url, THUMB_API_URL: thumbs.url },
+    { authorization: 'Token synthetic-person', machine: false, session: true });
+  assert.equal(await (await person.call('GET', undefined, true, '/api/posts', 'posts')).text(), 'api');
+  const tagger = await fixture(t, (req, res) => res.end('api'), { MACHINE_API_URL: machines.url, THUMB_API_URL: thumbs.url },
+    { authorization: null, machine: true });
+  assert.equal(await (await tagger.call('POST', '{}', true, '/api/internal/tagging/complete', 'internal/tagging/complete')).text(), 'machine');
+  const agent = await fixture(t, (req, res) => res.end('api'), { MACHINE_API_URL: machines.url, THUMB_API_URL: thumbs.url });
+  assert.equal(await (await agent.call('GET', undefined, true, '/api/posts', 'posts')).text(), 'machine');
+  assert.equal(await (await agent.call('GET', undefined, true, '/api/post/7/thumbnail', 'post/7/thumbnail')).text(), 'thumb');
+  assert.deepEqual(machines.seen, ['/api/internal/tagging/complete', '/api/posts']);
+  assert.equal(person.requests.length, 1);
+});
+
+test('the machine workers not listening: said in the log, then the API serves it', { timeout: 5000 }, async t => {
+  const said = [];
+  const original = console.error;
+  console.error = (line) => said.push(String(line));
+  t.after(() => { console.error = original; });
+  const f = await fixture(t, (req, res) => res.end('api'), { MACHINE_API_URL: await closedPort() },
+    { authorization: null, machine: true });
+  const got = await f.call('POST', undefined, true, '/api/internal/tagging/complete', 'internal/tagging/complete');
+  assert.equal(got.status, 200);
+  assert.equal(await got.text(), 'api');
+  assert.ok(said.some(l => l === '[m-proxy] machine workers down: POST /api/internal/tagging/complete served by the API'), said);
+  const again = await f.call('POST', undefined, true, '/api/internal/tagging/complete', 'internal/tagging/complete');
+  assert.equal(await again.text(), 'api');
+  assert.equal(said.filter(l => l.startsWith('[m-proxy] machine workers down')).length, 2, 'every request the API serves instead is said');
 });

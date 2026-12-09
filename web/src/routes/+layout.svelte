@@ -7,7 +7,8 @@
   import '../app.css'; // app's single global CSS layer (loaded for every route)
   import DropImport from '#lib/components/DropImport.svelte';
   import Toasts from '#lib/components/Toasts.svelte';
-  import { notify } from '#lib/notifications.svelte.ts';
+  import { notify, quietAdded } from '#lib/notifications.svelte.ts';
+  import { poolIdFromQuery } from '#lib/components/PoolTitleBar.svelte';
   import { installActivityFeed } from '#lib/activityFeed.ts';
   import { BASE } from '#lib/api.ts';
   import { reorderActive, currentUser } from '#lib/stores.ts';
@@ -46,10 +47,13 @@
   // SvelteKit 3 also reports shallow routing (the lightbox's history entries) here;
   // those change no code, so they never become a full reload.
   // Back/Forward and scroll paint timings from this browser (kura: "戻る進の反応が悪い").
-  onMount(() => installPaintTiming(BUILD_INFO.version));
+  // Each screen is named by its route id ('/post/[id]'), so the timing view groups visits of one screen.
+  onMount(() => installPaintTiming(BUILD_INFO.version, () => page.route.id ?? ''));
   // Only a signed-in tab has activity to hear about (the login page would poll into 401s).
   const signedIn = $derived(Boolean(data?.user));
-  $effect(() => { if (signedIn) return installActivityFeed(BASE, m, notify); });
+  // Only the pool in view is news worth a notification; other imports are counted quietly.
+  const viewingPool = () => page.url.pathname === '/' ? poolIdFromQuery(page.url.searchParams.get('q') ?? '') : null;
+  $effect(() => { if (signedIn) return installActivityFeed(BASE, m, { show: notify, quiet: quietAdded, viewingPool }); });
   afterNavigate(({ type }) => onNavigated(type));
   beforeNavigate(({ willUnload, to, shallow, type }) => {
     onNavigating(type);
@@ -177,7 +181,7 @@
   .corner {
     position: fixed; z-index: 1000; display: flex; flex-direction: column; gap: 8px; pointer-events: none;
     right: max(16px, env(safe-area-inset-right)); bottom: max(16px, env(safe-area-inset-bottom));
-    width: min(360px, calc(100vw - 32px));
+    width: min(22.5rem, calc(100vw - 2rem));
     /* Everything in the corner stays reachable: past the screen's height it scrolls. */
     max-height: calc(100dvh - 32px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); overflow-y: auto; overscroll-behavior: contain;
   }

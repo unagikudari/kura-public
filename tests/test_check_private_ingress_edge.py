@@ -70,3 +70,10 @@ def test_text_is_read_as_nginx_reads_it():
     assert check.edge_violations(dump(escaped), LIVE)
     assert check.edge_violations(dump(TEMPLATE + "\n}"), LIVE)               # a stray brace
     assert check.edge_violations(dump(TEMPLATE.rstrip().rstrip("}")), LIVE)   # an unclosed block
+
+
+def test_only_the_mcp_location_may_reach_the_api():   # #179 (the lead 12-07)
+    assert check.MCP_LOCATION == (['/mcp/'], ['http://127.0.0.1:8001'])
+    assert check.edge_violations(dump(), LIVE) == []
+    wider = TEMPLATE.replace("location /mcp/ {", "location /api/ {")       # the same block on another path
+    assert any("location /api/" in e for e in check.edge_violations(dump(wider), LIVE))

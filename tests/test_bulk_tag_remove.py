@@ -38,11 +38,12 @@ import urllib.request
 from pathlib import Path
 
 import pytest
+from conftest import REAL_HOME  # the real home, read only (tests run in their own HOME)
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-ENV_FILE = Path.home() / "kura" / "api" / "env"
+ENV_FILE = REAL_HOME / "kura" / "api" / "env"
 TAG = "test_bulk_remove_probe"
 
 

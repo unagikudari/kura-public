@@ -14,26 +14,47 @@ from pathlib import Path
 _REPO_ROOT = Path(__file__).resolve().parent.parent  # api/build_info.py → repo
 
 
+def _committed(name: str) -> str | None:
+    """A file as HEAD has it, not as the working tree has it right now (the lead 12-06 17:11: a new worker read
+    CHANGELOG.md while a checkout was rewriting it, hit a UTF-8 sequence cut in half and died in its import —
+    the reload failed). None when there is no git (the public tree) or the read fails."""
+    try:
+        return subprocess.check_output(["git", "show", f"HEAD:{name}"], cwd=str(_REPO_ROOT), stderr=subprocess.DEVNULL,
+                                       timeout=10).decode("utf-8", errors="replace")
+    except Exception:
+        return None
+
+
+def _file(name: str) -> str | None:
+    text = _committed(name)
+    if text is not None:
+        return text
+    try:
+        return (_REPO_ROOT / name).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
 def _read_version() -> str:
-    f = _REPO_ROOT / "VERSION"
-    if f.exists():
-        return f.read_text(encoding="utf-8").strip()
-    return "0.0.0"
+    # a display value: whatever goes wrong, the worker starts (the lead 12-06)
+    try:
+        return (_file("VERSION") or "").strip() or "0.0.0"
+    except Exception:
+        return "0.0.0"
 
 
 def _last_release_date() -> str:
-    cl = _REPO_ROOT / "CHANGELOG.md"
-    if not cl.exists():
-        # The public tree ships without the CHANGELOG: its release is the commit.
-        return _git(["git", "log", "-1", "--format=%cs"])
-    # Match both legacy `## [x.y.z] - YYYY-MM-DD` and current
-    # `## x.y.z — YYYY-MM-DD` (em-dash) header formats.
-    m = re.search(
-        r"^##\s*\[?(\d+\.\d+\.\d+)\]?\s*[-—]\s*(\d{4}-\d{2}-\d{2})",
-        cl.read_text(encoding="utf-8"),
-        flags=re.MULTILINE,
-    )
-    return m.group(2) if m else "unknown"
+    try:
+        text = _file("CHANGELOG.md")
+        if text is None:
+            # The public tree ships without the CHANGELOG: its release is the commit.
+            return _git(["git", "log", "-1", "--format=%cs"])
+        # Match both legacy `## [x.y.z] - YYYY-MM-DD` and current
+        # `## x.y.z — YYYY-MM-DD` (em-dash) header formats.
+        m = re.search(r"^##\s*\[?(\d+\.\d+\.\d+)\]?\s*[-—]\s*(\d{4}-\d{2}-\d{2})", text, flags=re.MULTILINE)
+        return m.group(2) if m else "unknown"
+    except Exception:
+        return "unknown"
 
 
 def _git(cmd: list[str], fallback: str = "unknown") -> str:

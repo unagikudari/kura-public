@@ -40,7 +40,7 @@
     }catch{if(!stopped)error='現在の状況を取得できません。';}finally{busy=false;}
   }
   $effect(()=>{if(active&&!data&&!busy&&!error)void refresh();});
-  onMount(()=>{const tick=()=>{clock=performance.now();if(active&&!document.hidden)void refresh();};const t=setInterval(tick,30000);document.addEventListener('visibilitychange',tick);return()=>{stopped=true;clearInterval(t);document.removeEventListener('visibilitychange',tick);};});
+  onMount(()=>{const tick=()=>{clock=performance.now();if(active&&!document.hidden)void refresh();};const t=setInterval(tick,60000);document.addEventListener('visibilitychange',tick);return()=>{stopped=true;clearInterval(t);document.removeEventListener('visibilitychange',tick);};});
 </script>
 <section hidden={!active} class="runtime" aria-label="本番と改善処理の現在地">
   <header><h2>本番と改善処理</h2>{#if data}<small class="summary-observed">集計時刻 <time datetime={data.observed_at}>{new Date(data.observed_at).toLocaleString('ja-JP')}</time></small>{/if}</header>
@@ -95,5 +95,5 @@
 .human-support h3{font-size:1rem;margin:8px 0 4px}.human-support ul{list-style:none;margin:0;padding:0}.human-support li{display:flex;flex-wrap:wrap;gap:4px 12px;margin:4px 0;overflow-wrap:anywhere}
 .current-experiment,.current-learning{margin:4px 0;overflow-wrap:anywhere}.runtime-details>summary{min-height:32px}
 
-.runtime{padding:12px 24px;border-bottom:1px solid var(--line);flex-shrink:0}header,.line{display:flex;align-items:center;gap:8px 14px;flex-wrap:wrap}header{justify-content:space-between}h2{font-size:16px;margin:0}.line{overflow-wrap:anywhere;min-width:0;font-size:14px;margin:4px 0}.line strong{min-width:118px}.note,small{font-size:12px}p{line-height:1.5}summary,a{min-height:44px;display:inline-flex;align-items:center}a{color:var(--accent)}summary{cursor:pointer}summary::before{content:"▸";margin-right:6px}details[open]>summary::before{content:"▾"}progress{width:100px;height:12px}details p{max-width:600px}@media(max-width:700px){.runtime{padding:12px 16px}.line strong{min-width:108px}}
+.runtime{padding:12px 24px;border-bottom:1px solid var(--line);flex-shrink:0}header,.line{display:flex;align-items:center;gap:8px 14px;flex-wrap:wrap}header{justify-content:space-between}h2{font-size:16px;margin:0}.line{overflow-wrap:anywhere;min-width:0;font-size:14px;margin:4px 0}.line strong{min-width:7.375rem}.note,small{font-size:12px}p{line-height:1.5}summary,a{min-height:44px;display:inline-flex;align-items:center}a{color:var(--accent)}summary{cursor:pointer}summary::before{content:"▸";margin-right:6px}details[open]>summary::before{content:"▾"}progress{width:6.25rem;height:12px}details p{max-width:37.5rem}@media(max-width: 43.75em){.runtime{padding:12px 16px}.line strong{min-width:6.75rem}}
 </style>

@@ -45,6 +45,22 @@ def _psql(url, *sql):
     return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.strip()
 
 
+def hold_rule_statements():
+    """Migrations 0265 and 0266 as the reconciler needs them (tagger_hold_rule; tagger_candidate_state, which it writes):
+    tests that pin an older schema add them."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "m0265", Path(__file__).resolve().parents[1] / "api/alembic/versions/0265_hold_rule.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    statements = list(mod.UPGRADE[:2])
+    spec = importlib.util.spec_from_file_location(
+        "m0266", Path(__file__).resolve().parents[1] / "api/alembic/versions/0266_candidate_state.py")
+    state = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(state)
+    return statements + [t for t in state.TABLES if "replicator" not in t]   # the reconciler writes its decisions (0266)
+
+
 @pytest.fixture
 def world(pg, monkeypatch, tmp_path):
     url = load(*pg)
@@ -63,6 +79,20 @@ def world(pg, monkeypatch, tmp_path):
                     m.op = Operations(MigrationContext.configure(sync))
                     m.upgrade()
                 await connection.run_sync(upgrade)
+                # The training-label filter leaves out evaluation answers, read from the review events; the baseline
+                # (0186) predates that table, production has it. Only the columns the filter reads.
+                await connection.execute(sa.text(
+                    "CREATE TABLE IF NOT EXISTS tagger_human_review_event (id bigserial PRIMARY KEY, audit_id bigint, "
+                    "source_context jsonb)"))
+                # the learning exclusion set (0219), as production has it
+                from api.read_models.learning_exclusion import SCHEMA as EXCLUSION
+                for schema in (EXCLUSION,):
+                    for stmt in schema.read_text().split("-- statement-break"):
+                        if stmt.strip():
+                            await connection.execute(sa.text(stmt))
+                # the hold rules (0265), as production has them — the reconciler reads them
+                for stmt in hold_rule_statements():
+                    await connection.execute(sa.text(stmt))
                 assert tuple((await connection.execute(sa.text("SELECT session_user,current_user"))).one()) == ("kura","kura")
         finally:
             await engine.dispose()

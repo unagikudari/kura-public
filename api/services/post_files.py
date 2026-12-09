@@ -3,6 +3,7 @@
 Only immutable metadata and an encoded poster cross the thread boundary. Pillow
 images are closed before database work resumes. Call these helpers in a thread.
 """
+from api.services.image_formats import open_image
 from dataclasses import dataclass
 import hashlib
 import io
@@ -53,7 +54,7 @@ def _prepare(raw: bytes) -> PreparedMedia:
         return PreparedMedia('video/mp4', 0, 0, 'video')
     image = None
     try:
-        image = Image.open(io.BytesIO(raw))
+        image = open_image(io.BytesIO(raw))
         image.load()
     except Exception as exc:
         if image is not None:

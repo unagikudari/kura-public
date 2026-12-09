@@ -50,6 +50,28 @@ while read -r _local_ref local_sha _remote_ref remote_sha; do
     changed+=$'\n'
 done
 
+# ■ 起動の import (2026-12-06): api/ の python に触る push は、API が起動で読む api.main を 1 度 import する。
+# 1.515.0 で api/db/session.py が module の高さで os を使い (import os 無し)、rolling reload の新 worker が全部
+# NameError で落ちて API が約 7 分応答しなかった。test はその module を import せず、どの関門も通していなかった。
+if [ "$undecided" = 1 ] || [ -z "$changed" ] || echo "$changed" | grep -qE '^api/.*\.py$'; then
+    uv_bin=$(command -v uv || echo "$HOME/.local/bin/uv")
+    if [ ! -x "$uv_bin" ]; then
+        echo "[pre-push] BLOCK: api/ の変更の import 検査に uv が要りますが見つかりません。検査不能を合格にはしません。" >&2
+        exit 1
+    fi
+    log=$(mktemp)
+    echo "[pre-push] api/ の python を検出 — import api.main を確かめます"
+    if ! (cd "$repo" && timeout 300 "$uv_bin" run -q --no-project --with-requirements api/requirements.lock \
+            python -c "import api.main" >"$log" 2>&1); then
+        echo "" >&2
+        echo "[pre-push] BLOCK: import api.main が失敗しました — このまま入れると API の worker が起動できません:" >&2
+        tail -15 "$log" >&2
+        rm -f "$log"
+        exit 1
+    fi
+    rm -f "$log"
+fi
+
 if [ "$undecided" = 0 ] && [ -n "$changed" ] && ! echo "$changed" | grep -qE "$WATCH"; then
     exit 0
 fi

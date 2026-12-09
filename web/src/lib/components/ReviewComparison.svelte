@@ -26,5 +26,5 @@
   {:else}<p role="alert">比較結果を確認できません。一致・改善済みとは判断できません。</p>{/if}
 </article>
 <style>
-.comparison{padding:0;min-width:0}h3{font-size:15px;margin:0 0 10px}p{line-height:1.6;margin:8px 0}.note{font-size:13px;opacity:.8}.bar{display:flex;height:16px;border-radius:4px;overflow:hidden;background:var(--line)}.bar span{min-width:0}ul{list-style:none;padding:0;margin:12px 0;display:flex;flex-wrap:wrap;gap:6px 18px}li{display:flex;align-items:center;gap:8px;font-size:13px}li span{width:10px;height:10px;flex-shrink:0}li strong{margin-left:3px}a{color:var(--accent);display:inline-flex;padding:8px 0;min-height:44px;align-items:center}summary{cursor:pointer;min-height:44px;padding:12px 0;font-size:13px}
+.comparison{padding:0;min-width:0}h3{font-size:15px;margin:0 0 10px}p{line-height:1.6;margin:8px 0}.note{font-size:13px;opacity:.8}.bar{display:flex;height:16px;border-radius:4px;overflow:hidden;background:var(--line)}.bar span{min-width:0}ul{list-style:none;padding:0;margin:12px 0;display:flex;flex-wrap:wrap;gap:6px 18px}li{display:flex;align-items:center;gap:8px;font-size:13px}li span{width:.625rem;height:10px;flex-shrink:0}li strong{margin-left:3px}a{color:var(--accent);display:inline-flex;padding:8px 0;min-height:44px;align-items:center}summary{cursor:pointer;min-height:44px;padding:12px 0;font-size:13px}
 </style>

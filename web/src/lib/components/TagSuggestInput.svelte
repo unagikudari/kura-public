@@ -252,7 +252,7 @@
   /* ── bulk-grid (旧 BulkTagBar .g .search-wrap/.tag-input/.sugs/.sug) ── */
   .tsi-bulk-grid { position: relative; flex-shrink: 0; }
   .tsi-bulk-grid .tsi-input {
-    width: 180px;
+    width: 11.25rem;
     padding: 0 var(--control-padding-x);
     background: var(--surface-raised);
     border: 1px solid var(--line);
@@ -263,7 +263,7 @@
     position: absolute; top: 100%; left: 0;
     max-height: 200px; overflow-y: auto;
     display: flex; flex-direction: column;
-    min-width: 180px;
+    min-width: 11.25rem;
     background: var(--surface-raised);
     border: 1px solid var(--line);
     border-top: none;
@@ -278,15 +278,15 @@
   .tsi-bulk-grid .tsi-usage { color: var(--muted); font-size: var(--control-count-font); margin-left: 6px; }
 
   /* ── bulk-manga (旧 BulkTagBar .m 系) ── */
-  .tsi-bulk-manga { position: relative; flex-shrink: 0; min-width: 160px; }
+  .tsi-bulk-manga { position: relative; flex-shrink: 0; min-width: 10rem; }
   .tsi-bulk-manga .tsi-input {
-    width: 180px; background: var(--surface); border: 1px solid var(--line); color: var(--text);
+    width: 11.25rem; background: var(--surface); border: 1px solid var(--line); color: var(--text);
     padding: 0 var(--control-padding-x); border-radius: var(--control-radius); font-size: 0.78rem; box-sizing: border-box; min-height: var(--control-height); }
   .tsi-bulk-manga .tsi-sugs {
     position: absolute; top: 100%; left: 0;
     max-height: 200px; overflow-y: auto;
     display: flex; flex-direction: column;
-    width: 220px; margin-top: 2px;
+    width: 13.75rem; margin-top: 2px;
     background: #1e1e22; border: 1px solid #3a3a44; border-radius: var(--control-radius);
     z-index: 30;
   }
@@ -354,7 +354,7 @@
     width: 8rem;
     min-width: 5rem; min-height: var(--control-height); box-sizing: border-box; }
   .tsi-lightbox .tsi-input:focus { outline: 1px solid #4a9eff; border-color: #4a9eff; }
-  @media (max-width: 600px) {
+  @media (max-width: 37.5em) {
     .tsi-lightbox .tsi-input { width: 6rem; min-height: var(--control-height); box-sizing: border-box; padding: 0 var(--control-padding-x); border-radius: var(--control-radius); }
   }
   .tsi-lightbox .tsi-sugs {
@@ -414,7 +414,7 @@
     color: var(--text);
     border-radius: var(--control-radius);
     font-size: 0.85rem;
-    width: 220px; min-height: var(--control-height); box-sizing: border-box; }
+    width: 13.75rem; min-height: var(--control-height); box-sizing: border-box; }
   .tsi-merge .tsi-sugs {
     position: absolute;
     top: 100%;
@@ -446,7 +446,7 @@
   .tsi-header .tsi-sugs { margin-top: 6px; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--surface-raised); }
   .tsi-header .tsi-sug { min-height: var(--control-height); padding: 0 var(--control-padding-x); box-sizing: border-box; border-radius: var(--control-radius); font-size: var(--control-font); }
   .tsi-name { min-width: 0; overflow-wrap: anywhere; }
-  @media (max-width: 600px), (pointer: coarse) {
+  @media (max-width: 37.5em), (pointer: coarse) {
     .tsi .tsi-input { font-size: 16px; min-height: var(--control-height); box-sizing: border-box; padding: 0 var(--control-padding-x); border-radius: var(--control-radius); }
     .tsi-sug { min-height: var(--control-height); box-sizing: border-box; padding: 0 var(--control-padding-x); border-radius: var(--control-radius); font-size: var(--control-font); }
   }

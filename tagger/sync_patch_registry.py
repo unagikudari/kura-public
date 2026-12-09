@@ -99,7 +99,7 @@ async def _main() -> int:
     sys.path.insert(0, str(REPO_ROOT))
     from sqlalchemy.ext.asyncio import create_async_engine
     from api.config import DATABASE_URL
-    engine = create_async_engine(DATABASE_URL)
+    engine = create_async_engine(DATABASE_URL, connect_args={"server_settings": {"application_name": __import__("os").environ.get("PGAPPNAME") or "kura:sync_patch_registry"}})
     try:
         async with engine.begin() as conn:
             n = await sync_registry(conn)

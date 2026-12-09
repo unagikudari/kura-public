@@ -131,3 +131,21 @@ def test_migration_backfills_existing_membership_without_touching_evidence(datab
             assert (await db.execute(text('SELECT version FROM collector_next.schema_version'))).scalar_one()==5
             assert (await db.execute(text("SELECT count(*) FROM pg_publication_tables WHERE schemaname='collector_next'"))).scalar_one()==0
     run(database,check)
+
+
+def test_an_edit_lock_on_an_asset_does_not_block_a_cover_pointing_at_it(database,tmp_path):
+    """#323: the asset lock of an edit or rebuild must not block another transaction's foreign-key check on that
+    asset (a tag's cover). With FOR UPDATE it did — the second session waited, and two crossed edits deadlocked."""
+    red,_=image(tmp_path);blue,_=image(tmp_path,'blue')
+    async def scenario(sessions):
+        async with sessions.begin() as db:
+            a=(await service.register(db,1,uuid4(),red,'a.png',None))['asset_id']
+            b=(await service.register(db,1,uuid4(),blue,'b.png',None))['asset_id']
+            await label_service.apply(db,1,uuid4(),[(b,0)],['shared'],[])
+        async with sessions.begin() as holder:
+            await holder.execute(text(label_service.REBUILD_ASSET_LOCK),{'o':1,'a':a})
+            async with sessions.begin() as other:
+                await other.execute(text("SET LOCAL lock_timeout = '2s'"))
+                await other.execute(text("UPDATE collector_next.tag_usage SET representative_asset_id=:a "
+                                         "WHERE owner_id=1"),{'a':a})    # the FK check on a: must not wait
+    run(database,scenario)

@@ -59,7 +59,7 @@ class TaggerReleaseMeta(BaseModel):
 
 
 @router.get("/situation")
-async def get_situation(db: AsyncSession = Depends(get_db)) -> dict:
+async def get_situation(response: Response, db: AsyncSession = Depends(get_db)) -> dict:
     """What the tagger is doing right now — the dashboard's facts, as JSON.
 
     The HTML dashboard already derived all of this and none of it was reachable
@@ -77,12 +77,17 @@ async def get_situation(db: AsyncSession = Depends(get_db)) -> dict:
 
     Read-only. No key required to read these operational observations.
     """
+    from api.server_timing import Stages, sql_counter
     from api.services import tagger_situation
 
+    stage = Stages(sql=sql_counter(db))     # #278: which part of the situation takes the time
     active = (await db.execute(
         select(TaggerReleaseActive.release_id).where(TaggerReleaseActive.id == 1)
     )).scalar_one_or_none()
-    return await tagger_situation.situation(db, int(active or 0))
+    stage("release")
+    out = await tagger_situation.situation(db, int(active or 0), stage)
+    response.headers["Server-Timing"] = stage.header()
+    return out
 
 
 @router.get("/release/active", response_model=TaggerReleaseMeta)
@@ -132,6 +137,22 @@ async def _release_character_component(db, release_id):
 async def get_release_data(release_id: int, part: str = "model", db: AsyncSession = Depends(get_db)):
     if part not in ("model", "tags"):
         raise HTTPException(status_code=400, detail="part must be 'model' or 'tags'")
+    if part == "model":
+        # Artifact-store first (sha-verified by the store itself), DB bytea as
+        # the never-cut fallback: a missing or drifted store blob must not
+        # break release serving. tags (small CSV) stays DB-served.
+        sha = (await db.execute(
+            select(TaggerRelease.model_sha256).where(TaggerRelease.id == release_id)
+        )).scalar_one_or_none()
+        if sha is None:
+            raise HTTPException(status_code=404, detail="release not found")
+        try:
+            from api.tagger_core.artifact_store import ArtifactStoreError, default_store
+            return FileResponse(default_store().get(sha),
+                                media_type="application/octet-stream",
+                                filename="wd14-fixed.pt")
+        except (ArtifactStoreError, ValueError):
+            pass
     col = TaggerRelease.model_data if part == "model" else TaggerRelease.selected_tags_csv
     data = (await db.execute(
         select(col).where(TaggerRelease.id == release_id)
@@ -623,7 +644,10 @@ async def submit_registration_request(
                 or source.get("snapshot_sha256") != qualification.get("snapshot_sha256")
                 or source.get("measurement_sha256") != qualification.get("measurement_sha256")
                 or source.get("measurement_sha256") != review.get("measurement_sha256")
-                or qualification.get("state") != "awaiting_production_precision"):
+                or not (qualification.get("state") == "awaiting_production_precision"
+                        # a precision-only failure is decided against the current tagger on primary (1.360.62/.66)
+                        or ((qualification.get("parity") or {}).get("passed") is True
+                            and (qualification.get("quality_floor") or {}).get("reasons") == ["precision"]))):
             raise KuraError(422, "production_review_binding_invalid",
                             fix="Submit the review request bound to this fenced measurement.")
         if "frame" in review:
@@ -655,8 +679,17 @@ async def submit_registration_request(
         if not artifact_ready:
             raise KuraError(409, "production_review_artifact_unavailable",
                             fix="Upload the verified candidate bundle before retrying.")
+        from api.tagger_core.config import load_config
+        from api.tagger_core.production_estimate import below_floor, estimate_for
+
+        tag_id = (await db.execute(sa.text("SELECT tag_id FROM tag_name WHERE name = :tag AND ord = 0"),
+                                   {"tag": body.tag})).scalar_one_or_none()
+        withheld = tag_id is not None and below_floor(
+            await estimate_for(db, tag_id, body.metrics), await load_config(db))
         try:
-            await register_candidate_set(db, request)
+            # A candidate whose estimate is below the floor is rejected at review; its set never reaches the owner.
+            if not withheld:
+                await register_candidate_set(db, request)
         except ReviewQueueRefused as exc:
             raise KuraError(409, "production_review_request_refused",
                             context={"reason": str(exc)},

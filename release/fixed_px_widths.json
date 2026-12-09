@@ -1,0 +1,4 @@
+{
+ "_doc": "Fixed px widths per web source file as of 12-06 (#289, docs/notes/layout-width.md): a debt may only shrink. scripts/devtools/fixed_px_widths.py --tighten lowers them.",
+ "debts": {}
+}

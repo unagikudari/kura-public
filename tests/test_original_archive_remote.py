@@ -195,9 +195,12 @@ def test_the_read_back_never_uses_the_cache(nodes, tmp_path, monkeypatch):
     from api import config
     from api.services import originals
     n = nodes
-    monkeypatch.setattr(config, "ARCHIVE_OBJECTS_URL", "http://127.0.0.1:9")    # nothing listens
-    monkeypatch.setattr(config, "ARCHIVE_ID", ARCHIVE_ID)
-    monkeypatch.setattr(config, "ORIGINAL_CACHE_DIR", tmp_path / "cache")
+    # both: a test file that reloads api.config earlier on the same worker leaves originals holding the old module, and
+    # the patch would miss it (the cache path fell back to /data/original-cache, red only in the parallel suite — #325)
+    for c in {id(config): config, id(originals.config): originals.config}.values():
+        monkeypatch.setattr(c, "ARCHIVE_OBJECTS_URL", "http://127.0.0.1:9")    # nothing listens
+        monkeypatch.setattr(c, "ARCHIVE_ID", ARCHIVE_ID)
+        monkeypatch.setattr(c, "ORIGINAL_CACHE_DIR", tmp_path / "cache")
     digest = hashlib.sha256(n.data).hexdigest()
     loc = originals.Location("cas", Path(""), sha=digest)
     ident = originals.Identity(digest, None, len(n.data))

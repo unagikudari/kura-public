@@ -1,4 +1,5 @@
 """Publish complete posters without exposing partially rendered files."""
+from api.services.image_formats import open_image
 from collections.abc import Callable
 import os
 from pathlib import Path
@@ -25,7 +26,7 @@ def publish_poster(dest: Path, render: Callable[[Path], None]) -> bool:
         render(candidate)
         if not candidate.is_file():
             return False
-        with Image.open(candidate) as image:
+        with open_image(candidate) as image:
             image.load()
         with candidate.open("rb") as image:
             os.fsync(image.fileno())

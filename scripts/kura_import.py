@@ -635,9 +635,9 @@ class Api:
         handlers = [_NoRedirect(), _KuraKeyHandler()]
         if ca_file:
             handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=ca_file)))
-        # One installed opener carries all three; `context=` is never passed to urlopen, which
-        # would make urlopen build a fresh opener without them.
-        urllib.request.install_opener(urllib.request.build_opener(*handlers))
+        # One opener carries all three, kept on this object: installing it process-wide left its no-redirect handler
+        # behind for every other urlopen in the process (12-06: it broke display_bytes' redirect in the test suite).
+        self._opener = urllib.request.build_opener(*handlers)
         self.authorization: str | None = None
         self.signed_in = False
 
@@ -649,7 +649,7 @@ class Api:
         req = urllib.request.Request(self.url + path, data=body, method=method, headers=h)
         try:
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as r:
+                with self._opener.open(req, timeout=timeout) as r:
                     return r.status, _json(r.read())
             except urllib.error.HTTPError as e:
                 if 300 <= e.code < 400:
@@ -691,7 +691,7 @@ class Api:
         req = urllib.request.Request(self.url + "/api/auth/logout", data=b"", method="POST",
                                      headers={"accept": "application/json", "authorization": authorization})
         try:
-            with urllib.request.urlopen(req, timeout=60) as r:
+            with self._opener.open(req, timeout=60) as r:
                 return r.status == 200
         except urllib.error.HTTPError as e:
             return e.code == 401

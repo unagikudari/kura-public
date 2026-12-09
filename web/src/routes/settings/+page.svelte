@@ -24,7 +24,7 @@
   <main>
     <a class="back" href="/?q=">{sm.back}</a>
     <h1>{sm.heading}</h1>
-    <p><a href="/settings/backup">{sm.backupLink}</a> · <a href="/settings/operator">{sm.operatorLink}</a></p>
+    <p><a href="/settings/backup">{sm.backupLink}</a> · <a href="/settings/operator">{sm.operatorLink}</a> · <a href="/settings/censored-twins">{sm.censorTwinsLink}</a></p>
     <p class="intro">{sm.intro}</p>
     <section aria-labelledby="identity-settings-title">
       <h2 id="identity-settings-title">{m.pages.identity.heading}</h2>
@@ -59,7 +59,7 @@
 
 <style>
   .settings-page { height: 100dvh; overflow-y: auto; background: var(--background); }
-  main { max-width: 640px; margin: 0 auto; padding: 6px max(8px, env(safe-area-inset-left)) max(8px, env(safe-area-inset-bottom)); }
+  main { max-width: 40rem; margin: 0 auto; padding: 6px max(8px, env(safe-area-inset-left)) max(8px, env(safe-area-inset-bottom)); }
   .back { color: var(--muted); text-decoration: none; font-size: 13px; }
   h1 { margin: 6px 0 4px; font-size: 20px; font-weight: 600; letter-spacing: -.025em; }
   .intro, .hint { color: var(--muted); font-size: 13px; line-height: 1.4;  margin: 4px 0; }
@@ -68,8 +68,8 @@
   fieldset { padding: 0; margin: 0 0 6px; border: 0; }
   legend { margin-bottom: 2px; font-size: 12px; color: var(--accent); }
   label { display: flex; align-items: center; justify-content: space-between; gap: var(--control-gap); min-height: var(--control-height); font-size: 13px; cursor: pointer; }
-  input { width: 20px; height: 20px; accent-color: var(--accent); }
+  input { width: 1.25rem; height: 20px; accent-color: var(--accent); }
   select { min-height: var(--control-height); padding: 0 var(--control-padding-x); font-size: 16px; color: var(--text); background: var(--input); border: 1px solid var(--line); border-radius: var(--control-radius);  box-sizing: border-box; }
   .reset { min-height: var(--control-height); padding: 0 var(--control-padding-x); margin-top: 8px; border: 1px solid var(--line); border-radius: var(--control-radius); background: transparent; color: var(--text); cursor: pointer;  box-sizing: border-box; }
-  @media (max-width: 420px) { main { padding-top: 18px;  padding: 6px max(8px, env(safe-area-inset-left)) max(8px, env(safe-area-inset-bottom)); } section { padding: 6px;  margin-top: 6px; } .limit { flex-wrap: wrap; gap: var(--control-gap); } }
+  @media (max-width: 26.25em) { main { padding-top: 18px;  padding: 6px max(8px, env(safe-area-inset-left)) max(8px, env(safe-area-inset-bottom)); } section { padding: 6px;  margin-top: 6px; } .limit { flex-wrap: wrap; gap: var(--control-gap); } }
 </style>

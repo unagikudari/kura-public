@@ -144,6 +144,8 @@ async def complete(
                     worker_id=payload.worker_id, execution_receipt_sha256=payload.execution_receipt_sha256,
                     **({"executed_content_heads": payload.executed_content_heads}
                        if payload.executed_content_heads else {}),
+                    **({"age_scores": payload.age_scores} if payload.age_scores else {}),
+                    **({"character_scores": payload.character_scores} if payload.character_scores else {}),
                     commit=False,
                 ),
                 function, route="complete", started=started,

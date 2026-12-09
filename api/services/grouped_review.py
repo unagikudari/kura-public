@@ -103,7 +103,8 @@ async def contexts(db, linked, ref, pid, *, lock=False):
         review.refuse("grouped_review_media_mismatch")
     found = {}
     for tag, queue in sorted(active.items()):
-        if pid not in await review.reviewable_post_ids(db, queue):
+        # the linked example's tags are the owner's curated confusions: asked together, not held to plausibility
+        if pid not in await review.reviewable_post_ids(db, queue, plausibility_filter=False):
             review.refuse("grouped_review_post_unavailable")
         found[tag] = await review.context(db, queue, pid, lock=lock)
     token = review.digest({"key":key,"policy":group,"ref":ref,"post":pid,
@@ -125,7 +126,9 @@ async def describe(db, linked, ref, pid):
             "context_sha256":token,
             "options":[{"tag":tag,"definition":(definitions[tag] or "")[:180],
                         "target":tag in active,
-                        "answered":tag in found and found[tag]["previous_judgment"] is not None}
+                        "answered":tag in found and found[tag]["previous_judgment"] is not None,
+                        # the earlier answer, so the screen can show it and the owner can correct it
+                        "previous":(found[tag]["previous_judgment"] or {}).get("decision") if tag in found else None}
                        for tag in group["tags"]]}
 
 
@@ -167,10 +170,16 @@ async def submit(db, linked, ref, pid, body, user):
         review.refuse("grouped_review_context_stale")
     written=0
     for tag, q in sorted(targets.items()):
-        if found[tag]["previous_judgment"] is not None:
-            continue
+        earlier = (found[tag]["previous_judgment"] or {}).get("decision")
+        if earlier is not None and body["answer"] == "uncertain":
+            continue          # "わからない" never replaces a decision already made
         decision = ("uncertain" if body["answer"] == "uncertain"
                     else "present" if tag in selected else "absent")
+        # owner 2026-11-28 (「間違えて anilingus を外したものを指定し直したいができない」): an answered tag is
+        # corrected by a new event that supersedes it (previous_event_id), as on the ordinary review path;
+        # the same answer again writes nothing
+        if earlier == decision:
+            continue
         # Earlier writes from this transaction can change the post revision.
         # All initial contexts were checked under locks before writing.
         current=await review.context(db,q,pid)

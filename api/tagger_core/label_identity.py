@@ -49,11 +49,48 @@ def registration_label_identity(tag, registration, *, root=None):
         return None
 
 
+_EVALUATION_AUDITS = {"at": 0.0, "ids": None}
+EVALUATION_AUDITS_TTL_S = 60.0
+
+
+async def evaluation_audit_ids(db, *, now=None):
+    """The audit ids of evaluation answers, read once a minute per process (a reconcile tick reads hundreds of tags)."""
+    import time
+    from sqlalchemy import text
+    from api.tagger_core.post_exclusion import EVALUATION_AUDITS
+
+    now = time.monotonic() if now is None else now
+    if _EVALUATION_AUDITS["ids"] is None or now - _EVALUATION_AUDITS["at"] > EVALUATION_AUDITS_TTL_S:
+        _EVALUATION_AUDITS["ids"] = [int(r[0]) for r in (await db.execute(text(EVALUATION_AUDITS))).all()]
+        _EVALUATION_AUDITS["at"] = now
+    return _EVALUATION_AUDITS["ids"]
+
+
+async def read_label_rows_many(db, tags):
+    """read_label_rows for many tags in one statement: {tag: rows}. The reconciler read every candidate tag's labels one
+    statement at a time on each pass — 53,441 calls in a day, the database's largest total (#431, 12-06)."""
+    from sqlalchemy import text
+    from api.tagger_core.post_exclusion import training_label_in
+
+    tags = sorted(set(tags))
+    if not tags:
+        return {}
+    audits = await evaluation_audit_ids(db)
+    result = await db.execute(text(
+        "SELECT tag, post_id, verdict, derived_from FROM tagger_gt_label g WHERE tag = ANY(:tags) AND "
+        + training_label_in("g")), {"tags": tags, "evaluation_audits": audits})
+    out = {tag: [] for tag in tags}
+    for tag, post_id, verdict, derived_from in result.all():
+        out[tag].append((post_id, verdict, derived_from))
+    return out
+
+
 async def read_label_rows(db, tag):
     from sqlalchemy import text
-    from api.tagger_core.post_exclusion import training_label
+    from api.tagger_core.post_exclusion import training_label_in
 
+    audits = await evaluation_audit_ids(db)
     result = await db.execute(text(
-        "SELECT post_id, verdict, derived_from FROM tagger_gt_label g WHERE tag = :tag AND " + training_label("g")
-    ), {"tag": tag})
+        "SELECT post_id, verdict, derived_from FROM tagger_gt_label g WHERE tag = :tag AND " + training_label_in("g")
+    ), {"tag": tag, "evaluation_audits": audits})
     return [tuple(row) for row in result.all()]

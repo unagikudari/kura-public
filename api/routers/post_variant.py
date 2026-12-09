@@ -15,6 +15,7 @@ Concurrency: PATCH (review-state) requires the current regionVersion (409 on
 mismatch). One current variant per (post_id, kind) — POST upserts/replaces.
 """
 
+from api.services.image_formats import open_image
 import hashlib
 import json
 from datetime import datetime, timezone
@@ -52,7 +53,7 @@ async def _get_post(db: AsyncSession, post_id: int) -> Post:
 def _encode_webp(raw: bytes) -> tuple[bytes, bytes, int, int]:
     """raw image bytes -> (webp_full, webp_thumb, width, height). Full is capped
     to _MAX_EDGE long-edge (matches post.data); both are WebP."""
-    im = Image.open(BytesIO(raw))
+    im = open_image(BytesIO(raw))
     if im.mode not in ("RGB", "RGBA"):
         im = im.convert("RGB")
     if im.mode == "RGBA":

@@ -91,7 +91,7 @@
      常に最前面で問題ない。 */
   .tt {
     position: fixed; z-index: 2000;
-    max-width: 320px;
+    max-width: 20rem;
     background: rgba(10, 10, 14, 0.92);
     border: 1px solid rgba(255, 255, 255, 0.18);
     border-radius: 5px;

@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, func, select, text, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -87,7 +87,7 @@ async def search_tags(
     query: str = Query(""),
     category: str = Query(""),
     offset: int = Query(0),
-    limit: int = Query(10, le=1000),
+    limit: int = Query(10, le=200),          # one page ≤100KB (#172/#255: 1000 rows were 374KB, 1.1 s)
     sort: str = Query("usage"),
     thumbnails: bool = True,
     cleanup: Literal["all", "unused", "no_alias"] = "all",
@@ -101,6 +101,9 @@ async def search_tags(
         return []
 
     stmt = select(Tag).options(selectinload(Tag.names), selectinload(Tag.category))
+    # a merged source kept as a retired identity has no name (it stays only for the tagger history that names it):
+    # it is never listed, searched or offered (the lead 12-06)
+    stmt = stmt.where(Tag.names.any())
     if not is_browse:
         stmt = stmt.options(load_only(Tag.tag_id, Tag.category_id, Tag.post_count))
     if not localize:
@@ -144,7 +147,7 @@ async def search_tags(
     else:
         stmt = stmt.order_by(Tag.post_count.desc(), Tag.tag_id.desc())
 
-    stmt = stmt.offset(offset).limit(min(limit, 1000))
+    stmt = stmt.offset(offset).limit(limit)
     tags = (await db.execute(stmt)).scalars().unique().all()
 
     if not is_browse:
@@ -196,8 +199,8 @@ async def get_tag(
         .options(
             selectinload(Tag.names),
             selectinload(Tag.category),
-            selectinload(Tag.suggestions).selectinload(Tag.names),
             selectinload(Tag.implications).selectinload(Tag.names),
+            selectinload(Tag.implications).selectinload(Tag.category),
         )
     )
     tag = (await db.execute(stmt)).scalar_one_or_none()
@@ -205,10 +208,9 @@ async def get_tag(
         raise HTTPException(status_code=404, detail="Tag not found")
 
     data = _serialize_tag(tag, localize)
-    data["suggestions"] = [
-        {"names": [n.name for n in s.names], "category": s.category.name if s.category else "default", "usages": s.post_count or 0}
-        for s in tag.suggestions
-    ]
+    # szurubooru's tag suggestions are gone (the ORM relation left in 1.454.0, tag_suggestion in 0230);
+    # the key stays, empty, for the clients that read it. Loading the relation made every tag page 500 (12-05).
+    data["suggestions"] = []
     data["implications"] = [
         {"names": [n.name for n in i.names], "category": i.category.name if i.category else "default", "usages": i.post_count or 0}
         for i in tag.implications
@@ -245,7 +247,7 @@ async def patch_tag_by_id(
     tag = (await db.execute(select(Tag).where(Tag.tag_id == tag_id))).scalars().unique().one_or_none()
     if tag is None:
         raise HTTPException(status_code=404, detail={"code": "tag_not_found", "fix": "タグ一覧を再読み込みしてください。"})
-    return await _patch_tag(tag, payload, db, localize)
+    return await _patch_tag(tag, payload, db, localize, auth_user)
 
 
 @router.patch("/tag/{tag_name}")
@@ -257,10 +259,11 @@ async def patch_tag(
     localize: bool = False,
 ) -> dict:
     tag = await _find_tag(db, tag_name)
-    return await _patch_tag(tag, payload, db, localize)
+    return await _patch_tag(tag, payload, db, localize, auth_user)
 
 
-async def _patch_tag(tag: Tag, payload: TagPatchRequest, db: AsyncSession, localize: bool = False) -> dict:
+async def _patch_tag(tag: Tag, payload: TagPatchRequest, db: AsyncSession, localize: bool = False,
+                     auth_user=None) -> dict:
     locked = (await db.execute(select(Tag.tag_id).where(Tag.tag_id == tag.tag_id).with_for_update())).scalar_one_or_none()
     if locked is None:
         raise HTTPException(status_code=409, detail={"code": "tag_changed", "fix": "タグが削除または統合されました。タグ一覧を再読み込みしてください。"})
@@ -316,6 +319,14 @@ async def _patch_tag(tag: Tag, payload: TagPatchRequest, db: AsyncSession, local
         tag.category_id = cat.id
 
     if payload.description is not None:
+        if (payload.description or None) != tag.description:
+            # 0280: every description carries who wrote it — a person's edit here (verification 'human')
+            await db.execute(text(
+                "INSERT INTO tag_description_event (tag_id, kind, description, writer, verification, actor_user_id) "
+                "VALUES (:tid, 'written', :d, :w, 'human', :u)"),
+                {"tid": tag.tag_id, "d": payload.description or "",
+                 "w": getattr(auth_user, "name", None) or "unknown user",
+                 "u": getattr(auth_user, "user_id", None)})
         tag.description = payload.description or None
 
     tag.version = tag.version + 1
@@ -326,6 +337,25 @@ async def _patch_tag(tag: Tag, payload: TagPatchRequest, db: AsyncSession, local
     await db.commit()
     await db.refresh(tag, ["names", "category"])
     return _serialize_tag(tag, localize)
+
+
+class DescriptionReport(BaseModel):
+    why: str = Field(default="", max_length=500)
+
+
+@router.post("/tag/{tag_name}/description-report")
+async def report_description(tag_name: str, body: DescriptionReport, db: AsyncSession = Depends(get_db),
+                             auth_user: User = Depends(get_current_user)) -> dict:
+    """「説明が違う」(owner 12-06): the current description leaves the review (tagger_review_need.described) until it is
+    written again; the report stays in tag_description_event with who sent it."""
+    tag = await _find_tag(db, tag_name)
+    await db.execute(text(
+        "INSERT INTO tag_description_event (tag_id, kind, writer, checks, actor_user_id) "
+        "VALUES (:tid, 'reported_wrong', :w, jsonb_build_object('why', CAST(:why AS text)), :u)"),
+        {"tid": tag.tag_id, "w": getattr(auth_user, "name", None) or "unknown user", "why": body.why,
+         "u": getattr(auth_user, "user_id", None)})
+    await db.commit()
+    return {"tag": tag_name, "reported": True}
 
 
 # ── DELETE /api/tag/{tag_name} ────────────────────────────────────────────────
@@ -404,6 +434,20 @@ _MERGE_CONFLICTS = text("""
 """)
 
 
+async def _retire_source_absent_pins(db: AsyncSession, sid: int, source_name: str, actor) -> int:
+    """Clear the source's absent pins, each with a pin_clear:<source> audit row; the number cleared."""
+    gone = (await db.execute(text("""
+        DELETE FROM post_tag_pin WHERE tag_id = :sid AND state = 'absent' RETURNING post_id"""),
+        {"sid": sid})).scalars().all()
+    for post_id in gone:
+        await db.execute(text(
+            "INSERT INTO post_tag_audit (post_id, actor_type, actor_id, source, added_tags, removed_tags) "
+            "VALUES (:pid, 'human', :actor, :src, '{}', '{}')"),
+            {"pid": post_id, "actor": getattr(actor, "name", None) or str(actor.user_id),
+             "src": f"pin_clear:{source_name}"})
+    return len(gone)
+
+
 async def _refuse_contradicting_merge(db: AsyncSession, sid: int, tid: int) -> None:
     """409 when merging source into target would contradict a person's pin: the two tags carry
     opposite pins on one post, or the merged tag would be on a post whose surviving pin (the
@@ -460,6 +504,11 @@ async def merge_tags(
                               .order_by(Tag.tag_id).with_for_update())).scalars().all()
     if len(locked) != 2:
         raise HTTPException(status_code=409, detail={"code": "tag_changed", "fix": "タグが削除または統合されました。タグ一覧を再読み込みしてください。"})
+    # the lead 12-06 (peeinf → peeing, foot_licking → licking_foot): a person's "absent" on the source said the source
+    # name did not belong — a typo or a duplicate name removed — and says nothing about the target. It is not moved to
+    # the target (that would invent a "not <target>" nobody made): it is retired like a pin a person clears
+    # (pin_clear:<source> in the audit, by the actor of the merge) and counted in the reply.
+    retired_absent = await _retire_source_absent_pins(db, source.tag_id, source_name, auth_user)
     await _refuse_contradicting_merge(db, source.tag_id, target.tag_id)
     await db.refresh(source, ["localizations", "names", "category"])
     await db.refresh(target, ["localizations", "names", "category", "version"])
@@ -491,7 +540,10 @@ async def merge_tags(
             UNION ALL SELECT 'tag exclusion' WHERE EXISTS (
                 SELECT 1 FROM tagger_tag_exclusion WHERE tag_a_id = :sid OR tag_b_id = :sid)
             UNION ALL SELECT 'candidate disposition' WHERE EXISTS (
-                SELECT 1 FROM tagger_candidate_disposition WHERE tag_id = :sid)
+                -- the current decision only: a dismissed candidate is settled (its history stays with the retired
+                -- identity below, append-only)
+                SELECT 1 FROM tagger_candidate_disposition_current
+                WHERE tag_id = :sid AND disposition <> 'dismiss')
             UNION ALL SELECT 'quarantine' WHERE EXISTS (SELECT 1 FROM tag_quarantine WHERE tag_id = :sid)
             UNION ALL SELECT 'registration ' || status FROM tagger_registration_request
                        WHERE tag_id = :sid AND status <> 'rejected' GROUP BY status
@@ -531,6 +583,16 @@ async def merge_tags(
     # triggers accept only kura_reconciler, and kura is never a member of that role, so no role switch here.
     await db.execute(text("SELECT tagger_governed_merge_tag(:sid, :tid)"), ids)
 
+    # tag groups (0273): the target takes the source's groups; the source's rows go, each with why (tag_group_event)
+    await db.execute(text("""
+        INSERT INTO tag_group_member (group_name, tag_id, added_by, via, why, recorded_by_user_id)
+        SELECT group_name, :tid, 'tag_merge', 'tag_merge', 'merged from ' || :source, :actor FROM tag_group_member
+        WHERE tag_id = :sid ON CONFLICT DO NOTHING
+    """), {**ids, "source": canonical[source.tag_id], "actor": auth_user.user_id})
+    await db.execute(text("SELECT set_config('kura.tag_group_why', 'merged into ' || :target, true), "
+                          "set_config('kura.tag_group_via', 'tag_merge', true)"), {"target": canonical[target.tag_id]})
+    await db.execute(text("DELETE FROM tag_group_member WHERE tag_id = :sid"), ids)
+
     await db.execute(text("""
         UPDATE tag_link SET tag_id = :tid
         WHERE tag_id = :sid AND url NOT IN (SELECT url FROM tag_link WHERE tag_id = :tid)
@@ -551,6 +613,16 @@ async def merge_tags(
               AND c2.actor_id = post_tag_actor_claim.actor_id AND c2.tag_id = :tid)
     """), ids)
     await db.execute(text("DELETE FROM post_tag_actor_claim WHERE tag_id = :sid"), ids)
+    # #238: the source's character candidates go to the target (a retired source is not deleted, so its FK would not
+    # cascade); never onto a post where a person pinned the target absent, never over the target's own candidate
+    await db.execute(text("""
+        UPDATE character_candidate c SET tag_id = :tid
+        WHERE c.tag_id = :sid
+          AND NOT EXISTS (SELECT 1 FROM character_candidate c2 WHERE c2.post_id = c.post_id AND c2.tag_id = :tid)
+          AND NOT EXISTS (SELECT 1 FROM post_tag_pin p WHERE p.post_id = c.post_id AND p.tag_id = :tid
+                                                         AND p.state = 'absent')
+    """), ids)
+    await db.execute(text("DELETE FROM character_candidate WHERE tag_id = :sid"), ids)
 
     await db.execute(text("""
         UPDATE post_tag SET tag_id = :tid
@@ -588,7 +660,8 @@ async def merge_tags(
     retired = (await db.execute(text("""
         SELECT EXISTS (SELECT 1 FROM tagger_lifecycle_event WHERE tag_id = :sid)
             OR EXISTS (SELECT 1 FROM tagger_candidate_event WHERE tag_id = :sid)
-            OR EXISTS (SELECT 1 FROM tagger_registration_request WHERE tag_id = :sid)"""), ids)).scalar()
+            OR EXISTS (SELECT 1 FROM tagger_registration_request WHERE tag_id = :sid)
+            OR EXISTS (SELECT 1 FROM tagger_candidate_disposition WHERE tag_id = :sid)"""), ids)).scalar()
     if retired:
         await db.execute(text("UPDATE tag SET post_count = 0 WHERE id = :sid"), ids)
     else:
@@ -607,7 +680,7 @@ async def merge_tags(
             "posts": [{"post": p} for p in left], "count": len(left)})
     await db.commit()
     await db.refresh(target, ["names", "category"])
-    return _serialize_tag(target, localize)
+    return {**_serialize_tag(target, localize), "absentPinsRetired": retired_absent}
 
 
 # ── Tag external links (artist accounts on external platforms) ──────────────────

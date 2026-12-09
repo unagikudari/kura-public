@@ -1,0 +1,2186 @@
+{
+ "schema": "commands/1",
+ "owner_lane": "primary-cc-kura-ops",
+ "entries": {
+  "backup library-recovery-backup": {
+   "does": "Snapshot the library and required media to an independent host; launch private restoration.",
+   "entry": "scripts/library_recovery_backup.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active",
+   "kind": "backup"
+  },
+  "backup library-recovery-security": {
+   "does": "Preserve application ownership, role capabilities/membership and official ACL archive.",
+   "entry": "scripts/library_recovery_security.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "backup library-recovery-verify": {
+   "does": "Restore a library backup in an owned Unix-socket-only PostgreSQL, never a live DB.",
+   "entry": "scripts/library_recovery_verify.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active",
+   "kind": "restore"
+  },
+  "broker cli-subprocess-state": {
+   "does": "CLI subprocess state — survives worker restart.",
+   "entry": "scripts/cli_subprocess_state.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "broker constants": {
+   "does": "Shared constants for broker workers and coordinators.",
+   "entry": "scripts/broker_constants.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "broker worker-reliability-reporter": {
+   "does": "Worker reliability reporter — emits kind:session-stumbles on observed patterns.",
+   "entry": "scripts/worker_reliability_reporter.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "claim archive-restore-check": {
+   "does": "Verify claim archives in a private, resumable PostgreSQL; never restore into production.",
+   "entry": "scripts/claim_archive_restore_check.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active",
+   "kind": "restore"
+  },
+  "claim storage-activate": {
+   "does": "Explicitly activate verified normalized claims; requires a verified backup artifact.",
+   "entry": "scripts/claim_storage_activate.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "claim storage-backup": {
+   "does": "Back up authoritative normalized claims to a mounted external filesystem.",
+   "entry": "scripts/claim_storage_backup.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active",
+   "kind": "backup"
+  },
+  "claim storage-migrate": {
+   "does": "Resume bounded claim copying/verification; never cut over implicitly.",
+   "entry": "scripts/archive/claim_storage_migrate.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "archived"
+  },
+  "claim storage-retire": {
+   "does": "Retire a checkpoint only after real normalized restore proof and observed idle readers.",
+   "entry": "scripts/archive/claim_storage_retire.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "archived"
+  },
+  "claim storage-workload-probe": {
+   "does": "Claim-only snapshot replacement comparison in a private disposable PostgreSQL.",
+   "entry": "scripts/archive/claim_storage_workload_probe.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "archived"
+  },
+  "collector claim-dictionary-probe": {
+   "does": "Compare claim text vs integer references in a private, disposable PostgreSQL 18.",
+   "entry": "scripts/collector_claim_dictionary_probe.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "collector exchange-restore": {
+   "does": "Restore a collector exchange ZIP into a completely EMPTY collector_next namespace.",
+   "entry": "scripts/collector_exchange_restore.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active",
+   "kind": "restore"
+  },
+  "collector exchange-verify": {
+   "does": "Verify a collector exchange ZIP without extraction or database writes.",
+   "entry": "scripts/collector_exchange_verify.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active",
+   "kind": "restore"
+  },
+  "collector legacy-audit": {
+   "does": "Inspect one shared legacy collection without copying images or changing rows.",
+   "entry": "scripts/archive/collector_legacy_audit.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "archived"
+  },
+  "collector legacy-evidence": {
+   "does": "Normalize a private legacy snapshot offline and verify a lossless round trip.",
+   "entry": "scripts/collector_legacy_evidence.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "collector next-verify": {
+   "does": "Restore an alpha snapshot into a disposable PostgreSQL, never the live DB.",
+   "entry": "scripts/collector_next_verify.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active",
+   "kind": "restore"
+  },
+  "comfy intake": {
+   "does": "take the images a person chose in ComfyUI into kura: --pull takes every ComfyUI node's inbox from one node, --inbox one folder",
+   "entry": "scripts/comfy_output_intake.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-comfy-intake-pull.service",
+   "refs": {
+    "unit": [
+     "kura-comfy-intake-pull.service"
+    ],
+    "machine": [
+     "primary"
+    ]
+   }
+  },
+  "comfy place": {
+   "does": "place the pinned kura-comfy (ComfyUI preset system) into each node's ComfyUI from Git",
+   "entry": "scripts/comfy_place.py",
+   "owner_lane": "trainer-cc-kura-comfy",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-comfy-place.service",
+   "refs": {
+    "unit": [
+     "kura-comfy-place.service"
+    ]
+   }
+  },
+  "comfy provenance-count": {
+   "does": "generated posts (comfyui / ai-generated) by the read_from of their post_generation row, and those without; red only for new ones after --since (#305)",
+   "entry": "scripts/comfy_provenance_count.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "read",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-comfy-provenance.service",
+   "refs": {
+    "unit": [
+     "kura-comfy-provenance.service"
+    ],
+    "machine": [
+     "primary"
+    ]
+   }
+  },
+  "comfy regress": {
+   "does": "kura-comfy's preset regression on a CPU node: when the comfy pin changes, run the old and new pins over the",
+   "entry": "scripts/comfy_regress.py",
+   "owner_lane": "trainer-cc-kura-comfy",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-comfy-regress-push.service",
+   "refs": {
+    "unit": [
+     "kura-comfy-regress-push.service",
+     "kura-oneshot-comfy-regress.service"
+    ]
+   }
+  },
+  "deploy api-reload": {
+   "does": "Warm-worker API reload. Refuse unsupported runtimes; never fall back to stop/start.",
+   "entry": "scripts/kura_api_reload.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "deploy api-runtime": {
+   "does": "kura-api's Python runtime follows api/requirements.lock: built beside the running one, the link the unit runs flipped, rolled back if the reload fails; counts [deps] warnings (checkout-pull runs it).",
+   "entry": "scripts/api_runtime.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "deploy merge": {
+   "does": "scripts/merge_local.sh [--reload] <branch> <minor|patch> <description>",
+   "entry": "scripts/merge_local.sh",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "deploy node": {
+   "does": "write this node's declared units (tagger/deploy/nodes.json) and start or restart what changed; run by checkout-pull",
+   "entry": "scripts/tagger_deploy.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-checkout-pull.service",
+   "refs": {
+    "unit": [
+     "kura-checkout-pull.service"
+    ]
+   }
+  },
+  "install database": {
+   "does": "Run as the user who owns the checkout; superuser steps go through `sudo` (nothing secret in any argv: sudo logs argv).",
+   "entry": "ops/install/database.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "install edge-guard": {
+   "does": "The owner's install of the edge guard (root unit and nft table: 8443/8446 only from tailscale0 and lo); writes only what differs from the repository.",
+   "entry": "ops/install/edge-guard/install.sh",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "install docker-initdb": {
+   "does": "Run once by the postgres image, on an empty data directory (docker-entrypoint-initdb.d), as",
+   "entry": "ops/docker/initdb.sh",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "install make-env": {
+   "does": "First step of a fresh install.",
+   "entry": "ops/install/make_env.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "install superuser-proxy": {
+   "does": "Started by database.py as `sudo python3 superuser_proxy.py …`, stdlib only.",
+   "entry": "ops/install/superuser_proxy.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "library age-import": {
+   "does": "One-time move of the age questions that live outside the database into 0235's tables (#194, docs/notes/age-question-design.md §3 and §8). Run on primary after 0235 is applied.",
+   "entry": "scripts/age_import.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "library character-import": {
+   "does": "One-time move of which LoRAs a character uses, and its words-only families, from kura-comfy's chara wildcards into 0238's tables (#210, docs/notes/character-lora-design.md).",
+   "entry": "scripts/character_import.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "library human-observation-import": {
+   "does": "One-time move of Kura 1.0's human observations into human_observation (0239, #219; owner 2026-12-05 retired Kura 1.0, kuralead: only what a person recorded, as recorded).",
+   "entry": "scripts/human_observation_import.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "library hydrus-migrate": {
+   "does": "Move a Hydrus Network library into kura through the Hydrus Client API: every file with its current tags, namespaces mapped to kura's tag categories, and its first known URL as the source.",
+   "entry": "scripts/hydrus_migrate.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active",
+   "kind": "importer"
+  },
+  "library import": {
+   "does": "Add a folder of images or videos to kura from the command line.",
+   "entry": "scripts/kura_import.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active",
+   "kind": "importer"
+  },
+  "library lanraragi-migrate": {
+   "does": "Move a LANraragi library into kura through the two APIs: each archive becomes a pool of its pages, in order, with the archive's tags on every page.",
+   "entry": "scripts/lanraragi_migrate.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active",
+   "kind": "importer"
+  },
+  "library merge-duplicate-posts": {
+   "does": "Merge exact duplicates into one post, the way szurubooru's post merge does, but reversibly.",
+   "entry": "scripts/merge_duplicate_posts.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "library owner-capture": {
+   "does": "The owner's requests must not live only in a conversation (owner 2026-12-05 「仕組みで解決しろ。エージェントの賢さを 頼みにするな」, kuralead): every prompt the owner types becomes a task — state 依頼, owner kuralead (not yet ass",
+   "entry": "scripts/owner_capture.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "library repair-posts": {
+   "does": "Repair posts one at a time, under the archive job's lock order.",
+   "entry": "scripts/repair_posts.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "library still-view-backfill": {
+   "does": "Create the WebP view for shown images, animations and PDF documents (their first page) that have none, only from an original that hashes to the post's checksum (#309).",
+   "entry": "scripts/still_view_backfill.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "library szurubooru-migrate": {
+   "does": "Move a szurubooru library into kura: posts with their tags, safety and source, the tag categories, and the pools in their order.",
+   "entry": "scripts/szurubooru_migrate.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active",
+   "kind": "importer"
+  },
+  "library video-view-backfill": {
+   "does": "Create compatible MP4 views for WebM posts in an explicitly selected pool, or (--all-missing) for every shown video without a moving view.",
+   "entry": "scripts/video_view_backfill.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "login human-login-keys": {
+   "does": "Private canonical operator entry. Never accept keys or DSNs in argv.",
+   "entry": "scripts/human_login_keys.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "login human-login-source": {
+   "does": "Private stdio source custodian used by the Kura credential handoff.",
+   "entry": "scripts/human_login_source.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "media invariant": {
+   "does": "Missing media, counted (#56): a displayable post (status ok) must have a thumbnail somewhere the API serves it from — a thumb rendition, the row's thumbnail, or the file the legacy path redirects to. ",
+   "entry": "scripts/media_invariant.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "media reclaim-run": {
+   "does": "kura#50 Phase 2 executor — batched media NULL-out on the replica, gate-first.",
+   "entry": "scripts/media_reclaim_run.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "media replication-gate": {
+   "does": "The mechanized stop rule for kura#50 (#38) — the gate the reclaim cannot bypass.",
+   "entry": "scripts/media_replication_gate.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "move end-other-sessions": {
+   "does": "primary (owner, sudo), after `kura_move.py seal --db kura`: end the sessions on kura that the",
+   "entry": "ops/move/end-other-sessions-on-primary.sh",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "move prep-mover-role": {
+   "does": "(owner, sudo) on the node whose kura database will be sealed and dumped: create kura_move",
+   "entry": "ops/move/prep-mover-role.sh",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "move restore-on-primary": {
+   "does": "primary (owner, sudo) — rollback after nodeb took writes (kura-on-nodeb plan, Rollback): restore",
+   "entry": "ops/move/restore-on-primary.sh",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active",
+   "kind": "restore"
+  },
+  "move restore-on-nodeb": {
+   "does": "nodeb (owner, sudo): restore a kura dump into 18/kura as postgres, so objects keep their owners",
+   "entry": "ops/move/restore-on-nodeb.sh",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active",
+   "kind": "restore"
+  },
+  "nodes import": {
+   "does": "load nodes.json into the node tables once and check the export equals the file (#197)",
+   "entry": "scripts/node_declaration_import.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "confirm_then_write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops ac-gate": {
+   "does": "start the declared units on mains power, stop them on battery (Steam Deck)",
+   "entry": "scripts/node/kura_ac_gate.sh",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-ac-gate.service",
+   "refs": {
+    "unit": [
+     "kura-ac-gate.service"
+    ],
+    "machine": [
+     "steamdeck"
+    ]
+   }
+  },
+  "ops api-start-notice": {
+   "does": "report kura-api's start (drop-in 55-start-notice.conf)",
+   "entry": "scripts/api_start_notice.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-api.service",
+   "refs": {
+    "unit": [
+     "kura-api.service"
+    ],
+    "machine": [
+     "primary",
+     "nodeb",
+     "trainer"
+    ]
+   }
+  },
+  "ops barman-alert": {
+   "does": "Tell the owner on Telegram when kura's Barman backup goes wrong (kura-on-nodeb plan, Backups).",
+   "entry": "scripts/barman_alert.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-barman-alert.service",
+   "refs": {
+    "unit": [
+     "kura-barman-alert.service"
+    ]
+   }
+  },
+  "ops boundary-excess": {
+   "does": "how far each product file is over its recorded operations debt, judged by main's scanner and debts; merge_local runs it before and after a merge and refuses what the branch adds (#186)",
+   "entry": "scripts/devtools/boundary_excess.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops branch-smoke": {
+   "does": "run a branch's API once next to main on the canonical node, read-only and on loopback, and compare the answers' status, time, size and shape (#84)",
+   "entry": "scripts/devtools/branch_smoke.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops canonical-migration-committed-check": {
+   "does": "Signal when the canonical DB runs a migration that origin/main does not carry.",
+   "entry": "scripts/canonical_migration_committed_check.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-canonical-migration-check.service",
+   "refs": {
+    "unit": [
+     "kura-canonical-migration-check.service"
+    ]
+   }
+  },
+  "ops capability-provider-manifest": {
+   "does": "kura#66 G7 — capability provider manifest を*導出*する。",
+   "entry": "scripts/capability_provider_manifest.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops check-private-ingress": {
+   "does": "Reject ingress routes that publish Kura backends outside its web boundary: Tailscale Serve's, or a user-run nginx edge's (web/ops/edge-nginx.conf) when the origin is not on Serve.",
+   "entry": "scripts/check_private_ingress.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops checkout-lag": {
+   "does": "measure how far each node's kura checkout lags origin/main and write it for the fleet health panel.",
+   "entry": "scripts/checkout_lag.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-checkout-lag.service",
+   "refs": {
+    "unit": [
+     "kura-checkout-lag.service"
+    ]
+   }
+  },
+  "ops checkout-pull": {
+   "does": "fast-forward ~/kura to origin main, then deploy the node's declaration and restart what runs changed code",
+   "entry": "scripts/kura_checkout_pull.sh",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-checkout-pull.service",
+   "refs": {
+    "unit": [
+     "kura-checkout-pull.service"
+    ],
+    "machine": [
+     "primary",
+     "trainer",
+     "nodeb",
+     "nodec",
+     "desk",
+     "steamdeck"
+    ]
+   }
+  },
+  "ops claim-census-gate": {
+   "does": "kura#51 Phase A — the census of who reads and writes `post_tag_actor_claim`.",
+   "entry": "scripts/claim_census_gate.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-claim-census-heartbeat.service",
+   "refs": {
+    "unit": [
+     "kura-claim-census-heartbeat.service"
+    ]
+   }
+  },
+  "ops collector-next-backup": {
+   "does": "Verified snapshot of the experimental module, not a full legacy-library backup.",
+   "entry": "scripts/collector_next_backup.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-collector-next-backup.service",
+   "refs": {
+    "unit": [
+     "kura-collector-next-backup.service"
+    ]
+   }
+  },
+  "ops commands": {
+   "does": "list the registered commands, or run one: kura <area> <verb> [args]",
+   "entry": "scripts/commands_registry.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops compose-extensions": {
+   "does": "Install explicitly selected, pinned extension sources into a Kura runtime tree.",
+   "entry": "scripts/compose_extensions.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops create-admin": {
+   "does": "A new install's first administrator, and a lost key's recovery (docs/notes/fresh-install-baseline.md).",
+   "entry": "scripts/create_admin.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops dashboard-runtime-observe": {
+   "does": "Refresh only the dashboard's first-screen status, with local reads.",
+   "entry": "scripts/dashboard_runtime_observe.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-dashboard-runtime-observe.service",
+   "refs": {
+    "unit": [
+     "kura-dashboard-runtime-observe.service"
+    ]
+   }
+  },
+  "ops dashboard-stats-refresh": {
+   "does": "Refresh the dashboard's report statistics (dashboard_stat, incident #153). Run by kura-dashboard-stats.timer.",
+   "entry": "scripts/dashboard_stats_refresh.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-dashboard-stats.service",
+   "refs": {
+    "unit": [
+     "kura-dashboard-stats.service"
+    ]
+   }
+  },
+  "ops deps-check": {
+   "does": "venv が `api/requirements.txt` と同期しているかを**起動時に**検査する。",
+   "entry": "api/deps_check.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops edge-render": {
+   "does": "render the kura-edge ingress config from web/ops/edge-nginx.conf and the node declaration; --check prints the difference, otherwise nginx -t then reload (#223)",
+   "entry": "scripts/edge_render.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops endpoint-refs": {
+   "does": "endpoint_refs — fail when live source references an HTTP API path that the app no longer serves.",
+   "entry": "scripts/devtools/refguard/endpoint_refs.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops primary-offload": {
+   "does": "Move a home-relative directory to the external disk and leave a symlink (owner ruling 2026-11-24:",
+   "entry": "scripts/node/primary_offload.sh",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "primary-offload-learning-jobs.service",
+   "refs": {
+    "unit": [
+     "primary-offload-learning-jobs.service"
+    ]
+   }
+  },
+  "ops extension-sync": {
+   "does": "kuralead 2026-12-04: the replica's kura-api served stale extension pins beside an old core (primary: current pins / 0.28.2) — checkout-pull follows main but never composed, so the extensions stayed whereve",
+   "entry": "scripts/extension_sync.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops fs-salt-migrate": {
+   "does": "kura#61: give every content file a second name without stopping delivery.",
+   "entry": "scripts/fs_salt_migrate.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops gha-runner": {
+   "does": "start the self-hosted GitHub Actions runner",
+   "entry": ".github/runner/start-runner.sh",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-gha-runner@.service",
+   "refs": {
+    "unit": [
+     "kura-gha-runner@.service"
+    ],
+    "machine": [
+     "primary",
+     "trainer"
+    ]
+   }
+  },
+  "ops gha-runner-entrypoint": {
+   "does": "1 job 走ったら終了し、systemd が新しいコンテナで入れ直す (--ephemeral)。",
+   "entry": ".github/runner/entrypoint.sh",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops gha-runner-install": {
+   "does": "install the self-hosted GitHub Actions runner on a node",
+   "entry": ".github/runner/install.sh",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "confirm_then_write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops github-mirror": {
+   "does": "mirror gitlab's main and release tags to GitHub from primary, the same commits only",
+   "entry": "scripts/github_mirror.sh",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-github-mirror.service",
+   "refs": {
+    "unit": [
+     "kura-github-mirror.service"
+    ]
+   }
+  },
+  "ops gpu-state": {
+   "does": "Write primary's GPU state to ~/.local/state/kura-gpu/<host>.json every tick (kuralead with kawalead, 2026-11-30).",
+   "entry": "scripts/gpu_state.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-gpu-state.service",
+   "refs": {
+    "unit": [
+     "kura-gpu-state.service"
+    ]
+   }
+  },
+  "ops http-errors": {
+   "does": "count what users were answered with an error in the last hour — kura-api 5xx and web proxy upstream failures",
+   "entry": "scripts/http_errors.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-http-errors.service",
+   "refs": {
+    "unit": [
+     "kura-http-errors.service"
+    ]
+   }
+  },
+  "ops install-hooks": {
+   "does": "kura git hooks installer — clone ごとに 1 回実行する。",
+   "entry": "scripts/install_hooks.sh",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops install-task-stop-hook": {
+   "does": "Put the task Stop hook into this machine's Claude Code user settings (#208, kuralead 12-05: every Kura agent but the lead). The hook decides per session whom it acts for (scripts/kura_task_rules.json ",
+   "entry": "scripts/install_task_stop_hook.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops library-recovery-schedule": {
+   "does": "Publish a scheduled recovery snapshot only after independent restoration.",
+   "entry": "scripts/library_recovery_schedule.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-library-recovery.service",
+   "refs": {
+    "unit": [
+     "kura-library-recovery.service"
+    ]
+   }
+  },
+  "ops list-budget-probe": {
+   "does": "Measure every declared list API in production (#172, docs/notes/list-api-budget.md) and write kura-status/1.",
+   "entry": "scripts/list_budget_probe.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-list-budget.service",
+   "refs": {
+    "unit": [
+     "kura-list-budget.service"
+    ]
+   }
+  },
+  "ops lock-requirements": {
+   "does": "Re-pin api/requirements.lock from api/requirements.txt. uv keeps the existing pins as",
+   "entry": "scripts/lock_requirements.sh",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops merge-queue": {
+   "does": "the merge queue (#392): lanes' merges wait in order; one runner merges a batch, runs the suite once, bisects a red, tells a refused branch's owner",
+   "entry": "scripts/merge_queue.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-merge-queue@.service",
+   "refs": {
+    "unit": [
+     "kura-merge-queue@.service"
+    ],
+    "machine": [
+     "primary"
+    ]
+   }
+  },
+  "ops merge-test-gate": {
+   "does": "runs the suite on a tree with workers and reruns each red alone; merge_local compares main with the merge and refuses only the reds it adds (#303)",
+   "entry": "scripts/merge_test_gate.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops lead-send": {
+   "does": "the lead's send (#401): the decision becomes the receiving agent's tasks first, then the text goes with 『積んだ #N』 through the lead's own send command",
+   "entry": "scripts/lead_send.sh",
+   "owner_lane": "nodeb-cc-kuralead",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops original-archive": {
+   "does": "Verified, resumable offload of PG-viewable static originals to an external CAS.",
+   "entry": "scripts/original_archive.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-original-archive-extend.service",
+   "refs": {
+    "unit": [
+     "kura-original-archive-extend.service",
+     "kura-original-archive-remote.service",
+     "kura-original-archive.service"
+    ]
+   }
+  },
+  "ops original-archive-dispatch": {
+   "does": "the forced ssh command for the archive node's key on the source node — loads",
+   "entry": "scripts/original_archive_dispatch.sh",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops out-of-git-survey": {
+   "does": "Out-of-Git tools on this node, for docs/notes/out-of-git-tools.md (owner 2026-12-05 「一貫した仕組みであるべき」).",
+   "entry": "scripts/devtools/out_of_git_survey.sh",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops pin-not-lowered": {
+   "does": "A pin never goes back to an older version by accident (kuralead 12-05, cause version_collision: kura-cc-tagger's kura-lora 0.52.0 pin, made against an older main, landed after kura-cc-web's 0.52.1 and",
+   "entry": "scripts/pin_not_lowered.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops post-listing-probe": {
+   "does": "Read-only, same-snapshot comparison of broad listing totals; no media bytes read.",
+   "entry": "scripts/archive/post_listing_probe.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "archived"
+  },
+  "ops public-boundary": {
+   "does": "the public/operations boundary: measure, check, or --tighten the recorded debts (release/public_operations_boundary.json, #186)",
+   "entry": "scripts/devtools/public_operations_boundary.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops refresh-published-tables": {
+   "does": "Regenerate api/replica_published_tables.txt from the live kura_mesh_pub publication.",
+   "entry": "scripts/refresh_published_tables.sh",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops rendition-backfill": {
+   "does": "Copy legacy post.data / post.thumbnail bytes into content-addressed rendition files.",
+   "entry": "scripts/rendition_backfill.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops rendition-cutover": {
+   "does": "Night-time cutover: the legacy post.data / post.thumbnail columns stop holding bytes.",
+   "entry": "scripts/rendition_cutover.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-rendition-cutover-auto.service",
+   "refs": {
+    "unit": [
+     "kura-rendition-cutover-auto.service"
+    ]
+   }
+  },
+  "ops replica-migration-observe": {
+   "does": "Compare actual canonical and replica ledgers with committed migrations.",
+   "entry": "scripts/replica_migration_observe.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-replica-migration-observe.service",
+   "refs": {
+    "unit": [
+     "kura-replica-migration-observe.service"
+    ]
+   }
+  },
+  "ops replica-schema-audit": {
+   "does": "canonical (primary) と replica (trainer) の実スキーマ差を機械照合する — 制約 (pg_constraint) と NOT NULL",
+   "entry": "scripts/replica_schema_audit.sh",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops run-torch-tests": {
+   "does": "torch を要するテストだけを、torch の入る interpreter で走らせる。",
+   "entry": "scripts/run_torch_tests.sh",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops schema-baseline": {
+   "does": "Fresh-install baseline (docs/notes/fresh-install-baseline.md).",
+   "entry": "scripts/schema_baseline.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops schema-refs": {
+   "does": "schema_refs — fail when live source still references a DB table that a migration dropped and that no longer exists.",
+   "entry": "scripts/devtools/refguard/schema_refs.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops kura-wt": {
+   "does": "Worktrees with an owner, on disk (/var/tmp/kura-<uid>): add records the maker's lane; remove and sweep touch only one's own lane's trees, never one with changes (untracked included); another lane's only after its owner confirms (#528)",
+   "entry": "scripts/kura_wt.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops kura-tmp-sweep": {
+   "does": "Hourly: stop orphaned test clusters (parent gone) and remove old unheld test trees under the known prefixes in /tmp and /var/tmp/kura-<uid>; worktrees are listed, never removed (#528)",
+   "entry": "scripts/kura_tmp_sweep.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-tmp-sweep.service",
+   "refs": {
+    "unit": [
+     "kura-tmp-sweep.service",
+     "kura-tmp-sweep.timer"
+    ]
+   }
+  },
+  "ops live-db-checks": {
+   "does": "Daily: run the tests marked live_db (they read the production database on purpose; the suite deselects them and conftest refuses any other test's connection to it) as kura-live-db-checks, and write the counts for the watch (#436)",
+   "entry": "scripts/live_db_checks.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "read",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-live-db-checks.service",
+   "refs": {
+    "unit": [
+     "kura-live-db-checks.service",
+     "kura-live-db-checks.timer"
+    ]
+   }
+  },
+  "ops watch-probe": {
+   "does": "The watch's named read-only probes (registry/watch-checks.json references them): typed arguments, a count, flag or short commit out.",
+   "entry": "scripts/watch_probe.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops lead-send-queue": {
+   "does": "The lead's sends that the receiver refused (agent_blocked) are kept and sent again, per agent oldest first; lead_send.sh sends through it, the timer flushes every 5 minutes.",
+   "entry": "scripts/lead_send_queue.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-lead-send-flush.service",
+   "refs": {
+    "unit": [
+     "kura-lead-send-flush.service"
+    ]
+   }
+  },
+  "ops state-prune": {
+   "does": "prune old files under ~/.local/state/kura",
+   "entry": "scripts/node/kura_state_prune.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-state-prune.service",
+   "refs": {
+    "unit": [
+     "kura-state-prune.service"
+    ],
+    "machine": [
+     "primary",
+     "nodeb",
+     "trainer"
+    ]
+   }
+  },
+  "ops task-stop-hook": {
+   "does": "Claude Code Stop hook: before an agent stops, its next task from the table (#208, owner 12-05: 『毎回 lead がマイクロマネジメントしなければならないの？ task 機能は役に立ってないの？』).",
+   "entry": "scripts/task_stop_hook.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "hook",
+   "status": "active"
+  },
+  "ops task-decision": {
+   "does": "a decision from the lead becomes a task by itself (#401): the UserPromptSubmit hook, and the sender's side for scripts/lead_send.sh",
+   "entry": "scripts/task_decision.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "hook",
+   "status": "active"
+  },
+  "ops test-env": {
+   "does": "The one way to make and use Kura's test environment (owner 2026-12-05 「一貫した仕組みであるべき」, via kuralead).",
+   "entry": "scripts/test_env.sh",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops thermal-guard": {
+   "does": "pause Kura's work on a node above its declared temperature, resume below",
+   "entry": "scripts/thermal_guard.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-thermal-guard.service",
+   "refs": {
+    "unit": [
+     "kura-thermal-guard.service"
+    ],
+    "machine": [
+     "primary",
+     "trainer",
+     "nodec",
+     "steamdeck"
+    ]
+   }
+  },
+  "ops unit-code-closure": {
+   "does": "Print the repo files a Python entry module can import, as git pathspecs on one line (stdlib only, nothing run).",
+   "entry": "scripts/unit_code_closure.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "ops web-release-observation": {
+   "does": "Read-only Web deployment observations and their dashboard view.",
+   "entry": "api/services/web_release_observation.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-web-release-observe.service",
+   "refs": {
+    "unit": [
+     "kura-web-release-observe.service"
+    ]
+   }
+  },
+  "ruling cli": {
+   "does": "the owner's rulings from the command line: add one (a lead transcription or a lane's own), add a JSONL file, list (#324)",
+   "entry": "scripts/kura_ruling.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "similar cluster-refresh": {
+   "does": "keep similar_cluster equal to grouping displayable posts by perceptual hash: recount the queued hashes, or --full every hash (#253)",
+   "entry": "scripts/similar_cluster_refresh.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-similar-cluster-dirty.service",
+   "refs": {
+    "unit": [
+     "kura-similar-cluster-dirty.service",
+     "kura-similar-cluster-full.service"
+    ]
+   }
+  },
+  "tag tag-desc-reconciler": {
+   "does": "Standing reconciler: keep kura tag descriptions filled.",
+   "entry": "scripts/tag_desc_reconciler.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-tag-desc-reconciler.service",
+   "refs": {
+    "unit": [
+     "kura-tag-desc-reconciler.service"
+    ]
+   }
+  },
+  "tagger age-stock": {
+   "does": "keep the owner's age questions in stock: every hour, when the open age questions fall under tagger_config.age_open_floor (50), top up the random sample and the posts the tagger is least sure of (#342)",
+   "entry": "scripts/age_stock.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-age-tag-sample.service",
+   "refs": {
+    "unit": [
+     "kura-age-tag-sample.service"
+    ]
+   }
+  },
+  "tagger age-tag-sample": {
+   "does": "keep a seeded random sample of each age tag's posts (age_tag) waiting for the owner's answer — per tag 20 open until 20 answers, then 3 (tagger_config); never asks an answered post; run by tagger age-stock (#342)",
+   "entry": "scripts/age_tag_sample.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger age-tag-uncertain": {
+   "does": "ask the owner about the posts the tagger is least sure of per age tag (age_tag_score closest to the threshold, 5 open per tag); run by tagger age-stock (#342)",
+   "entry": "scripts/age_tag_uncertain.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger apply-tag-descriptions": {
+   "does": "Apply a JSON map {tag_name: 日本語description} to tag.description.",
+   "entry": "scripts/apply_tag_descriptions.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger archive-verified-ledger": {
+   "does": "Export the reviewed legacy heads ledger annotations without changing its source.",
+   "entry": "tagger/heads/archive_verified_ledger.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger auto-review": {
+   "does": "automatically reviews pending tagger_registration_request rows against",
+   "entry": "tagger/auto_review.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-tagger-auto-cycle.service",
+   "refs": {
+    "unit": [
+     "kura-tagger-auto-cycle.service"
+    ]
+   }
+  },
+  "tagger backfill-head-policy": {
+   "does": "コードに埋まっている「適用方法」を行に移す — **1 回限りの移送**。",
+   "entry": "scripts/backfill_head_policy.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger backfill-verified-provenance": {
+   "does": "Give every verified_log row the provenance it never had (kura#64).",
+   "entry": "tagger/heads/backfill_verified_provenance.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger base-frames": {
+   "does": "Turn base scores into per-tag review frames (docs/notes/tagger-base-switch-plan.md step 3; offline, read-only).",
+   "entry": "tagger/base_frames.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger base-scoring": {
+   "does": "Score a frozen image population with the incumbent release and a candidate base (docs/notes/tagger-base-switch-plan.md step 3; offline, GPU node, read-only).",
+   "entry": "tagger/base_scoring.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger base-verdict": {
+   "does": "Turn human answers on base_comparison review sets into the switch verdict (docs/notes/tagger-base-switch-plan.md step 4; read-only on the database).",
+   "entry": "tagger/base_verdict.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger base-vocabulary": {
+   "does": "Map a candidate base model's vocabulary onto kura tags (base-switch plan step 2).",
+   "entry": "tagger/base_vocabulary.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger build-release": {
+   "does": "build_release.py — merge approved wd14 patches into a release (plan:kura-tagger-registry rev2 Step 3, fact 58082f48).",
+   "entry": "tagger/build_release.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger catalog-extension": {
+   "does": "Freeze a supplemental catalog population for an already measured candidate.",
+   "entry": "tagger/catalog_extension.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger censor-twins": {
+   "does": "Censored twins: find candidates, take in the VLM's verdicts, archive what was verified.",
+   "entry": "scripts/censor_twins.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger character-count-reconcile": {
+   "does": "recount post_category_count (character, artist) in batches, overwrite it and report drift per category from the triggers as kura-status/1 (#239, #274)",
+   "entry": "scripts/character_count_reconcile.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-character-count.service",
+   "refs": {
+    "unit": [
+     "kura-character-count.service"
+    ]
+   }
+  },
+  "tagger character-eval": {
+   "does": "Read-only, offline character evaluation against explicitly reviewed pool titles.",
+   "entry": "tagger/character_eval.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger cl2-canary": {
+   "does": "Read-only post-publication evidence. Never claims model accuracy or full GPU placement.",
+   "entry": "tagger/cl2_canary.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger cl2-chars": {
+   "does": "CL v2_00 character component. No API writes or redistribution of model bytes.",
+   "entry": "tagger/cl2_chars.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger cl2-publish": {
+   "does": "CL character overlay publisher. Default: read-only plan. Rehearse: rollback on a private copy. No model bytes uploaded; existing release payload and head policies are preserved.",
+   "entry": "tagger/cl2_publish.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger comfy-dev-yield": {
+   "does": "Description: a dev ComfyUI test window on trainer's GPU: the vision judge steps aside while the flag is up.",
+   "entry": "tagger/comfy_dev_yield.sh",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger core-exclusive-training": {
+   "does": "Inspect paired human-label support for a declared exclusive tag relation.",
+   "entry": "api/tagger_core/exclusive_training.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger core-gt-sync": {
+   "does": "Runtime: ordinary human tag/pin corrections only (pool workflow retired). Legacy derivation helpers remain for historical audits, not scheduled writes.",
+   "entry": "api/tagger_core/gt_sync.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger core-review-refill": {
+   "does": "Refill the dashboard with small, media-bound rechecks of prior human labels.",
+   "entry": "api/tagger_core/review_refill.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger core-tagging-priority": {
+   "does": "Refresh the queue's derived priority from the declarations (0234, #191). Run by kura-tagger-gt-sync.service.",
+   "entry": "api/tagger_core/tagging_priority.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger count-policy-apply": {
+   "does": "count_policy_apply.py — write the otoko_no_ko count rule's value (api/tagger_core/count_policy.py).",
+   "entry": "scripts/count_policy_apply.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger dedicated-cycle": {
+   "does": "One resumable, offline learning job: frozen inputs -> fit -> serving check.",
+   "entry": "tagger/dedicated_cycle.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger dedicated-dataset": {
+   "does": "Portable, hash-bound human training data; no credentials needed by trainer.",
+   "entry": "tagger/dedicated_dataset.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger dedicated-qualification": {
+   "does": "Qualify the saved bundle through the serving loader on the frozen holdout.",
+   "entry": "tagger/dedicated_qualification.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger distribute-heads": {
+   "does": "再学習した線形プローブを ContentHeadModel の checkpoint へ変換する。",
+   "entry": "tagger/distribute_heads.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger exclusive-training": {
+   "does": "Compatibility entry point for the core exclusive_training service.",
+   "entry": "tagger/exclusive_training.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger export-censor-gt": {
+   "does": "Export censor-detection GT for tagger-correction plan kura-tag-correction-heads-resume (rev3 Step 5). Unifies three raw sources into one per-post record:",
+   "entry": "scripts/export_censor_gt.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger fetch-excluded": {
+   "does": "Atomically refresh a local exclusion cache from an explicit read-only source.",
+   "entry": "tagger/heads/fetch_excluded.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger gpu-yield": {
+   "does": "The tagger worker gives up the GPU when something with priority needs it (2026-11-29).",
+   "entry": "tagger/gpu_yield.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger gt-sync": {
+   "does": "Moved to api/tagger_core/gt_sync.py (2026-10-25, release gate G7: the core must not",
+   "entry": "tagger/gt_sync.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-tagger-auto-cycle.service",
+   "refs": {
+    "unit": [
+     "kura-tagger-auto-cycle.service",
+     "kura-tagger-gt-sync.service"
+    ]
+   }
+  },
+  "tagger gt-tag-state-reconcile": {
+   "does": "judge every GT label again with the triggers' own rule, recount each tag's teaching labels, overwrite what differs and report drift as kura-status/1 (#283)",
+   "entry": "scripts/gt_tag_state_reconcile.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-gt-tag-state.service",
+   "refs": {
+    "unit": [
+     "kura-gt-tag-state.service"
+    ]
+   }
+  },
+  "tagger health": {
+   "does": "tagger lifecycle health check — reports anomalies to the journal, re-flags regressed tags as head_candidate",
+   "entry": "tagger/health.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-tagger-health.service",
+   "refs": {
+    "unit": [
+     "kura-tagger-health.service"
+    ]
+   }
+  },
+  "tagger human-evaluation-continuation": {
+   "does": "Credential-free continuation of an exported frozen human-evaluation job.",
+   "entry": "tagger/human_evaluation_continuation.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger judge-gate": {
+   "does": "start or stop trainer's vision judge by the GPU's state",
+   "entry": "tagger/trainer_judge_gate.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "trainer-vision-judge-gate.service",
+   "refs": {
+    "unit": [
+     "trainer-vision-judge-gate.service"
+    ],
+    "machine": [
+     "trainer"
+    ]
+   }
+  },
+  "tagger learn": {
+   "does": "one pass of the tagger learning loop — corrections → GT → queue → measure → promote",
+   "entry": "tagger/learn.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-tagger-learn-trainer.service",
+   "refs": {
+    "unit": [
+     "kura-tagger-learn-trainer.service",
+     "kura-tagger-learn.service",
+     "kura-tagger-qualification.service"
+    ]
+   }
+  },
+  "tagger learn-preflight": {
+   "does": "Read-only dependency and exact-event check in the actual measurement Python.",
+   "entry": "tagger/learn_preflight.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger learn-trial": {
+   "does": "One explicitly selected queued event, local evidence only; never promote/register.",
+   "entry": "tagger/learn_trial.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger loop": {
+   "does": "kura-tagger worker loop.",
+   "entry": "tagger/loop.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger nodec-autotag-worker": {
+   "does": "kura internal tagging キュー(kind=auto_tag)を WD14 一般タグで消化するワーカー。GPU(CUDA/ROCm)があれば自動的に使う、無ければCPU。",
+   "entry": "tagger/nodec_autotag_worker.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger observe-experiment": {
+   "does": "Read one explicit experimental unit; output only bounded observation fields.",
+   "entry": "tagger/observe_experiment.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger offline-learning-job": {
+   "does": "Node-local offline learning entry. Run under a bounded user service.",
+   "entry": "tagger/offline_learning_job.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger trainer-judge-claim-gpu": {
+   "does": "trainer-vision-judge ExecStartPre (installed as ~/.local/bin/trainer-judge-claim-gpu, a symlink to this file).",
+   "entry": "tagger/trainer_judge_claim_gpu.sh",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger post-generation-backfill": {
+   "does": "read self-made images' generation record (model, seed, prompt, reference, derivation, batch) out of post.source's three spellings into post_generation; the rest is kept as unreadable and counted (#284)",
+   "entry": "scripts/post_generation_backfill.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger post-tag-origin-backfill": {
+   "does": "Fill post_tag.origin for the rows that existed before 0240 (owner 12-05, #173 (A)) — from post_tag_audit only, never guessed: the latest audit row that added the tag to the post decides — a person's (",
+   "entry": "scripts/post_tag_origin_backfill.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger post-work-refresh": {
+   "does": "keep collections and works (post_link, collection, post_collection, work, post_work): move the posts queued by the triggers, or --full every post and record the drift (#284)",
+   "entry": "scripts/post_work_refresh.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-post-work.service",
+   "refs": {
+    "unit": [
+     "kura-post-work.service",
+     "kura-post-work-full.service"
+    ]
+   }
+  },
+  "tagger promote-verified": {
+   "does": "Export corroborated, tag-specific human judgments into the heads ledger.",
+   "entry": "tagger/heads/promote_verified.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger publish-release": {
+   "does": "publish_release.py — insert a tagger_release row and atomically flip the active pointer, in one DB transaction (plan:kura-tagger-registry rev2 Step 4, codex#1 / gemini#1: release atomicity).",
+   "entry": "tagger/publish_release.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger reap-authorization-eval": {
+   "does": "measure GT-positive recall per reap-domain tag and update the",
+   "entry": "tagger/reap_authorization_eval.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-reap-authorization.service",
+   "refs": {
+    "unit": [
+     "kura-reap-authorization.service"
+    ]
+   }
+  },
+  "tagger reconciler": {
+   "does": "queues training for open tagger_head_candidate rows (candidate -> training)",
+   "entry": "tagger/reconciler.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-tagger-auto-cycle.service",
+   "refs": {
+    "unit": [
+     "kura-tagger-auto-cycle.service"
+    ]
+   }
+  },
+  "tagger register-ensemble": {
+   "does": "register_ensemble.py — release をアンサンブル全体として発行する。",
+   "entry": "tagger/register_ensemble.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger regression-check": {
+   "does": "regression_check.py -- did this base-finetune checkpoint quietly break another tag?",
+   "entry": "tagger/regression_check.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger remote-learning": {
+   "does": "Canonical preparation and credential-free node-local candidate measurement.",
+   "entry": "tagger/remote_learning.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger review-accuracy": {
+   "does": "Read-only before/after accuracy report for fixed human review sets.",
+   "entry": "tagger/review_accuracy.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger review-accuracy-manifest": {
+   "does": "Assemble paired review prediction evidence without invoking production workers.",
+   "entry": "tagger/review_accuracy_manifest.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger review-catalog-upgrade": {
+   "does": "Owner entry point for the canonical review catalog migration.",
+   "entry": "scripts/archive/review_catalog_upgrade.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "archived"
+  },
+  "tagger review-refill": {
+   "does": "refill the tag review sets every 2 minutes (the entry point kura-tagger-review-refill.service runs; the service is api/tagger_core/review_refill.py)",
+   "entry": "tagger/review_refill.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-tagger-review-refill.service",
+   "refs": {
+    "unit": [
+     "kura-tagger-review-refill.service"
+    ]
+   }
+  },
+  "tagger review-set-import": {
+   "does": "One-time migration of frozen review requests; never labels or predictions.",
+   "entry": "tagger/review_set_import.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger seed-char-gt-from-pools": {
+   "does": "キャラ別プールを character 学習の GT にする (2026-09-04, user 裁定「開いて。GT 種付けまでやって」)。",
+   "entry": "scripts/archive/tagger/seed_char_gt_from_pools.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "archived"
+  },
+  "tagger summarize-finetune-sweep": {
+   "does": "Read every finetune_result-*.json in a directory and print, per arm, the conf_jaccard@0.35 trajectory against the GT micro-F1 it bought.",
+   "entry": "scripts/archive/tagger/summarize_finetune_sweep.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "archived"
+  },
+  "tagger sweep": {
+   "does": "bounded, idempotent, active-release-pinned backlog sweep — replaces scripts/backlog_requeue_topup.sh",
+   "entry": "tagger/sweep.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-tagger-sweep.service",
+   "refs": {
+    "unit": [
+     "kura-tagger-sweep.service"
+    ]
+   }
+  },
+  "tagger sync-patch-registry": {
+   "does": "sync_patch_registry.py — patches/*.json + content-head を tagger_patch へ upsert.",
+   "entry": "tagger/sync_patch_registry.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger tag-description-write": {
+   "does": "write tag descriptions from their fetched page with a local model through vlm-proxy, quoting the page for every claim; a machine check passes it (verified) or the page's own sentences are quoted (excerpt); --audit re-checks a sample (0281); nightly at 01:00 for the characters, most-posted first, paced by heat, stopping at 07:00 (kura-character-descriptions.timer, the lead 12-07)",
+   "entry": "scripts/tag_description_write.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-character-descriptions.service",
+   "refs": {
+    "unit": [
+     "kura-character-descriptions.service"
+    ]
+   }
+  },
+  "tagger tag-pin-count-reconcile": {
+   "does": "recount tag_pin_count and post_tag_pin_machine from the pins and the tag audit, overwrite what differs and report drift as kura-status/1 (#282)",
+   "entry": "scripts/tag_pin_count_reconcile.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-tag-pin-count.service",
+   "refs": {
+    "unit": [
+     "kura-tag-pin-count.service"
+    ]
+   }
+  },
+  "tagger tag-docs-fetch": {
+   "does": "fetch the Danbooru docs page of the tags whose description is to be written (age tags, tags waiting for answers, flagged descriptions) into tag_docs_source, 1 request a second; marks a description stale when its page changed (0281)",
+   "entry": "scripts/tag_docs_fetch.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger thermal-pace": {
+   "does": "Thermal pacing shared by Kura's GPU/CPU work on a node (owner 2026-12-04 via kawalead/kuralead: 「超えないように 作業を継続できるようにして」 — keep working, slower when hot, instead of stopping and waiting).",
+   "entry": "tagger/thermal_pace.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger train-base-finetune": {
+   "does": "train_base_finetune.py — close the tagger self-improvement loop by improving the BASE model, instead of stacking another correction layer on a frozen one.",
+   "entry": "tagger/train_base_finetune.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger update-cycle": {
+   "does": "tagger head 自動更新サイクル:",
+   "entry": "tagger/heads/update_cycle.sh",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger validate-gt-export": {
+   "does": "Shared validator for GT export packages (plan kura-tag-correction-heads-resume rev3 Step 5 contract: \"送信側と受信側の双方で validator 必須 — schema 不一致は 学習開始前に fail\"). Run on BOTH sides: primary before handing off, y",
+   "entry": "scripts/archive/validate_gt_export.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "archived"
+  },
+  "tagger vlm-tag-proposals": {
+   "does": "Turn local-VLM tag-fix proposals into fixed human review sets (owner 2026-11-22: 「ローカルモデルにそこらへんで気づいたものは直す提案させて。後でまとめて人間が了承する」「それもタグ修正の経路にしよう」).",
+   "entry": "scripts/vlm_tag_proposals.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger vnext-arms": {
+   "does": "tagger/vnext_arms.py — the ONE measurement implementation (INV-R9), plan tagger-vnext-deterministic-runner Step 8.",
+   "entry": "tagger/vnext_arms.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger vnext-runner": {
+   "does": "v-next 決定論 runner — 訓練判断から LLM を外す実行主体。",
+   "entry": "tagger/vnext_runner.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger vnext-triage": {
+   "does": "tagger/vnext_triage.py — one-shot backlog triage for plan tagger-vnext-deterministic-runner Step 5 (adopted finding E-M2).",
+   "entry": "tagger/vnext_triage.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger worker": {
+   "does": "consolidated tagger worker entrypoint — profile-dispatches to loop.py (full) or nodec_autotag_worker.py (wd14)",
+   "entry": "tagger/worker.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-tagger-worker.service",
+   "refs": {
+    "unit": [
+     "kura-tagger-worker.service"
+    ]
+   }
+  },
+  "tagger worker-setup": {
+   "does": "Let this machine's tagger worker in: a token for it, and its host on the expected-worker list.",
+   "entry": "scripts/tagger_worker_setup.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger worker-trial": {
+   "does": "Run a frozen candidate trial in a dedicated, memory-limited systemd unit.",
+   "entry": "tagger/worker_trial.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tags representative-refresh": {
+   "does": "keep tag_representative: up to four representative posts per used tag for /api/tags; --full fills the table (#255)",
+   "entry": "scripts/tag_representative_refresh.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-tag-representative.service",
+   "refs": {
+    "unit": [
+     "kura-tag-representative.service"
+    ]
+   }
+  },
+  "task main-red": {
+   "does": "main's red tests become one task per test file for their declared owner, closed when green (#308)",
+   "entry": "scripts/main_red_tasks.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-main-red-tasks@.service",
+   "refs": {
+    "unit": [
+     "kura-main-red-tasks@.service"
+    ],
+    "machine": [
+     "primary"
+    ]
+   }
+  },
+  "owner pending": {
+   "does": "The owner's pending steps in one place (#490): pending lists the ready ones in order; run <id> runs one in this terminal after y/N and records the exit code and time; done/skip record the rest.",
+   "entry": "scripts/kura_owner.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "task table": {
+   "does": "Kura's task table from the command line (owner 2026-12-05: tasks live in Kura, not in heads or conversations).",
+   "entry": "scripts/kura_task.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "task watch": {
+   "does": "the task table's reds (stopped work, waits without a target), one status per owner lane, and the sweep",
+   "entry": "scripts/task_watch.py",
+   "owner_lane": "primary-cc-kura-ops",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-task-watch.service",
+   "refs": {
+    "unit": [
+     "kura-task-watch.service"
+    ],
+    "machine": [
+     "primary"
+    ]
+   }
+  },
+  "web dupe-audit": {
+   "does": "dupe-audit.py — kura web UI 重複台帳 (duplication ledger) の生成と検査。",
+   "entry": "scripts/devtools/dupe-audit.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "web edge-log": {
+   "does": "rotate the kura-edge access log and summarise how long requests took",
+   "entry": "web/scripts/edge-log.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-edge-log.service",
+   "refs": {
+    "unit": [
+     "kura-edge-log.service"
+    ]
+   }
+  },
+  "web fixed-px-widths": {
+   "does": "count the web source's fixed px widths per file against release/fixed_px_widths.json; --tighten lowers the debts (#289)",
+   "entry": "scripts/devtools/fixed_px_widths.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "web library-backup-status": {
+   "does": "Read recovery evidence without restoring, scanning media or exposing archives.",
+   "entry": "web/scripts/library-backup-status.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "write",
+   "runs_as": "unit",
+   "status": "active",
+   "unit_ref": "kura-library-backup-status.service",
+   "refs": {
+    "unit": [
+     "kura-library-backup-status.service"
+    ]
+   }
+  },
+  "web phase0-contract-snapshot": {
+   "does": "phase0-contract-snapshot.py — Phase 0 契約の凍結と drift 検出。",
+   "entry": "scripts/devtools/phase0-contract-snapshot.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "web release": {
+   "does": "Prepare an immutable web release, warm it, then switch only Kura's ingress: its Serve routes, or the upstream of a user-run nginx edge (HTTP/2 + HTTP/3) when the origin is not on Serve.",
+   "entry": "web/scripts/web-release.py",
+   "owner_lane": "primary-cc-2",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "web release-build": {
+   "does": "Build the web release of one core commit with the extension commits that commit pins, test it, and send it to the",
+   "entry": "scripts/web_release_build.sh",
+   "owner_lane": "primary-cc-2",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "web release-prune": {
+   "does": "Prune web releases nobody can return to, and the build leftovers older scripts kept in ~ (owner 2026-12-05: 『残す用のものでなければ、はじめから tmp で作業する』 — builds now happen in /tmp; this is the insurance).",
+   "entry": "scripts/web_release_prune.py",
+   "owner_lane": "primary-cc-2",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "web release-switch": {
+   "does": "On the serving node: switch the web to the release web_release_build.sh sent for <commit8> (owner 2026-12-05",
+   "entry": "scripts/web_release_switch.sh",
+   "owner_lane": "primary-cc-2",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "web screen-layout": {
+   "does": "count the layout written in screens (web/src/routes) against release/screen_layout.json; --tighten lowers the debts (#385)",
+   "entry": "scripts/devtools/screen_layout.py",
+   "owner_lane": "trainer-cc-kura-web",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger found-errors": {
+   "does": "find what the tagger may have got wrong from Kura's own rows (a character's hair/eye colour the tagger wrote against the other rows) and append the findings; the review asks about them",
+   "entry": "scripts/tagger_found_errors.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger character-search-counts": {
+   "does": "record the top characters' search totals as served (candidates included) and compare two records — the before/after evidence for moving the tagger's characters to candidates",
+   "entry": "scripts/character_search_counts.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "read",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "pools category-gap-refresh": {
+   "does": "refresh pool_category_gap: per pool and counted category, its posts and how many lack the category (from post_category_count; the gallery work lists read it)",
+   "entry": "scripts/pool_category_gap_refresh.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "unit",
+   "unit_ref": "kura-pool-category-gap.service",
+   "refs": {
+    "unit": [
+     "kura-pool-category-gap.service"
+    ]
+   },
+   "status": "active"
+  },
+  "tagger character-candidate-move": {
+   "does": "move the tagger's character rows from post_tag to candidates a batch at a time (recorded, following the heat and the replica's lag), and undo a move without overwriting a person's later decision",
+   "entry": "scripts/character_candidate_move.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "manual",
+   "status": "active"
+  },
+  "tagger character-candidate-night": {
+   "does": "one night of #238 stage 2 in the lead's order: the first night one batch of 2,000 posts, then batches until 07:00; the top 50 characters' search totals and N + candidates M before and after, a drop undoes the night and stops the plan (plan.json, night.jsonl)",
+   "entry": "scripts/character_candidate_night.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "unit",
+   "unit_ref": "kura-character-candidate-night.service",
+   "refs": {
+    "unit": [
+     "kura-character-candidate-night.service"
+    ]
+   },
+   "status": "active"
+  },
+  "tagger teacher-age-score": {
+   "does": "keep the LoRA teachers' age scoring first: one standing tagging_priority for the posts the teacher gate listed unscored and their pools, a once-only governed requeue of never-scored ones (tagger_operation), and the gate's scored marker teacher-posts-auto.scored.json (#589)",
+   "entry": "scripts/teacher_age_score.py",
+   "owner_lane": "primary-cc-kura-tagger",
+   "mode": "write",
+   "runs_as": "unit",
+   "unit_ref": "kura-teacher-age-score.service",
+   "refs": {
+    "unit": [
+     "kura-teacher-age-score.service"
+    ]
+   },
+   "status": "active"
+  }
+ }
+}

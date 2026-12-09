@@ -34,8 +34,10 @@ def test_the_loader_has_one_format():
 
 def test_the_measurement_emits_that_format():
     b = _save_block()
-    assert "bundle_from_folded(" in b
-    assert "torch.save(" in b
+    # attach_head binds the folded head to the frozen feature contract (the successor of bundle_from_folded); the
+    # artifact is still the loader's one format, torch.save of {"model": state_dict}
+    assert "attach_head(" in b
+    assert "torch.save(" in b and '{"model": model.state_dict()' in b
     assert "save_file(" not in b, "生の safetensors を artifact にしている"
 
 

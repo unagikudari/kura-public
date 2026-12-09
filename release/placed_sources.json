@@ -1,0 +1,10 @@
+{
+  "_doc": "Repositories the core places onto nodes but never composes into itself (kuralead 2026-12-05, #59). scripts/comfy_place.py reads the comfy pin; tagger/deploy/nodes.json says where each node's ComfyUI is. Bump the commit and version together, as for release/extension_sources.json.",
+  "placed": {
+    "comfy": {
+      "repository": "nodeb:kura-comfy.git",
+      "commit": "21195a2018b96d732334cce23607323b354c0ea6",
+      "version": "0.20.69"
+    }
+  }
+}

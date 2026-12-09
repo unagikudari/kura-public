@@ -9,6 +9,7 @@ from subprocess import SubprocessError
 
 from . import dedicated_protocol as protocol
 from .head_policy import proposed_policy
+from .node_declaration import load as _declaration
 from .remote_learning import REPO, RSYNC_SSH, command, ssh
 
 
@@ -24,6 +25,43 @@ def _has_result(worker, directory):
 
 
 FAILURE_SCHEMA = "tagger-worker-runtime-trial-failure/1"
+ACK_SUFFIX = ".yielded"  # tagger/gpu_yield.py: the worker waits on the raised flag
+
+
+def yield_flag(host, node, *, declared=None):
+    """The node's worker yield flag (tagger/gpu_yield.py), or None when it declares none.
+
+    The trial inventory may name it (``trial_yield_flag``); otherwise it is the worker's own
+    ``KURA_TAGGER_YIELD_FLAG`` from the deployment declaration (tagger/deploy/nodes.json)."""
+    flag = (node.get("trial_yield_flag") or (node.get("yield_env") or {}).get("KURA_TAGGER_YIELD_FLAG")
+            or (node.get("env") or {}).get("KURA_TAGGER_YIELD_FLAG"))
+    if not flag:
+        if declared is None:
+            declared = _declaration()["nodes"]
+        flag = ((declared.get(host) or {}).get("env") or {}).get("KURA_TAGGER_YIELD_FLAG")
+    if not flag:
+        return None
+    path = Path(flag)
+    if not path.is_absolute() or ".." in path.parts:
+        raise protocol.ProtocolError("worker yield flag path invalid")
+    return path
+
+
+def raise_yield(worker, flag, plan_sha256):
+    """Ask the node's worker to give up the GPU for this trial; refreshed on every tick."""
+    _worker_command(worker, ["sh", "-c", 'mkdir -p "$(dirname "$1")" && printf %s "$2" > "$1"',
+                             "sh", str(flag), plan_sha256], timeout=10)
+
+
+def clear_yield(worker, flag, plan_sha256):
+    """Clear the flag, only when this trial raised it (another trial's flag is left alone)."""
+    _worker_command(worker, ["sh", "-c", '[ "$(cat "$1" 2>/dev/null)" = "$2" ] && rm -f "$1"; true',
+                             "sh", str(flag), plan_sha256], timeout=10)
+
+
+def _worker_yielded(worker, flag):
+    return _worker_command(worker, ["sh", "-c", 'if [ -e "$1" ]; then printf yes; fi', "sh",
+                                    str(flag) + ACK_SUFFIX], timeout=10) == "yes"
 
 
 def _failure(worker, directory, plan):
@@ -61,16 +99,37 @@ def _restore_images(manifest, directory):
         conn.close()
 
 
+def _trial_node(host, profile, node_inventory=None):
+    """The deployed worker (tagger/deploy/nodes.json) plus the trial's own locations, or None."""
+    from .trial_inventory import trial_node
+
+    decl = _declaration()
+    node = decl["nodes"].get(host)
+    if node is None or profile not in node["profiles"]:
+        return None
+    overlay = json.loads(Path(node_inventory).read_text())["nodes"] if node_inventory else {}
+    return trial_node(decl, host, profile, overlay)
+
+
+def _raised(worker, flags):
+    """The priority flags that are up on the node (learning, heat)."""
+    if not flags:
+        return []
+    out = _worker_command(worker, ["sh", "-c", 'for f in "$@"; do [ -e "$f" ] && printf "%s\\n" "$f"; done; true',
+                                   "sh", *map(str, flags)], timeout=10)
+    return [line for line in out.splitlines() if line]
+
+
 def dispatch(trial_dir, plan_path, *, node_inventory=None):
+    from .trial_inventory import priority_flags
+
     plan = protocol.read_verified(plan_path, "tagger-worker-runtime-plan/1")
-    inventory_path = node_inventory or REPO / "tagger/deploy/nodes.json"
-    inventory = json.loads(Path(inventory_path).read_text())["nodes"]
     host = plan["host"]
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", host):
         raise protocol.ProtocolError("worker trial host invalid")
-    node = inventory.get(host)
     profile = plan["profile"]
-    if node is None or profile not in node["profiles"]:
+    node = _trial_node(host, profile, node_inventory)
+    if node is None:
         raise protocol.ProtocolError("worker trial node/profile undeclared")
 
     service_checkout = Path(node["checkout"])
@@ -91,6 +150,22 @@ def dispatch(trial_dir, plan_path, *, node_inventory=None):
                           "--state=activating,running", "kura-worker-trial-*.service"])
     if active:
         return {"host": host, "unit": unit, "directory": str(remote), "state": "busy"}
+    # The tagger is last on the GPU (LoRA training > measurement > judge > tagger): a trial
+    # waits while the node is learning or hot, the same flags its worker yields to.
+    raised = _raised(worker, priority_flags(node))
+    if raised:
+        return {"host": host, "unit": unit, "directory": str(remote), "state": "waiting_priority",
+                "flags": raised}
+    flag = yield_flag(host, node)
+    if flag is not None:
+        # The worker's flag up for someone else (trainer's vision judge) outranks a trial too;
+        # a trial writes its plan sha256 there, so another trial's flag is "busy" below.
+        # The judge's flag is an empty file it touches (trainer-vision-judge-flag.service).
+        holder = _worker_command(worker, ["sh", "-c", '[ -e "$1" ] && { printf =; cat "$1"; }; true',
+                                          "sh", str(flag)], timeout=10).strip()
+        if holder and not re.fullmatch(r"=[0-9a-f]{64}", holder):
+            return {"host": host, "unit": unit, "directory": str(remote), "state": "waiting_priority",
+                    "flags": [str(flag)]}
     min_free = node.get("trial_min_free_vram_mib")
     if min_free is not None:
         if type(min_free) is not int or min_free < 1:
@@ -101,17 +176,25 @@ def dispatch(trial_dir, plan_path, *, node_inventory=None):
         if not free.isascii() or not free.isdecimal():
             raise protocol.ProtocolError("worker trial requires one observable NVIDIA GPU")
         if int(free) < min_free:
+            # Waiting alone never ends while the worker holds the VRAM: ask it to yield.
+            if flag is not None:
+                raise_yield(worker, flag, plan["sha256"])
             return {"host": host, "unit": unit, "directory": str(remote),
                     "state": "waiting_capacity", "free_vram_mib": int(free),
-                    "required_vram_mib": min_free}
+                    "required_vram_mib": min_free, "yield_requested": flag is not None}
     if node.get("trial_requires_yield", False):
         worker_state = _worker_command(worker, [
             "systemctl", "--user", "show", f"kura-tagger@{profile}.service",
             "--property=LoadState,ActiveState", "--value",
         ], timeout=10).splitlines()
-        if set(worker_state) != {"loaded", "inactive"}:
+        # Stopped, or waiting on the raised flag without models (its acknowledgement).
+        yielded = set(worker_state) == {"loaded", "inactive"} or (
+            flag is not None and _worker_yielded(worker, flag))
+        if not yielded:
+            if flag is not None:
+                raise_yield(worker, flag, plan["sha256"])
             return {"host": host, "unit": unit, "directory": str(remote),
-                    "state": "waiting_yield"}
+                    "state": "waiting_yield", "yield_requested": flag is not None}
     memory = plan["memory_limit_bytes"]
     deadline = plan["deadline_s"]
     quota = plan["threads"]
@@ -226,6 +309,62 @@ async def register_result(db, registration_id, result, *, user_id, expected_cont
                         kind="runtime", report=result["report"], user_id=user_id)
 
 
+def _release_yield(plan, node_inventory=None):
+    """The trial is over (or lost): let the worker back onto the GPU."""
+    node = _trial_node(plan["host"], plan["profile"], node_inventory) or {}
+    flag = yield_flag(plan["host"], node)
+    if flag is not None:
+        clear_yield({"host": plan["host"]}, flag, plan["sha256"])
+
+
+def inventory_problems(plan, node_inventory, expected_provider):
+    """Why this trial would not run the node's production configuration (tagger/trial_inventory.py)."""
+    from .trial_inventory import drift
+
+    from .trial_inventory import deployed
+
+    decl = _declaration()
+    host = plan["host"]
+    if host not in decl["nodes"] or plan["profile"] not in decl["nodes"][host]["profiles"]:
+        return [f"{host}: not deployed (tagger/deploy/nodes.json)"]
+    # The trial node is built from the deployment, so only the trial's own additions and the
+    # plan's provider can still differ from production.
+    return drift(host, _trial_node(host, plan["profile"], node_inventory),
+                 deployed(decl, host, plan["profile"]), worker={"provider": plan.get("provider")},
+                 expected_provider=expected_provider)
+
+
+OOM_RETRIES = 3
+_TRIAL_DIR = re.compile(r"/[A-Za-z0-9._/-]*/\.local/state/kura-tagger/worker-trials/[0-9a-f]{64}")
+
+
+def retry_out_of_memory(marker, submitted, observation, *, command=None):
+    """A trial that ran out of GPU memory is a wait for the node, not a verdict on the candidate
+    (kuralead 2026-12-05: nodeb's trial of registration 2062 failed on 12-02 with 'HIP out of memory'
+    while its worker held the VRAM, and every qualification pass since exited 1 on that one stale
+    failure). Reset the worker's unit, drop its scratch directory and move the submission marker
+    aside, so the next tick dispatches again — at most OOM_RETRIES times. Returns the attempt
+    number, or None when this failure is not retried."""
+    if ((observation.get("failure") or {}).get("kind") != "OutOfMemoryError"
+            or not isinstance(submitted, dict)):
+        return None
+    tries = sorted(marker.parent.glob(marker.stem + ".oom-*.json"))
+    if len(tries) >= OOM_RETRIES:
+        return None
+    unit, directory, host = submitted.get("unit"), submitted.get("directory"), submitted.get("host")
+    if (not isinstance(unit, str) or not re.fullmatch(r"kura-worker-trial-[0-9a-f]{24}\.service", unit)
+            or not isinstance(directory, str) or not _TRIAL_DIR.fullmatch(directory)
+            or not isinstance(host, str)):
+        return None
+    run = command or _worker_command
+    worker = {"host": host}
+    run(worker, ["systemctl", "--user", "reset-failed", unit])
+    run(worker, ["rm", "-rf", "--", directory])
+    attempt = len(tries) + 1
+    marker.rename(marker.with_name(f"{marker.stem}.oom-{attempt}.json"))
+    return attempt
+
+
 async def run_trial_plan(sessions, declaration, *, state_root, node_inventory=None):
     """Dispatch or collect declared trials without waiting inside the learning tick."""
     import asyncio
@@ -251,6 +390,9 @@ async def run_trial_plan(sessions, declaration, *, state_root, node_inventory=No
                 SELECT EXISTS (SELECT FROM tagger_expected_worker
                    WHERE host=:host AND profile=:profile AND NOT opportunistic)
             """), {"host": plan["host"], "profile": plan["profile"]})).scalar_one()
+            expected_provider = (await db.execute(text(
+                "SELECT expected_provider FROM tagger_expected_worker WHERE host=:host AND profile=:profile"
+            ), {"host": plan["host"], "profile": plan["profile"]})).scalar_one_or_none()
             if (not expected or not ctx["lifecycle_event_id"]
                     or plan["tag"] != ctx["tag"]
                     or plan["artifact_sha256"] != ctx["artifact_sha256"]
@@ -266,8 +408,16 @@ async def run_trial_plan(sessions, declaration, *, state_root, node_inventory=No
             if marker.exists():
                 submitted = protocol.read_verified(marker, "tagger-worker-trial-submission/1")["submission"]
             else:
+                # A trial proves production: never spend a run on a configuration production
+                # does not use (2026-11-29, nodec's trial ran the character model on CUDA).
+                drifted = await asyncio.to_thread(inventory_problems, plan, node_inventory, expected_provider)
+                if drifted:
+                    results.append({"registration_id": registration, "host": plan["host"],
+                                    "state": "unavailable", "error": "inventory_drift",
+                                    "problems": drifted[:8]})
+                    continue
                 submitted = await asyncio.to_thread(dispatch, directory, plan_path, node_inventory=node_inventory)
-                if submitted["state"] in {"busy", "waiting_capacity", "waiting_yield"}:
+                if submitted["state"] in {"busy", "waiting_capacity", "waiting_yield", "waiting_priority"}:
                     results.append({"registration_id": registration, **submitted})
                     continue
                 protocol.write_once(marker, {"schema": "tagger-worker-trial-submission/1",
@@ -279,6 +429,12 @@ async def run_trial_plan(sessions, declaration, *, state_root, node_inventory=No
             continue
         summary = {"registration_id": registration, "host": plan["host"],
                    "state": observation["state"]}
+        if observation["state"] in {"collected", "failed", "missing"}:
+            try:
+                await asyncio.to_thread(_release_yield, plan, node_inventory)
+            except (OSError, ValueError, SubprocessError) as exc:
+                # A flag left behind goes stale (gpu_yield: 3 h); never lose the result over it.
+                summary["yield_release_error"] = type(exc).__name__
         if observation["state"] == "collected":
             async with sessions() as db:
                 registered = await register_result(
@@ -297,6 +453,12 @@ async def run_trial_plan(sessions, declaration, *, state_root, node_inventory=No
             summary["result"] = observation["result"]
             if observation.get("failure"):
                 summary["failure"] = observation["failure"]
+            try:
+                attempt = await asyncio.to_thread(retry_out_of_memory, marker, submitted, observation)
+            except (OSError, ValueError, SubprocessError) as exc:
+                attempt, summary["retry_error"] = None, type(exc).__name__
+            if attempt is not None:
+                summary["state"], summary["attempt"] = "retrying_out_of_memory", attempt
         results.append(summary)
     return results
 
@@ -349,17 +511,26 @@ def build_worker_plans(context, inputs, *, release_id, current_policies,
     return results
 
 
-async def generate_trial_declaration(sessions, settings, *, state_root):
-    """Find eligible pending candidates and write their immutable worker plans."""
+async def generate_trial_declaration(sessions, settings, *, state_root, policies=None):
+    """Find eligible pending candidates and write their immutable worker plans.
+
+    Which candidates are trialled comes from the DB, never from a list in the settings file
+    (kuralead 2026-11-29, owner 「二度と特殊化させるな」): every pending registration that passed
+    its production check and waits for worker trials, with the serving policy derived from
+    its measured threshold and its curated visual domain (derive_candidate_policies). The
+    file once listed greyscale alone, so monochrome #1719 waited at 0/4 trials that never ran.
+    ``policies`` is for tests that bind a policy before a domain is declared."""
     import asyncio
     from sqlalchemy import text
     from api.routers.tagger import list_head_policies
     from api.services.qualification_evidence import registration_context
     from api.tagger_core.quality_hold import held_names
 
-    policies = settings["candidate_policies"]
+    if settings.get("candidate_policies"):
+        raise protocol.ProtocolError(
+            "candidate_policies is retired: trial targets come from the DB; remove it from the settings file")
     workers = settings["workers"]
-    if not isinstance(policies, dict) or len(policies) > 16 or not isinstance(workers, list):
+    if not isinstance(workers, list) or (policies is not None and not isinstance(policies, dict)):
         raise protocol.ProtocolError("automatic worker trial settings invalid")
     pairs = {(row["host"], row["profile"]) for row in workers}
     async with sessions() as db:
@@ -374,11 +545,12 @@ async def generate_trial_declaration(sessions, settings, *, state_root):
         if release is None:
             raise protocol.ProtocolError("automatic worker trial active release missing")
         held = await held_names(db)
-        explicit = {tag: policy for tag, policy in policies.items() if tag not in held}
-        derived, undeclared = {}, []
-        if settings.get("derive_policies") is True:
-            derived, undeclared = await derive_candidate_policies(db, exclude=set(policies) | held)
-        policies = {**derived, **explicit}
+        if policies is not None:
+            policies, undeclared = {t: v for t, v in policies.items() if t not in held}, []
+        else:
+            policies, undeclared = await derive_candidate_policies(db, exclude=held)
+        from .learn import read_priority
+        explicit = {tag: True for tag in read_priority() if tag in policies}  # the owner's order first
         found = (await db.execute(text("""
             SELECT r.id, r.tag, c.name AS category,
                    (SELECT coalesce(max(version),0) + 1 FROM tagger_patch WHERE tag_id=r.tag_id) AS version
@@ -401,6 +573,10 @@ async def generate_trial_declaration(sessions, settings, *, state_root):
             return declaration
         inventory = await list_head_policies(db, require_complete=True)
         current = json.loads(inventory.body)
+        # Device and provider are the deployment's, never a second copy in the settings file.
+        from .trial_inventory import runtime
+        decl = _declaration()
+        deployed_workers = [dict(w, **runtime(decl, w["host"], w["profile"])) for w in workers]
         for row in candidates:
             context = await registration_context(db, row["id"])
             key = hashlib.sha256(
@@ -418,10 +594,10 @@ async def generate_trial_declaration(sessions, settings, *, state_root):
                     inputs = protocol.write_once(manifest_path, manifest)
                 else:
                     inputs = protocol.read_verified(manifest_path, "tagger-worker-trial-inputs/1")
-                row_workers = workers
+                row_workers = deployed_workers
                 if settings.get("source") == "deployed":
                     source = await asyncio.to_thread(pinned_trial_source, directory)
-                    row_workers = [dict(w, source_sha256=source["source_sha256"]) for w in workers]
+                    row_workers = [dict(w, source_sha256=source["source_sha256"]) for w in deployed_workers]
             except (OSError, ValueError, SubprocessError) as exc:
                 declaration["unavailable"].append({"registration_id": row["id"],
                                                    "error": type(exc).__name__})

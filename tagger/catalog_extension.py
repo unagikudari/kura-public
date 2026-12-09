@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 
 from tagger import dedicated_protocol as protocol
+from tagger.canonical_evaluation import PRODUCTION_SAMPLE
 
 
 def plan(parent, measurement, scores, additional_size):
@@ -215,7 +216,7 @@ def stage_registration_review(root, received, parent, measurement, previous_scor
 
     excluded = excluded_for_tag(selection["tag"], media_hashes(selection, media))
     proposal = prepare_review(
-        selection, media, dataset, scores, excluded=excluded, per_stratum=min(250, parent["parameters"]["precision_n"]),
+        selection, media, dataset, scores, excluded=excluded, per_stratum={k: min(v, parent["parameters"]["precision_n"]) for k, v in PRODUCTION_SAMPLE.items()},
         minimum_predicted_positive=floor,
     )
     protocol.write_once(received / "catalog-extension-review.json", proposal)
@@ -321,7 +322,7 @@ if __name__ == "__main__":
         dataset = protocol.read_verified(args.review_dataset / "dataset.json", "tagger-catalog-extension-dataset/1")
         scores = protocol.read_verified(args.extension_scores, "tagger-catalog-extension-scores/1")
         evaluation = prepare_review(
-            document, media, dataset, scores, per_stratum=min(250, parent["parameters"]["precision_n"]),
+            document, media, dataset, scores, per_stratum={k: min(v, parent["parameters"]["precision_n"]) for k, v in PRODUCTION_SAMPLE.items()},
             minimum_predicted_positive=args.minimum_predicted_positive,
         )
         recorded = protocol.write_once(args.review_out, evaluation)

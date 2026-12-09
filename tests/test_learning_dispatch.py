@@ -7,6 +7,18 @@ from tagger import offline_learning_job as job
 from tagger import remote_learning as remote
 from api.tagger_core.learning_evidence import serving_summary
 
+
+@pytest.fixture(autouse=True)
+def _environment_comes_back():
+    """offline_learning_job.clean_environment() (also inside execute()) empties this process's environment on purpose.
+    Put it back after each test, or every later test runs without the fake home's XDG_* (12-06: test_tests_own_home and
+    test_review_set_registry went red after this file in a full run, never alone)."""
+    import os
+    saved = dict(os.environ)
+    yield
+    os.environ.clear()
+    os.environ.update(saved)
+
 FLOOR=dict(min_precision=.85,min_recall=.7,min_val_pos_support=20,min_pred_pos_support=20)
 
 
@@ -302,6 +314,10 @@ def test_qualification_tick_screens_without_legacy_promotion(tmp_path, monkeypat
     monkeypatch.setattr(learn, "refresh_evaluations", evaluate)
     monkeypatch.setattr(auto_review, "run", screen)
     monkeypatch.setattr(learn, "run_candidate_qualification", qualify)
+    # #320: the qualification pass first reads the last GT sync's status (gt_sync.last_status — a shared status file);
+    # left real, whatever another test or the timer had last recorded there (a failed group) decided this test
+    from api.tagger_core import gt_sync
+    monkeypatch.setattr(gt_sync, "last_status", lambda: {"ok": True, "failed": [], "at": None})
     assert asyncio.run(learn.qualification_pass()) == 0
     assert calls == ["evaluate", "screen", "qualify"]
 
@@ -486,3 +502,19 @@ def test_dedicated_runtime_scales_with_frozen_image_count():
     assert dedicated_runtime_s(7200, 4000) == 7200
     assert dedicated_runtime_s(7200, 12499) == 15699
     assert dedicated_runtime_s(7200, 26100) == 21600
+
+
+
+def test_a_profile_edit_does_not_orphan_a_running_job(tmp_path, monkeypatch):
+    """12-05: trainer's profile changed (root, stop_while) while bar_censor's job was frozen with the old one."""
+    import json
+    from tagger import remote_learning as remote
+    monkeypatch.setattr(remote, "job_root", lambda tag, event: tmp_path)
+    old = {"host": "trainer", "root": "/home/u/.local/state/kura-tagger/offline-jobs"}
+    new = {"host": "trainer", "root": "/run/user/1000/kura-offline-jobs", "stop_while": ["flag"]}
+    (tmp_path / "inputs.json").write_text("{}")
+    monkeypatch.setattr(remote.p, "read_verified", lambda path, schema: {"tag": "t", "event": 1, "worker": old})
+    monkeypatch.setattr(remote, "never_sent", lambda root: False)
+    monkeypatch.setattr(remote, "oom_exhausted_hosts", lambda root: set())
+    assert remote.assigned_worker_matches("t", 1, new) is True
+    assert remote.assigned_worker_matches("t", 1, {"host": "p52"}) is False

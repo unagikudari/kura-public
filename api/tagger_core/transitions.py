@@ -394,7 +394,32 @@ RESUBMIT = "resubmit_metrics_incomplete"
 # so auto-releasing them would just restart the respawn loop the hold exists to
 # stop. Those release through the human governed path only (migration 0110's
 # asymmetry: a mis-hold recovers on +GT, a mis-dismiss is permanent).
-GT_GROWTH_RELEASABLE = frozenset({"prevalence_ceiling", "insufficient_gt"})
+# Which classes release themselves and on which terms is the table tagger_hold_rule (0265, #295 step 2); this module
+# only evaluates the declared terms. An unknown term fails closed (the hold stays).
+RELEASE_TERMS = ("label_set_changed", "gt_grew", "regrouped")
+HOLD_RULES_SQL = "SELECT reason_class, release_terms FROM tagger_hold_rule WHERE released_by = 'gt_growth'"
+
+
+async def gt_releasable(db) -> dict[str, frozenset[str]]:
+    """{class: its release terms} for the classes more labels can release (tagger_hold_rule)."""
+    from sqlalchemy import text
+    out = {}
+    for cls, terms in (await db.execute(text(HOLD_RULES_SQL))).all():
+        unknown = set(terms) - set(RELEASE_TERMS)
+        if unknown:
+            raise TransitionError(f"tagger_hold_rule {cls}: unknown release term(s) {sorted(unknown)}")
+        out[cls] = frozenset(terms)
+    return out
+
+
+def released(terms, *, label_set_changed, precision_limited, gt_grew, regrouped) -> bool:
+    """Any declared term that holds releases. The arguments may be callables, evaluated only when their term is
+    declared and the earlier ones did not release (regrouped reads a file)."""
+    def v(x):
+        return x() if callable(x) else x
+    return bool(("label_set_changed" in terms and v(label_set_changed) and not v(precision_limited))
+                or ("gt_grew" in terms and v(gt_grew))
+                or ("regrouped" in terms and v(regrouped)))
 
 
 def classify_registration_floor_failure(metrics: dict | None, config: dict) -> str | None:

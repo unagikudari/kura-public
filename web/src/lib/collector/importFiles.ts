@@ -4,7 +4,9 @@
  */
 import type { Messages } from '#lib/i18n/index.ts';
 
-export type ImportFile = { file: File; relativePath?: string };
+/** `open` is set for a member of a dropped zip: `file` then only names it, and the bytes are
+ * read at upload time (zipFiles.ts). */
+export type ImportFile = { file: File; relativePath?: string; open?: () => Promise<File> };
 export const MAX_IMPORT_FILES = 10_000;
 const formats = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'video/webm']);
 const natural = new Intl.Collator('en', { numeric: true, sensitivity: 'variant' });

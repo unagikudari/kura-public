@@ -68,7 +68,9 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 from api.services.media_materialize import webp_bytes as _shared_webp_bytes  # noqa: E402
+from api.db.appname import server_settings  # noqa: E402  (kura #437)
 from api.services import renditions  # noqa: E402
+from api.services.dup_content import classify_collision_sets  # noqa: E402
 from api.services.media_materialize import animated_webp_bytes as _shared_animated_webp_bytes  # noqa: E402
 
 # Non-'ok' rows that are nonetheless DONE — the cull must never re-touch these
@@ -184,6 +186,13 @@ class UF:
 
 
 def build_index(d):
+    """post id -> ALL retained files under that id (not just the first found).
+
+    A post can retain several files (aliases, jpg+png renditions). Which
+    one scandir yields first is not a fact, so collision classification
+    must see the whole set (see classify_collision_sets); materialization
+    still uses the first path, as before.
+    """
     idx = {}
     # The HDD index is an optional fallback (KURA_HDD_POSTS); on native nodes the
     # WSL `/mnt/d` backup path doesn't exist. A missing dir must be a no-op, not a
@@ -194,8 +203,27 @@ def build_index(d):
         for e in it:
             n = e.name; us = n.find("_")
             if us > 0 and n[:us].isdigit():
-                idx[int(n[:us])] = e.path
+                idx.setdefault(int(n[:us]), []).append(e.path)
     return idx
+
+
+def _first_path(idx, post_id):
+    paths = idx.get(post_id)
+    return paths[0] if paths else None
+
+
+def _digest_set(paths):
+    """SHA-256 set of the given retained files (symlink aliases deduped)."""
+    seen, out = set(), set()
+    for p in paths or []:
+        rp = os.path.realpath(p)
+        if rp in seen:
+            continue
+        seen.add(rp)
+        d = _file_sha256(p)
+        if d is not None:
+            out.add(d)
+    return out
 
 
 async def main() -> int:
@@ -215,7 +243,7 @@ async def main() -> int:
     global CAP, WEBP_Q, THUMB, THUMB_Q
     CAP, WEBP_Q, THUMB, THUMB_Q = args.cap, args.webp_q, args.thumb, args.thumb_q
 
-    eng = create_async_engine(DATABASE_URL)
+    eng = create_async_engine(DATABASE_URL, connect_args={"server_settings": server_settings()})
     async with eng.connect() as conn:
         todo = (await conn.execute(text("SELECT count(*) FROM post WHERE status IS NULL"))).scalar_one()
         if todo:
@@ -319,19 +347,22 @@ async def main() -> int:
             f"SELECT id, type FROM post WHERE {NOT_OK_NOT_TERMINAL} ORDER BY id"))).all()
         tasks = []
         for r in survivors:
-            orig = lposts.get(r.id) or hposts.get(r.id)
+            orig = _first_path(lposts, r.id) or _first_path(hposts, r.id)
             ext = os.path.splitext(orig)[1].lower() if orig else ""
             kind = "image" if ext in DECODABLE_EXT else "other"
-            tasks.append((r.id, kind, orig, lthumbs.get(r.id) or hthumbs.get(r.id)))
+            tasks.append((r.id, kind, orig, _first_path(lthumbs, r.id) or _first_path(hthumbs, r.id)))
         if not args.apply:
             tasks = tasks[:args.sample]
         print(f"\nPass 2 targets (status=ok survivors): {len(survivors):,}  "
               f"{'(sample '+str(len(tasks))+')' if not args.apply else ''}  workers={args.workers}")
 
         # sha256 identity set (load existing 'ok' first so resume is collision-safe).
-        # A colliding sha256 = a byte-identical original the perceptual cull missed;
-        # mark it exact_dup rather than violating ux_post_sha256_ok (WHERE status='ok'),
-        # which is what crashed the prior run.
+        # A colliding sha256 = identical rendition bytes (same pixels) the
+        # perceptual cull missed. That is not proof of byte-identical
+        # originals (a png and its webp re-encode collide here), so the
+        # collision is classified by retained-original digests: proven
+        # byte equality -> exact_dup, anything else -> pixel_dup. Both
+        # keep the post out of 'ok', which is what ux_post_sha256_ok needs.
         #
         # Only load it when Pass 2 has something to materialize (2026-09-16, incident
         # friction/slow-query:primary). The node-local cull timer runs this every 10 min and the
@@ -345,9 +376,9 @@ async def main() -> int:
         if tasks:
             seen = {bytes(r.sha256): r.id for r in (await conn.execute(text(
                 "SELECT id, sha256 FROM post WHERE status='ok' AND sha256 IS NOT NULL"))).all()}
-            print(f"loaded {len(seen):,} existing ok sha256 (collision -> exact_dup)")
+            print(f"loaded {len(seen):,} existing ok sha256 (collision -> exact_dup/pixel_dup)")
 
-        t0 = time.time(); done = 0; errs = 0; pg = 0; hdd_loc = 0; exact = 0; bytes_pg = 0
+        t0 = time.time(); done = 0; errs = 0; pg = 0; hdd_loc = 0; exact = 0; pixel = 0; bytes_pg = 0
         loop = asyncio.get_running_loop()
         with ProcessPoolExecutor(max_workers=args.workers) as ex:
             for i in range(0, len(tasks), args.batch):
@@ -361,8 +392,17 @@ async def main() -> int:
                     sha = res["sha256"]
                     prior = seen.get(sha)
                     if prior is not None and prior != res["id"]:
-                        exact += 1
-                        dup_writes.append({"id": res["id"], "dup": prior, "sha256": sha})
+                        # classify over EACH post's whole retained-file set: a
+                        # single arbitrary index pick (jpg vs png) would flip
+                        # proven-equal pairs to pixel_dup (475310/916072).
+                        cls = classify_collision_sets(
+                            _digest_set(lposts.get(prior) or hposts.get(prior)),
+                            _digest_set(lposts.get(res["id"]) or hposts.get(res["id"])))
+                        if cls == "exact_dup":
+                            exact += 1
+                        else:
+                            pixel += 1
+                        dup_writes.append({"id": res["id"], "dup": prior, "sha256": sha, "status": cls})
                         continue
                     seen[sha] = res["id"]
                     if res["media_location"] == "pg":
@@ -384,17 +424,17 @@ async def main() -> int:
                             "\"mime-type\"=COALESCE(:mime, \"mime-type\") WHERE id=:id"), ok_writes)
                     if dup_writes:
                         await conn.execute(text(
-                            "UPDATE post SET status='exact_dup', duplicate_of=:dup, sha256=:sha256, "
+                            "UPDATE post SET status=:status, duplicate_of=:dup, sha256=:sha256, "
                             "data=NULL, thumbnail=NULL, media_location=NULL WHERE id=:id"), dup_writes)
                     await conn.commit()
                 if done % 2000 < args.batch:
                     el = time.time() - t0
                     print(f"  materialized {done:,}/{len(tasks):,}  {done/max(el,1):.0f}/s  "
-                          f"pg={pg:,} hdd={hdd_loc:,} exact_dup={exact:,} err={errs}  pg_bytes={bytes_pg/1e9:.1f}GB", flush=True)
+                          f"pg={pg:,} hdd={hdd_loc:,} exact_dup={exact:,} pixel_dup={pixel:,} err={errs}  pg_bytes={bytes_pg/1e9:.1f}GB", flush=True)
 
         el = time.time() - t0
         print(f"\n{'APPLIED' if args.apply else 'DRY-RUN'} pass2: {done:,} in {el:,.0f}s  "
-              f"pg(image)={pg:,} hdd(video/doc)={hdd_loc:,} exact_dup={exact:,} errors={errs}")
+              f"pg(image)={pg:,} hdd(video/doc)={hdd_loc:,} exact_dup={exact:,} pixel_dup={pixel:,} errors={errs}")
         if pg:
             print(f"  avg PG image bytes = {bytes_pg/pg/1024:.0f}KB  "
                   f"projected total for {reps_img:,} images = {bytes_pg/max(pg,1)*reps_img/1e9:.0f}GB")
@@ -509,6 +549,18 @@ def _resolve_orphan_signal() -> None:
         urllib.request.urlopen(req, timeout=10).read()
     except Exception:
         pass
+
+
+def _file_sha256(path) -> bytes | None:
+    """SHA-256 of a retained original file, or None when unreadable."""
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for block in iter(lambda: fh.read(1 << 20), b""):
+                h.update(block)
+        return h.digest()
+    except OSError:
+        return None
 
 
 if __name__ == "__main__":

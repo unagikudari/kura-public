@@ -80,6 +80,13 @@ async def setup(url):
     async with sessions() as db:
         assert (await db.execute(sa.text('SELECT session_user'))).scalar_one() == 'kura'
         assert (await db.execute(sa.text('SELECT version_num FROM kura_alembic_version'))).scalar_one() == '0201'
+        from api.read_models.learning_exclusion import SCHEMA as EXCLUSION
+        for stmt in EXCLUSION.read_text().split('-- statement-break'):
+            if stmt.strip():
+                await db.execute(sa.text(stmt))
+        from test_tagger_learn_live import hold_rule_statements   # the hold rules (0265) the reconciler reads
+        for stmt in hold_rule_statements():
+            await db.execute(sa.text(stmt))
         await db.execute(sa.text("INSERT INTO tag(id,category_id,creation_time,version) VALUES"
             "(3,(SELECT id FROM tag_category ORDER BY id LIMIT 1),now(),1)"))
         await db.execute(sa.text("INSERT INTO tag_name(tag_name_id,tag_id,name,ord) VALUES(3,3,'fixture',0)"))

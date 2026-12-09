@@ -4,6 +4,8 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest  # noqa: E402
+pytest.importorskip("numpy")  # the tagger venv's inference runtime, absent from the API venv
 import numpy as np
 import pytest
 from PIL import Image
@@ -52,7 +54,7 @@ def heads(**probabilities):
 
 
 def test_full_character_heads_remove_and_add_unknown_vocab(monkeypatch, full):
-    monkeypatch.setattr(worker, '_content_head_prob', lambda img, model: model.prob)
+    monkeypatch.setattr(worker, '_content_head_prob', lambda img, model, features=None: model.prob)
     bundle = models(monkeypatch, full, heads=heads(alice=.1, new_character=.9))
     assert full.tag_image(image_bytes(), 'image/jpeg', bundle) == [
         {'name': 'new_character', 'category': 'character'}, {'name': '1girl', 'category': 'general'}]
@@ -72,7 +74,7 @@ def test_worker_corrected_character_rows_share_full_threshold(monkeypatch):
 
 @pytest.mark.parametrize('prob', [float('nan'), float('inf'), -.1, 1.1])
 def test_invalid_character_head_cannot_retract_a_tag(monkeypatch, prob):
-    monkeypatch.setattr(worker, '_content_head_prob', lambda img, model: model.prob)
+    monkeypatch.setattr(worker, '_content_head_prob', lambda img, model, features=None: model.prob)
     with pytest.raises(pixai_chars.RequiredCharacterComponentError):
         worker.apply_content_heads(['alice'], None, heads(alice=prob))
 
@@ -185,7 +187,7 @@ def test_declared_character_head_runs_after_veto(monkeypatch, full):
     monkeypatch.setattr(full, '_run_wd14_fixed', lambda *a, **kw: ({}, object()))
     veto = Mock(return_value=.1)
     monkeypatch.setattr(veto_apply, 'run_veto', veto)
-    monkeypatch.setattr(worker, '_content_head_prob', lambda img, model: model.prob)
+    monkeypatch.setattr(worker, '_content_head_prob', lambda img, model, features=None: model.prob)
     assert {'name': 'alice', 'category': 'character'} in full.tag_image(image_bytes(), 'image/jpeg', bundle)
     veto.assert_called_once()
 
@@ -276,7 +278,7 @@ def test_wd14_reload_keeps_cl_choice_and_truthful_source(monkeypatch):
 
 
 def test_full_general_policy_corrects_base_without_becoming_character(monkeypatch, full):
-    monkeypatch.setattr(worker, '_content_head_prob', lambda img, model: model.prob)
+    monkeypatch.setattr(worker, '_content_head_prob', lambda img, model, features=None: model.prob)
     h = heads(incorrect_general=.1, new_general=.9, new_character=.9)
     for name in ('incorrect_general', 'new_general'):
         h[f'__policy__{name}']['category'] = 'general'
@@ -337,7 +339,7 @@ def test_only_evaluated_replace_heads_gain_reap_authority(monkeypatch, full):
         h[f'__policy__{tag}']['category'] = 'general'
     h['__policy__gated']['gate_tags'] = ['not_in_image']
     h['__policy__additive']['apply_mode'] = 'add_only'
-    monkeypatch.setattr(worker, '_content_head_prob', lambda img, model: model.prob)
+    monkeypatch.setattr(worker, '_content_head_prob', lambda img, model, features=None: model.prob)
     notes = {}
     full.tag_image(image_bytes(), 'image/jpeg', models(monkeypatch, full, heads=h), notes=notes)
     assert notes['content_head_reap'] == ['evaluated']
@@ -399,6 +401,7 @@ def test_full_main_defers_the_batch_without_spending_image_attempts(monkeypatch,
     monkeypatch.setattr(loop, 'KURA_USER', 'test')
     monkeypatch.setattr(loop, 'KURA_TOKEN', 'test')
     monkeypatch.setattr(loop, '_on_ac_power', lambda: True)
+    monkeypatch.setattr(loop, '_head_configuration_matches', lambda *a, **kw: True)  # no network in a test
     monkeypatch.setattr(character_policy, 'fetch', lambda *a: {'threshold': .45 if cl_active else None})
     monkeypatch.setattr(character_policy, 'require_release', lambda *a: None)
     monkeypatch.setattr(loop, 'load_all_models', lambda **kw: {

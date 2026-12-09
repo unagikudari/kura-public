@@ -57,3 +57,47 @@ def test_missing_restore_proof_cannot_publish(tmp_path):
         schedule.run('fixture',Path('/data/kura-recovery'),state,backup=incomplete,publish=publisher(remote))
     assert json.loads((state/'job.json').read_text())['state']=='failed'
     assert all(p.name.startswith('.incomplete-') for p in remote.iterdir())
+
+
+def prune_at(root):
+    done=subprocess.run([sys.executable,'-c',schedule.PRUNE,str(root)],check=True,capture_output=True,text=True)
+    return json.loads(done.stdout)
+
+
+def test_a_failed_runs_leftover_is_archived_then_deleted_after_two_newer_verified_snapshots(tmp_path):
+    root=tmp_path/'kura-recovery';root.mkdir();archive=tmp_path/'kura-recovery-archive'
+    def verified(name):
+        artifacts(root/name)
+    verified('20261128T162723')
+    (root/'.incomplete-20261205T161730').mkdir();(root/'.incomplete-20261205T161730'/'media').mkdir()
+    verified('20261205T213228')
+    said=prune_at(root)          # one verified snapshot is newer: moved to the archive, kept
+    assert said['moved']==['.incomplete-20261205T161730'] and said['deleted']==[] and said['kept']==['.incomplete-20261205T161730']
+    assert (archive/'.incomplete-20261205T161730'/'media').is_dir() and not (root/'.incomplete-20261205T161730').exists()
+    (root/'20261212T162000').mkdir()           # published without a proof: not counted as verified
+    assert prune_at(root)['deleted']==[]
+    verified('20261219T162000')
+    said=prune_at(root)          # the second verified snapshot after it: deleted
+    assert said['deleted']==['.incomplete-20261205T161730'] and not (archive/'.incomplete-20261205T161730').exists()
+    assert sorted(d.name for d in root.iterdir())==['20261128T162723','20261205T213228','20261212T162000','20261219T162000']
+
+
+def test_prune_touches_only_a_recovery_root_and_only_leftovers(tmp_path):
+    with pytest.raises(subprocess.CalledProcessError):
+        prune_at(tmp_path/'home')
+    root=tmp_path/'kura-recovery';root.mkdir();archive=tmp_path/'kura-recovery-archive';archive.mkdir()
+    (archive/'notes').mkdir();(archive/'20261001T000000').mkdir()
+    for name in ('20261205T213228','20261212T162000'):
+        artifacts(root/name)
+    assert prune_at(root)['deleted']==[] and (archive/'notes').is_dir() and (archive/'20261001T000000').is_dir()
+
+
+def test_a_failed_tidy_up_leaves_the_run_verified(tmp_path,capsys):
+    remote=tmp_path/'remote';remote.mkdir();state=tmp_path/'state'
+    def boom(root):
+        raise RuntimeError('ssh: token=abc123 refused')
+    result=schedule.run('fixture',Path('/data/kura-recovery'),state,backup=lambda h,d:artifacts(remote/d.name),
+                        publish=publisher(remote),prune=boom)
+    assert result['state']=='verified'
+    out=capsys.readouterr().out
+    assert 'leftovers not tidied' in out and 'abc123' not in out

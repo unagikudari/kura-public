@@ -13,6 +13,7 @@ collectable by `orphans()`. The opposite order could commit a row that names
 bytes which do not exist, and that would serve a 404 for a post that has data.
 """
 from __future__ import annotations
+from api.services.image_formats import open_image
 
 import hashlib
 import os
@@ -53,7 +54,7 @@ def path_for(sha256: bytes, mime: str, root: Path | None = None) -> Path:
 def probe(data: bytes) -> tuple[str, int, int]:
     """(mime, width, height) of image bytes, read from the header only."""
     from PIL import Image
-    with Image.open(BytesIO(data)) as im:
+    with open_image(BytesIO(data)) as im:
         mime = Image.MIME.get(im.format or "")
         if mime not in _EXT:
             raise ValueError(f"unsupported rendition format: {im.format!r}")

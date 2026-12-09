@@ -17,7 +17,10 @@ from tagger import vnext_runner
     ({'_global': {'error': 'database unavailable'}}, 1),
     ({'_global': {}, 'x:pool1': {'human_positive': 5}, 'y:pool2': {'error': ''}}, 1),
 ])
-def test_sync_failure_stops_following_cycle_stages(monkeypatch, summary, code):
+def test_sync_failure_stops_following_cycle_stages(monkeypatch, tmp_path, summary, code):
+    # main() records its status: never into the real state directory (12-06 a run wrote 'failed: y:pool2' into the live
+    # gt-sync-status.json, and the next learning pass would have skipped qualification on it — #320)
+    monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path))
     monkeypatch.setattr(gt_sync, 'run_sync', AsyncMock(return_value=summary))
     assert gt_sync.main() == code
 
@@ -52,46 +55,47 @@ def test_no_gate_named_admits(monkeypatch):
 NOW = datetime(2026, 9, 14, tzinfo=timezone.utc)
 
 
-def snapshot(tmp_path, age=0):
-    path = tmp_path / 'snapshot.json'
-    path.write_text(json.dumps({'generated_at': (NOW - timedelta(seconds=age)).isoformat(),
-                               'tags': {'smegma': {'disposition': 'hold', 'reason': 'downstream_saturated',
-                                                   'backlog': 10, 'backlog_max': 10}}}))
-    return path
+def snapshot(age=0):
+    """The last tick's decisions as tagger_progress.read_state hands them to observe() (0266)."""
+    return {'generated_at': (NOW - timedelta(seconds=age)).isoformat(),
+            'tags': {'smegma': {'disposition': 'hold', 'reason': 'downstream_saturated',
+                                'backlog': 10, 'backlog_max': 10}}}
 
 
 @pytest.mark.parametrize('age,state', [(0, 'current'), (1920, 'current'), (1921, 'stale'), (-61, 'invalid')])
-def test_snapshot_freshness(tmp_path, age, state):
-    assert progress.read_snapshot(snapshot(tmp_path, age), now=NOW)['observation_state'] == state
+def test_snapshot_freshness(age, state):
+    assert progress.observe(snapshot(age), now=NOW)['observation_state'] == state
 
 
-@pytest.mark.parametrize('body', ['{', 'null', '{}', '{"generated_at":"2026-09-14", "tags":{}}',
+@pytest.mark.parametrize('body', ['{', '{}', '{"generated_at":"2026-09-14", "tags":{}}',
                                  '{"generated_at":"2026-09-14T00:00:00Z", "tags":{"x":null}}'])
-def test_bad_snapshot_cannot_report_current(tmp_path, body):
-    path = tmp_path / 'snapshot.json'; path.write_text(body)
-    got = progress.read_snapshot(path, now=NOW)
+def test_bad_snapshot_cannot_report_current(body):
+    try:
+        doc = json.loads(body)
+    except ValueError:
+        doc = body
+    got = progress.observe(doc, now=NOW)
     assert got['observation_state'] == 'invalid' and got['tags'] == {}
 
 
-def test_missing_snapshot(tmp_path):
-    assert progress.read_snapshot(tmp_path / 'missing')['observation_state'] == 'missing'
+def test_missing_snapshot():
+    assert progress.observe(None)['observation_state'] == 'missing'
 
 
-def test_invalid_count_cannot_reach_html_metadata(tmp_path):
-    path = snapshot(tmp_path)
-    doc = json.loads(path.read_text())
+def test_invalid_count_cannot_reach_html_metadata():
+    doc = snapshot()
     doc['min_gt_negative'] = '<script>bad()</script>'
-    path.write_text(json.dumps(doc))
-    got = progress.read_snapshot(path, now=NOW)
+    got = progress.observe(doc, now=NOW)
     assert got['observation_state'] == 'invalid' and got['min_gt_negative'] is None
 
 
 @pytest.mark.parametrize('control,current', [(None, False), ({'paused': True, 'halt_reason': 'operator'}, False),
                                            ({'paused': False, 'halt_reason': None}, True)])
-def test_live_pause_overrides_fresh_snapshot(tmp_path, control, current):
+def test_live_pause_overrides_fresh_snapshot(monkeypatch, control, current):
     result = SimpleNamespace(mappings=lambda: SimpleNamespace(one_or_none=lambda: control))
     db = SimpleNamespace(execute=AsyncMock(return_value=result))
-    got = asyncio.run(progress.progress(db, path=snapshot(tmp_path), now=NOW))
+    monkeypatch.setattr(progress, 'read_state', AsyncMock(return_value=progress.observe(snapshot(), now=NOW)))
+    got = asyncio.run(progress.progress(db, now=NOW))
     assert got['current'] is current
     assert got['execution_state'] == 'unobserved'
     assert got['scope'] == 'automatic_reconciler' and not got['includes_dedicated_jobs']
@@ -113,6 +117,7 @@ def test_dashboard_keeps_snapshot_only_tags_when_not_current(monkeypatch, tmp_pa
     from collections import defaultdict
     from api.routers.pools import tagger_dashboard
     from api.services import tagger_situation
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(tmp_path / 'run'))   # the tag table's cache file (#108) stays here
 
     # No tag exists in any database result. Only the historical snapshot knows it.
     class EmptyResult:
@@ -128,7 +133,8 @@ def test_dashboard_keeps_snapshot_only_tags_when_not_current(monkeypatch, tmp_pa
     db = SimpleNamespace(execute=AsyncMock(return_value=EmptyResult()))
     control_db = SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(
         mappings=lambda: SimpleNamespace(one_or_none=lambda: {'paused': paused, 'halt_reason': 'operator'}))))
-    observed = asyncio.run(progress.progress(control_db, path=snapshot(tmp_path, age), now=NOW))
+    monkeypatch.setattr(progress, 'read_state', AsyncMock(return_value=progress.observe(snapshot(age), now=NOW)))
+    observed = asyncio.run(progress.progress(control_db, now=NOW))
     monkeypatch.setattr(progress, 'progress', AsyncMock(return_value=observed))
     monkeypatch.setattr(tagger_situation, 'sweep_coverage', AsyncMock(return_value={
         'processed': 0, 'total_posts': 0, 'pct': 0, 'remaining': 0}))
@@ -138,7 +144,92 @@ def test_dashboard_keeps_snapshot_only_tags_when_not_current(monkeypatch, tmp_pa
     response = asyncio.run(tagger_dashboard(raw=True, db=db))
     html = response.body.decode()
     import re
+    # Where the time went, per section (#152): every section is named, all of it adds up.
+    timing = dict(part.split(';dur=') for part in response.headers['server-timing'].split(', '))
+    assert {'tagger_config', 'unified_table', 'held', 'html'} <= set(timing) and all(float(v) >= 0 for v in timing.values())
+    # #152: the frame answers without the tag table and the lifecycle panel; part=tags brings the rows
+    # and the overview built from them, which the frame's loader puts in place.
+    frame = asyncio.run(tagger_dashboard(raw=True, db=db, part='frame')).body.decode()
+    assert "data-tag='smegma'" not in frame and 'data-tagger-part=overview' in frame
+    assert 'data-tagger-part=lifecycle' in frame and "part('tags')" in frame and 'id=tb' in frame
+    assert 'data-tagger-category=overview' in frame   # the embedding page's "loaded" check
+    tags = asyncio.run(tagger_dashboard(raw=True, db=db, part='tags')).body.decode()
+    assert tags.startswith('<template data-part=overview>') and "data-tag='smegma'" in tags
+    assert re.search(r'<template data-part=count>\d+</template>$', tags) and '<!doctype' not in tags
+    assert 'experiment-observation' not in tags   # the strip stays in the frame (the parent refreshes it there)
+    # #94: the same rows as JSON for the dashboards' DataTable — the values to sort on and the very cells above
+    import json as _json
+    tj = _json.loads(asyncio.run(tagger_dashboard(raw=True, db=db, part='tags', format='json')).body)
+    smeg = next(r for r in tj['rows'] if r['tag'] == 'smegma')
+    assert tj['count'] == len(tj['rows']) and set(smeg['html']) == {'state', 'reap', 'eval', 'rounds', 'drive'}
+    assert notice in smeg['html']['drive'] and smeg['group'] in {g['key'] for g in tj['groups']}
+    assert smeg['group_label'] and isinstance(smeg['st'], list) and tj['css']
+    assert 'overview_html' in tj and 'lifecycle_html' in tj   # 概要's 詳細 without the iframe (#94)
+    # #94 step 3: 自動化・保留中・処理実績 as values for the dashboards' build
+    ops = _json.loads(asyncio.run(tagger_dashboard(raw=True, db=db, part='frame', format='json')).body)
+    assert set(ops) == {'automation', 'held', 'activity', 'settings', 'deploy_html', 'experiment_html'}
+    assert isinstance(ops['settings'], list) and '配備構成の内訳' in ops['deploy_html']
+    assert {'sweep_pct', 'remaining', 'pending', 'done_1h', 'reap_24h', 'reap_tags', 'character'} <= set(ops['automation'])
+    assert isinstance(ops['held'], list) and isinstance(ops['activity'], list)
+    import re
     row = next(r for r in re.findall(r'<tr\b[^>]*>.*?</tr>', html, re.S) if "data-tag='smegma'" in r)
     assert notice in row
     assert '10/10' not in row  # old decision is not advertised as current
     assert '＋正例 あと' not in row
+
+
+def test_the_tag_table_json_is_served_from_its_file_and_rebuilt_when_stale(monkeypatch, tmp_path):
+    """#108: the file answers at once; older than TAGS_CACHE_FRESH_S it still answers and asks for one rebuild;
+    no file -> None (the request builds it); the name carries the build so new code never reads an old shape."""
+    import os, time
+    from api.routers import pools
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(tmp_path))
+    asked = []
+    monkeypatch.setattr(pools, '_tags_cache_refresh_soon', lambda path: asked.append(path))
+    assert pools._tags_cache_serve() is None
+    pools._tags_cache_write('{"rows": []}')
+    path = pools._tags_cache_path()
+    from api import build_info
+    assert build_info.COMMIT[:12] in path.name
+    stale = path.parent / 'tags-0123456789ab.json'; stale.write_text('{}')
+    pools._tags_cache_write('{"rows": []}')
+    assert not stale.exists()                      # an earlier build's answer goes when this one is written
+    r = pools._tags_cache_serve()
+    assert r.body == b'{"rows": []}' and int(r.headers['x-kura-cache-age']) <= 1 and asked == []
+    old = time.time() - pools.TAGS_CACHE_FRESH_S - 5
+    os.utime(path, (old, old))
+    r = pools._tags_cache_serve()
+    assert r.body == b'{"rows": []}' and asked == [path]
+
+
+def test_a_threshold_change_names_who_made_it_and_answers_json(monkeypatch):
+    """#94 step 4: the settings table posts with the signed-in user's token; the change says who, and a JSON caller
+    gets JSON instead of the frame's redirect."""
+    from starlette.requests import Request
+    from api.routers import pools
+    from api.tagger_core import config
+    seen = {}
+
+    async def fake_set(db, key, value, updated_by):
+        seen.update(key=key, value=value, by=updated_by)
+    monkeypatch.setattr(config, 'set_config', fake_set)
+    key = next(iter(config.DEFAULTS))
+
+    def req(accept):
+        scope = {'type': 'http', 'method': 'POST', 'path': '/api/tagger-config', 'headers': [(b'accept', accept.encode())],
+                 'state': {'kura_authenticated_user': SimpleNamespace(name='kura-cc-web')}}
+        return Request(scope)
+    out = asyncio.run(pools.set_tagger_config(req('application/json'), key=key, value=0.5, db=None))
+    assert out == {'key': key, 'value': 0.5, 'updated_by': 'kura-cc-web (tagger-dashboard)'} and seen['by'] == out['updated_by']
+    redirect = asyncio.run(pools.set_tagger_config(req('text/html'), key=key, value=0.5, db=None))
+    assert redirect.status_code == 303
+
+
+def test_the_dashboard_json_writes_numerics_as_numbers():
+    import json
+    from decimal import Decimal
+    from datetime import datetime, timezone
+    from api.routers.pools import _json_default
+    out = json.loads(json.dumps({"a": Decimal("1E+4"), "b": Decimal("0.85"), "t": datetime(2026, 12, 5, tzinfo=timezone.utc)},
+                                default=_json_default))
+    assert out == {"a": 10000, "b": 0.85, "t": "2026-12-05T00:00:00+00:00"}

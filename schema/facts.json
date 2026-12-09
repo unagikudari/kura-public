@@ -1,0 +1,3742 @@
+{
+ "schema": "kura-fact-registry/1",
+ "_doc": "Where each fact of the product's data lives (K1: one fact, one place, one writer; owner 2026-12-05: design lives in git, data lives in the database). One entry per fact: its source (sot) is exactly one database table, column or row set; every other place holding the same fact is listed under other_places as derived (made from the source; from = the code that makes it), cache (rebuildable; from) or legacy (moving to the source; until and why). A file, constant or environment variable is never a source. infra: tables that hold mechanism, not facts. design: files that are design (shapes, contracts, records) rather than data. tests/test_fact_registry.py enforces it; coverage (every table, product data file and KURA_* setting is listed somewhere) reports only until coverage_enforced_from, then fails. Product places only — this house's operations keep their own registry. Refs name product places only: a repository path, or <extension repository>:<path> for a composed extension (release/extension_sources.json); this house's places of the same fact are kept in the operations registry under the same fact id. undecided: places whose fate waits on a design decision — listed so they are seen, never a source. decided: consolidations the lead has ruled on (kura-design-map §0) — for each concept, the one place it goes into and the existing or proposed places that merge into it; a new table for one of these concepts uses that place instead of proposing another.",
+ "coverage_enforced_from": "2026-12-10",
+ "facts": [
+  {
+   "id": "post.age_verdict",
+   "fact": "Whether a post shows a child, as the owner answered it (child / not_child / unknown; the latest answer counts and covers the post's exact duplicates)",
+   "sot": {
+    "kind": "table",
+    "ref": "age_answer"
+   },
+   "writer": {
+    "who": "the owner only, through age_answer_record (the database checks kura_owner; SQLSTATE 42501 for anyone else)",
+    "via": [
+     "api/routers/age.py",
+     "api/alembic/versions/0235_age_question.py",
+     "api/alembic/versions/0236_age_no_reask.py",
+     "api/alembic/versions/0269_age_answer_retract.py"
+    ]
+   },
+   "readers": [
+    "api/services/age_pending.py",
+    "api/routers/age.py"
+   ],
+   "other_places": [
+    {
+     "kind": "table",
+     "ref": "age_state",
+     "role": "derived",
+     "from": "triggers on age_question, age_answer and post (0235: age_state_refresh) — pending / child / not_child / unknown per post"
+    },
+    {
+     "kind": "rows",
+     "ref": "tagger_human_review_event",
+     "where": "answers in review sets of the tag 'child'",
+     "role": "legacy",
+     "until": "2026-12-31",
+     "why": "moved into age_answer by 0235 (via migration); no new child review sets are registered — the review-set rows stay as the record until the review sets of 'child' are retired"
+    },
+    {
+     "kind": "rows",
+     "ref": "tagger_review_member_answer",
+     "where": "review sets of the tag 'child'",
+     "role": "derived",
+     "from": "trigger tagger_index_review_answer (migration 0216): the latest answer per member — of the legacy rows above"
+    },
+    {
+     "kind": "rows",
+     "ref": "post_tag_pin",
+     "where": "tag 'child', pinned absent",
+     "role": "legacy",
+     "until": "2026-12-31",
+     "why": "the owner's 'not a child' was written as a tag pin; 0235 moved the owner's pins into age_answer — the pin stays a fact about the tag, the age gate no longer reads it"
+    },
+    {
+     "kind": "table",
+     "ref": "age_answer_retraction",
+     "role": "derived",
+     "from": "age_answer_retract (0269): the owner took an answer back — that answer no longer counts and the questions it closed wait again"
+    }
+   ]
+  },
+  {
+   "id": "tag.quarantine",
+   "fact": "Tags the machine may not write or retract (on hold: quarantine — a head measured broken — or quality_hold), with who decided",
+   "sot": {
+    "kind": "rows",
+    "ref": "tag_policy_event",
+    "where": "kind machine_hold / machine_hold_release"
+   },
+   "writer": {
+    "who": "a person or the lead, one event per hold / release (0263, #294)",
+    "via": [
+     "api/alembic/versions/0263_tag_policy_event.py"
+    ]
+   },
+   "readers": [
+    "tagger/reconciler.py"
+   ],
+   "other_places": [
+    {
+     "kind": "table",
+     "ref": "tag_policy_current",
+     "role": "derived",
+     "from": "tag_policy_apply, the trigger on tag_policy_event (0263): the tags on hold now; post_tag's pin guards read it"
+    },
+    {
+     "kind": "table",
+     "ref": "tag_quarantine",
+     "role": "legacy",
+     "until": "2026-12-31",
+     "why": "its 3 rows became machine_hold events in 0263; its readers (quality_hold.held_names, pools, tags) move to tag_policy_current"
+    },
+    {
+     "kind": "const",
+     "ref": "api/tagger_core/config.py:QUARANTINE_TAGS",
+     "role": "legacy",
+     "until": "2026-12-31",
+     "why": "the same 3 tags as a constant; post_tag's trigger now refuses them, the constant goes once its readers (the WD14 worker, the reconciler) read tag_policy_current"
+    },
+    {
+     "kind": "const",
+     "ref": "api/tagger_core/quality_hold.py:MACHINE_QUALITY_HOLDS",
+     "role": "legacy",
+     "until": "2026-12-31",
+     "why": "10 more tags with the same meaning, machine_hold events (quality_hold) since 0263; the constant goes with the completion's own filter"
+    }
+   ],
+   "copy_patterns": [
+    "condom_on_penis.{0,80}mosaic_censoring.{0,80}bar_censor"
+   ]
+  },
+  {
+   "id": "lora.asset",
+   "fact": "A LoRA file Kura knows (trained by the queue or imported from a node): identity, lifecycle, where it is used now; taken out of use = status retired with retired_at/by/reason/source (0237), written only by lora_asset_retire()",
+   "sot": {
+    "kind": "table",
+    "ref": "lora_asset"
+   },
+   "writer": {
+    "who": "the LoRA API: the queue runner (POST /api/loras), the library sync (POST /api/loras/import, placements/sync, removed/sync); once, the 0061 migration that split lora_model into asset + run",
+    "via": [
+     "api/alembic/versions/0061_lora_asset_run_split.py",
+     "api/alembic/versions/0237_lora_asset_retired.py",
+     "kura-lora:overlay/schema/facts.d/lora.json"
+    ]
+   },
+   "readers": [
+    "web /lora"
+   ],
+   "other_places": [
+    {
+     "kind": "column",
+     "ref": "lora_asset.import_metadata",
+     "where": "key 'removed'",
+     "role": "legacy",
+     "until": "2026-12-31",
+     "why": "the owner's removed/unneeded mark written by POST /api/loras/removed/sync before 0237; the list derives the mark from the retired columns and the key is dropped (kura-lora docs/lora-list-data.md)"
+    }
+   ]
+  },
+  {
+   "id": "lora.training_run",
+   "fact": "Each training of a LoRA version: state, steps, loss, timing",
+   "sot": {
+    "kind": "table",
+    "ref": "lora_training_run"
+   },
+   "writer": {
+    "who": "the LoRA API (start/progress/finish from the queue runner); once, the 0061 migration that split lora_model into asset + run",
+    "via": [
+     "api/alembic/versions/0061_lora_asset_run_split.py",
+     "kura-lora:overlay/schema/facts.d/lora.json"
+    ]
+   },
+   "readers": [
+    "web /lora"
+   ]
+  },
+  {
+   "id": "lora.run_metric",
+   "fact": "Per-step training metrics of a run",
+   "sot": {
+    "kind": "table",
+    "ref": "lora_run_metric"
+   },
+   "writer": {
+    "who": "the metric import from the trainer logs",
+    "via": [
+     "kura-lora:overlay/schema/facts.d/lora.json"
+    ]
+   }
+  },
+  {
+   "id": "lora.teacher_post",
+   "fact": "The exact posts a LoRA version was trained on (per concept)",
+   "sot": {
+    "kind": "table",
+    "ref": "lora_post"
+   },
+   "writer": {
+    "who": "the post registration after training (and the one-off backfill)",
+    "via": [
+     "kura-lora:overlay/schema/facts.d/lora.json"
+    ]
+   }
+  },
+  {
+   "id": "lora.concept",
+   "fact": "The trigger concepts of a LoRA",
+   "sot": {
+    "kind": "table",
+    "ref": "lora_concept"
+   },
+   "writer": {
+    "who": "the post registration",
+    "via": [
+     "kura-lora:overlay/schema/facts.d/lora.json"
+    ]
+   }
+  },
+  {
+   "id": "lora.teacher_set",
+   "fact": "A built teacher set: policy version, members' hash, frozen or not",
+   "sot": {
+    "kind": "table",
+    "ref": "lora_teacher_set"
+   },
+   "writer": {
+    "who": "the teacher-set builder",
+    "via": [
+     "kura-lora:overlay/schema/facts.d/lora.json"
+    ]
+   }
+  },
+  {
+   "id": "lora.teacher_member",
+   "fact": "Each candidate of a teacher set: included or not, why, age basis",
+   "sot": {
+    "kind": "table",
+    "ref": "lora_teacher_member"
+   },
+   "writer": {
+    "who": "the teacher-set builder",
+    "via": [
+     "kura-lora:overlay/schema/facts.d/lora.json"
+    ]
+   }
+  },
+  {
+   "id": "lora.gate",
+   "fact": "The gate verdict on a teacher set",
+   "sot": {
+    "kind": "table",
+    "ref": "lora_gate"
+   },
+   "writer": {
+    "who": "the teacher-set builder (gate)",
+    "via": [
+     "kura-lora:overlay/schema/facts.d/lora.json"
+    ]
+   }
+  },
+  {
+   "id": "lora.caption",
+   "fact": "The caption of a teacher image",
+   "sot": {
+    "kind": "table",
+    "ref": "lora_caption"
+   },
+   "writer": {
+    "who": "the teacher-set builder",
+    "via": [
+     "kura-lora:overlay/schema/facts.d/lora.json"
+    ]
+   }
+  },
+  {
+   "id": "lora.policy",
+   "fact": "The teacher policy versions (what the gate excludes)",
+   "sot": {
+    "kind": "table",
+    "ref": "lora_policy"
+   },
+   "writer": {
+    "who": "the policy sync from the recipes repository",
+    "via": [
+     "kura-lora:overlay/schema/facts.d/lora.json"
+    ]
+   },
+   "other_places": [
+    {
+     "kind": "const",
+     "ref": "kura-lora:builders/claude_limits.py:EXACT",
+     "role": "legacy",
+     "until": "2026-12-31",
+     "why": "Claude's canon-minor name list is a code constant; it moves to policy rule rows (owner answers per picture are the only exclusions)"
+    }
+   ]
+  },
+  {
+   "id": "lora.recipe",
+   "fact": "A LoRA version's recipe (family, parameters)",
+   "sot": {
+    "kind": "table",
+    "ref": "lora_recipe"
+   },
+   "writer": {
+    "who": "the recipe sync from the recipes repository",
+    "via": [
+     "kura-lora:overlay/schema/facts.d/lora.json"
+    ]
+   }
+  },
+  {
+   "id": "lora.scope_stat",
+   "fact": "Counts of candidate posts per tag/pool scope for a policy",
+   "sot": {
+    "kind": "table",
+    "ref": "lora_scope_stat"
+   },
+   "writer": {
+    "who": "the scope statistics job",
+    "via": [
+     "kura-lora:overlay/schema/facts.d/lora.json"
+    ]
+   }
+  },
+  {
+   "id": "lora.evaluation",
+   "fact": "Judgements of a LoRA version against another (verdict, findings, images)",
+   "sot": {
+    "kind": "table",
+    "ref": "lora_evaluation"
+   },
+   "writer": {
+    "who": "the LoRA system API",
+    "via": [
+     "kura-lora:overlay/schema/facts.d/lora.json"
+    ]
+   }
+  },
+  {
+   "id": "lora.deployment",
+   "fact": "Where a LoRA version was put into use or taken out (preset, wildcard, auto)",
+   "sot": {
+    "kind": "table",
+    "ref": "lora_deployment"
+   },
+   "writer": {
+    "who": "the LoRA system API",
+    "via": [
+     "kura-lora:overlay/schema/facts.d/lora.json"
+    ]
+   }
+  },
+  {
+   "id": "post.tags",
+   "fact": "Which tags a post has now",
+   "sot": {
+    "kind": "table",
+    "ref": "post_tag"
+   },
+   "writer": {
+    "who": "every tag write path of Kura: a person editing a post or tag (posts/tags API, review answers), the auto-tag completion, upload, the count policy, the duplicate merge, and old one-off backfills; the one-time origin backfill (0240, #173 (A)) writes only the origin columns, from post_tag_audit; #238 stage 2's move of the tagger's character rows to candidates and its undo (scripts/character_candidate_move.py, recorded in character_candidate_move)",
+    "via": [
+     "api/routers/posts.py",
+     "api/routers/tags.py",
+     "api/routers/upload.py",
+     "api/services/human_review.py",
+     "api/services/tagging.py",
+     "api/services/tags.py",
+     "scripts/count_policy_apply.py",
+     "scripts/merge_duplicate_posts.py",
+     "scripts/legacy/backfill_post_tag_locked.py",
+     "scripts/legacy/derive_copyright_implications.py",
+     "scripts/post_tag_origin_backfill.py",
+     "api/alembic/versions/0263_tag_policy_event.py",
+     "scripts/character_candidate_move.py",
+     "api/services/source_declaration_tags.py"
+    ]
+   },
+   "readers": [
+    "api/read_models/post_listing.py",
+    "api/tagger_core/gt_sync.py",
+    "tagger/reconciler.py"
+   ],
+   "other_places": [
+    {
+     "kind": "column",
+     "ref": "tag.post_count",
+     "role": "cache",
+     "from": "statement triggers tag_post_count_ins_stmt / tag_post_count_del_stmt on post_tag (baseline 0186): the count of posts per tag"
+    },
+    {
+     "kind": "table",
+     "ref": "post_category_count",
+     "role": "cache",
+     "from": "statement triggers on post_tag and row triggers on tag (0247, generalised in 0254: post_category_count_*), rebuilt by scripts/character_count_reconcile.py — per post, how many of its tags are in each counted category (post_category_count_category: character, artist); post_character_count is its character view"
+    },
+    {
+     "kind": "table",
+     "ref": "tag_representative",
+     "role": "cache",
+     "from": "scripts/tag_representative_refresh.py (0252): up to four representative posts per tag chosen from post_tag; the reader re-checks visibility"
+    }
+   ]
+  },
+  {
+   "id": "post.tag_change",
+   "fact": "Each change of a post's tags, with who made it (human or machine) and from where",
+   "sot": {
+    "kind": "table",
+    "ref": "post_tag_audit"
+   },
+   "writer": {
+    "who": "the same tag write paths, one audit row per changed post in the same transaction; a tag merge records each source absent pin it retires (pin_clear:<source>)",
+    "via": [
+     "api/routers/posts.py",
+     "api/services/human_review.py",
+     "api/services/tagging.py",
+     "scripts/count_policy_apply.py",
+     "scripts/merge_duplicate_posts.py",
+     "api/routers/tags.py",
+     "api/services/source_declaration_tags.py"
+    ]
+   },
+   "readers": [
+    "api/tagger_core/gt_sync.py"
+   ]
+  },
+  {
+   "id": "post.tag_claim",
+   "fact": "Which source (a model version or a person) claims which tag on which post, and since when",
+   "sot": {
+    "kind": "table",
+    "ref": "claim_storage.claim"
+   },
+   "writer": {
+    "who": "the auto-tag completion through the claim storage service (the legacy view post_tag_actor_claim is its adapter); once, the copy from the legacy claim table",
+    "via": [
+     "api/claim_storage/",
+     "api/services/tagging.py"
+    ]
+   }
+  },
+  {
+   "id": "post.tag_claimant",
+   "fact": "The exact source identities that claim tags, as the legacy rows named them",
+   "sot": {
+    "kind": "table",
+    "ref": "claim_storage.actor"
+   },
+   "writer": {
+    "who": "the claim storage service, adding an identity the first time a claim names it",
+    "via": [
+     "api/claim_storage/",
+     "api/services/tagging.py"
+    ]
+   }
+  },
+  {
+   "id": "tag.tag",
+   "fact": "A tag: its category and description",
+   "sot": {
+    "kind": "table",
+    "ref": "tag"
+   },
+   "writer": {
+    "who": "the tags API and tag creation on first use; seed categories by migration; the collector restore; description and category scripts",
+    "via": [
+     "api/routers/tags.py",
+     "api/services/tags.py",
+     "api/collector/label_service.py",
+     "api/collector/restore.py",
+     "scripts/apply_tag_descriptions.py",
+     "scripts/legacy/backfill_tag_categories.py",
+     "scripts/legacy/derive_copyright_implications.py",
+     "api/alembic/versions/0016_seed_tag_categories.py",
+     "api/alembic/versions/0019_gender_breast_categories.py",
+     "api/alembic/versions/0020_nipple_state_to_breast.py",
+     "api/alembic/versions/0021_drop_gender_add_genitals.py",
+     "api/alembic/versions/0022_genitals_breast_more_tags.py",
+     "api/alembic/versions/0059_pose_sex_position_categories.py",
+     "api/alembic/versions/0280_tag_description_provenance.py"
+    ]
+   }
+  },
+  {
+   "id": "tag.category",
+   "fact": "The tag categories (name, color, order)",
+   "sot": {
+    "kind": "table",
+    "ref": "tag_category"
+   },
+   "writer": {
+    "who": "migrations that seed and reshape the categories",
+    "via": [
+     "api/alembic/versions/0016_seed_tag_categories.py",
+     "api/alembic/versions/0019_gender_breast_categories.py",
+     "api/alembic/versions/0021_drop_gender_add_genitals.py",
+     "api/alembic/versions/0059_pose_sex_position_categories.py"
+    ]
+   },
+   "readers": [
+    "api/routers/tags.py"
+   ]
+  },
+  {
+   "id": "tag.name",
+   "fact": "The names of a tag (its primary name and aliases)",
+   "sot": {
+    "kind": "table",
+    "ref": "tag_name"
+   },
+   "writer": {
+    "who": "the tags API and tag creation on first use; old one-off naming scripts",
+    "via": [
+     "api/routers/tags.py",
+     "api/services/tags.py",
+     "scripts/legacy/derive_copyright_implications.py",
+     "scripts/legacy/localize_tag_names_ja.py"
+    ]
+   }
+  },
+  {
+   "id": "tag.localization",
+   "fact": "A tag's display name per locale",
+   "sot": {
+    "kind": "table",
+    "ref": "tag_localization"
+   },
+   "writer": {
+    "who": "the tags API and the localization service",
+    "via": [
+     "api/routers/tags.py",
+     "api/services/tag_localization.py"
+    ]
+   }
+  },
+  {
+   "id": "tag.implication",
+   "fact": "Which tag implies which other tag",
+   "sot": {
+    "kind": "rows",
+    "ref": "tag_policy_event",
+    "where": "kind implies / implies_removed"
+   },
+   "writer": {
+    "who": "a person or the lead, one event per implication added / removed (0263, #294)",
+    "via": [
+     "api/alembic/versions/0263_tag_policy_event.py"
+    ]
+   },
+   "readers": [
+    "api/services/tags.py",
+    "api/routers/posts.py"
+   ],
+   "moving_to": "the tag policy events of the tagger design survey (docs/notes/design-survey-kura-cc-tagger.md 2.2)",
+   "other_places": [
+    {
+     "kind": "table",
+     "ref": "tag_implication",
+     "role": "derived",
+     "from": "tag_policy_apply, the trigger on tag_policy_event (0263): the implications now; tag_implication_expand (post_tag's insert) adds the children on every path"
+    }
+   ]
+  },
+  {
+   "id": "tag.relation",
+   "fact": "Pairs of tags that are related or mutually exclusive",
+   "sot": {
+    "kind": "table",
+    "ref": "tag_relation"
+   },
+   "writer": {
+    "who": "the tags API",
+    "via": [
+     "api/routers/tags.py"
+    ]
+   }
+  },
+  {
+   "id": "tag.link",
+   "fact": "External accounts and links of a tag (artist accounts, shops) and the pool each resolves to",
+   "sot": {
+    "kind": "table",
+    "ref": "tag_link"
+   },
+   "writer": {
+    "who": "the tags API; once, the artist link sync and migration 0063",
+    "via": [
+     "api/routers/tags.py",
+     "scripts/legacy/sync_artist_links.py",
+     "api/alembic/versions/0063_tag_link_pool_id.py"
+    ]
+   }
+  },
+  {
+   "id": "tag.merge_identity",
+   "fact": "Which tag was merged into which, as immutable identity edges",
+   "sot": {
+    "kind": "table",
+    "ref": "tag_merge_identity"
+   },
+   "writer": {
+    "who": "the tag merge in the tags API",
+    "via": [
+     "api/routers/tags.py"
+    ]
+   }
+  },
+  {
+   "id": "tag.policy",
+   "fact": "A tag's effect on the archive: hidden from listings, excluded from learning",
+   "sot": {
+    "kind": "table",
+    "ref": "tag_policy"
+   },
+   "writer": {
+    "who": "the owner's rulings, applied by the read-model schemas that migrations 0218 and 0219 run",
+    "via": [
+     "api/read_models/learning_exclusion.sql",
+     "api/read_models/post_listing_v2.sql",
+     "api/read_models/learning_exclusion.py",
+     "api/read_models/post_listing.py",
+     "api/alembic/versions/0218_post_listing_visibility.py",
+     "api/alembic/versions/0219_post_learning_exclusion.py",
+     "api/alembic/versions/0268_age_tag.py"
+    ]
+   },
+   "readers": [
+    "api/read_models/post_listing.py",
+    "api/tagger_core/post_exclusion.py"
+   ]
+  },
+  {
+   "id": "tag.learning_exclusion_name",
+   "fact": "Tag names whose tags are never chosen for learning (the opt-out tag and the youth tags)",
+   "sot": {
+    "kind": "table",
+    "ref": "tag_policy_name_rule"
+   },
+   "writer": {
+    "who": "the owner's ruling, applied by the learning exclusion schema of migration 0219",
+    "via": [
+     "api/read_models/learning_exclusion.sql",
+     "api/read_models/learning_exclusion.py",
+     "api/alembic/versions/0219_post_learning_exclusion.py",
+     "api/alembic/versions/0268_age_tag.py"
+    ]
+   },
+   "other_places": [
+    {
+     "kind": "column",
+     "ref": "tag_policy.exclude_from_learning",
+     "role": "derived",
+     "from": "trigger on tag_name in api/read_models/learning_exclusion.sql: every tag carrying a ruled name gets a policy row"
+    },
+    {
+     "kind": "table",
+     "ref": "post_learning_exclusion",
+     "role": "derived",
+     "from": "post_learning_exclusion_refresh and its triggers (api/read_models/learning_exclusion.sql): posts carrying an excluding tag or in a pool of tagger_auto_exclude_pool"
+    }
+   ]
+  },
+  {
+   "id": "tagger.config",
+   "fact": "The tagger's governed numbers (GT floors, precision and recall floors, deploy lift)",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_config"
+   },
+   "writer": {
+    "who": "migrations that set the values, and tagger_governed_set_config (0098) from the tagger settings API",
+    "via": [
+     "api/tagger_core/config.py",
+     "api/routers/pools.py",
+     "api/alembic/versions/0098_tagger_config.py",
+     "api/alembic/versions/0102_tagger_config_min_gt_positive.py",
+     "api/alembic/versions/0106_tagger_global_gt_and_candidate.py",
+     "api/alembic/versions/0109_tagger_config_min_gt_negative.py",
+     "api/alembic/versions/0125_tagger_config_p_deploy_floors.py",
+     "api/alembic/versions/0133_min_net_fp_removed.py",
+     "api/alembic/versions/0144_tagger_config_regression_confidence_z.py",
+     "api/alembic/versions/0217_min_incumbent_fp_reduction.py",
+     "api/alembic/versions/0275_age_tag_score.py"
+    ]
+   },
+   "readers": [
+    "tagger/reconciler.py",
+    "tagger/auto_review.py"
+   ]
+  },
+  {
+   "id": "tagger.expected_worker",
+   "fact": "Which hosts are expected to run a tagger worker, with which profile and provider",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_expected_worker"
+   },
+   "writer": {
+    "who": "the worker setup script and migrations",
+    "via": [
+     "scripts/tagger_worker_setup.py",
+     "api/alembic/versions/0071_tagger_expected_worker.py",
+     "api/alembic/versions/0074_tagger_expected_worker_gpu_fleet.py",
+     "api/alembic/versions/0120_tagger_fleet_expected_provider.py",
+     "api/alembic/versions/0126_tagger_fleet_opportunistic_hosts.py"
+    ]
+   },
+   "readers": [
+    "api/routers/tagging.py",
+    "tagger/health.py"
+   ]
+  },
+  {
+   "id": "tagger.auto_exclude_pool",
+   "fact": "Pools the owner excluded from auto-tagging and learning, with why (not_useful / quality / ai_generated / other) and who decided",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_auto_exclude_pool"
+   },
+   "writer": {
+    "who": "the owner's toggle in the pools API",
+    "via": [
+     "api/routers/pools.py",
+     "api/alembic/versions/0261_pool_exclusion_reason.py"
+    ]
+   },
+   "other_places": [
+    {
+     "kind": "table",
+     "ref": "tagger_auto_exclude_pool_event",
+     "role": "derived",
+     "from": "api/routers/pools.py: one row per toggle, written in the same transaction as the row (0261, #292) — the history a toggle would otherwise overwrite"
+    }
+   ]
+  },
+  {
+   "id": "tagger.producer_threshold",
+   "fact": "The default threshold of each producer (model) per tag category",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_producer_threshold"
+   },
+   "writer": {
+    "who": "migration 0138, and the cl2 release publisher for its own row",
+    "via": [
+     "tagger/cl2_publish.py",
+     "api/alembic/versions/0138_tag_decisions_as_rows.py"
+    ]
+   }
+  },
+  {
+   "id": "tagger.tag_rule",
+   "fact": "How a producer's output for one tag is adopted (threshold, hold band, may add, may remove, condition)",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_tag_rule"
+   },
+   "writer": {
+    "who": "migration 0138 and the character GT seeding",
+    "via": [
+     "scripts/archive/tagger/seed_char_gt_from_pools.py",
+     "api/alembic/versions/0138_tag_decisions_as_rows.py"
+    ]
+   }
+  },
+  {
+   "id": "tagger.tag_condition",
+   "fact": "Named conditions on a post's tags that a tag rule can require",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_tag_condition"
+   },
+   "writer": {
+    "who": "migration 0138",
+    "via": [
+     "api/alembic/versions/0138_tag_decisions_as_rows.py"
+    ]
+   }
+  },
+  {
+   "id": "tagger.tag_exclusion",
+   "fact": "Pairs of tags the tagger must not output together, under a condition",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_tag_exclusion"
+   },
+   "writer": {
+    "who": "migration 0138",
+    "via": [
+     "api/alembic/versions/0138_tag_decisions_as_rows.py"
+    ]
+   }
+  },
+  {
+   "id": "tagger.tag_source",
+   "fact": "Which base model decides each tag, at which threshold, on which evidence",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_tag_source"
+   },
+   "writer": {
+    "who": "the owner's per-tag base ruling, recorded by hand through tagger_governed_record_tag_source",
+    "via": [
+     "api/alembic/versions/0223_tagger_tag_source.py"
+    ]
+   }
+  },
+  {
+   "id": "tagging.priority",
+   "fact": "Declarations of which posts or tags are tagged first",
+   "sot": {
+    "kind": "table",
+    "ref": "tagging_priority"
+   },
+   "writer": {
+    "who": "a person, through tagger_governed_set_tagging_priority / tagger_governed_withdraw_tagging_priority",
+    "via": [
+     "api/alembic/versions/0234_tagging_priority.py"
+    ]
+   },
+   "other_places": [
+    {
+     "kind": "column",
+     "ref": "post_tagging_work.priority",
+     "role": "derived",
+     "from": "tagger_governed_refresh_tagging_priority (0234), run by api/tagger_core/tagging_priority.py"
+    }
+   ]
+  },
+  {
+   "id": "tagger.gt_label",
+   "fact": "The labels the tagger learns from, per post and tag (present or absent, with source)",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_gt_label"
+   },
+   "writer": {
+    "who": "gt_sync from the human pins and the character pool seeding, through the governed GT functions; the tag merge and post deletion through theirs",
+    "via": [
+     "api/tagger_core/gt_sync.py",
+     "scripts/archive/tagger/seed_char_gt_from_pools.py",
+     "api/routers/tags.py",
+     "api/routers/posts.py",
+     "scripts/merge_duplicate_posts.py",
+     "api/alembic/versions/0096_tagger_gt_label_governed.py",
+     "api/alembic/versions/0106_tagger_global_gt_and_candidate.py",
+     "api/alembic/versions/0113_gt_upsert_ok_only.py",
+     "api/alembic/versions/0114_gt_purge_ineligible.py",
+     "api/alembic/versions/0116_pins_neg_gt_ok_only.py",
+     "api/alembic/versions/0121_pos_gt_from_present_pins.py",
+     "api/alembic/versions/0122_pin_gt_owner_and_governed_retract.py",
+     "api/alembic/versions/0136_conflict_targets_follow_the_new_keys.py",
+     "api/alembic/versions/0151_gt_label_pool_seed.py",
+     "api/alembic/versions/0163_gt_pin_sync_writes_only_changes.py",
+     "api/alembic/versions/0190_retire_verification_pool_gate.py",
+     "api/alembic/versions/0196_governed_merge_tag.py",
+     "api/alembic/versions/0211_delete_post_gt.py"
+    ]
+   },
+   "readers": [
+    "tagger/reconciler.py",
+    "tagger/learn.py"
+   ],
+   "moving_to": "the append-only label events of the tagger design survey (docs/notes/design-survey-kura-cc-tagger.md 2.3), of which this table becomes a view"
+  },
+  {
+   "id": "tagger.head_candidate",
+   "fact": "Tags the tagger considers learning a head for, and their current status",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_head_candidate"
+   },
+   "writer": {
+    "who": "the governed candidate functions, called by gt_sync, health, the character seeding, the reconciler, triage, auto review and the tag merge",
+    "via": [
+     "api/tagger_core/gt_sync.py",
+     "tagger/health.py",
+     "scripts/archive/tagger/seed_char_gt_from_pools.py",
+     "tagger/reconciler.py",
+     "tagger/vnext_triage.py",
+     "tagger/auto_review.py",
+     "tagger/candidate_publication.py",
+     "api/routers/tags.py",
+     "api/alembic/versions/0085_tagger_governed_head_candidate.py",
+     "api/alembic/versions/0101_tagger_registration_promotion.py",
+     "api/alembic/versions/0103_tagger_dismiss_head_candidate.py",
+     "api/alembic/versions/0105_purge_tagger_smoketest_pollution.py",
+     "api/alembic/versions/0106_tagger_global_gt_and_candidate.py",
+     "api/alembic/versions/0110_tagger_candidate_held.py",
+     "api/alembic/versions/0111_tagger_release_held.py",
+     "api/alembic/versions/0128_tagger_release_pool_provenance.py",
+     "api/alembic/versions/0137_reopen_promoted_without_head.py",
+     "api/alembic/versions/0139_artifact_kind_and_node_heads.py",
+     "api/alembic/versions/0140_deployable_head_one_definition.py",
+     "api/alembic/versions/0141_restore_security_definer.py",
+     "api/alembic/versions/0150_reopen_overdetected_candidate.py",
+     "api/alembic/versions/0155_candidate_event_ledger.py",
+     "api/alembic/versions/0196_governed_merge_tag.py",
+     "api/alembic/versions/0267_owner_learning_observations.py"
+    ]
+   }
+  },
+  {
+   "id": "tagger.candidate_transition",
+   "fact": "Each status change of a head candidate (held, released, dismissed, reopened)",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_candidate_event"
+   },
+   "writer": {
+    "who": "the governed transition functions of migration 0155, called by the reconciler, gt_sync and triage",
+    "via": [
+     "tagger/reconciler.py",
+     "api/tagger_core/gt_sync.py",
+     "tagger/vnext_triage.py",
+     "api/alembic/versions/0155_candidate_event_ledger.py",
+     "api/alembic/versions/0264_candidate_event_per_candidate.py",
+     "api/alembic/versions/0267_owner_learning_observations.py"
+    ]
+   },
+   "other_places": [
+    {
+     "kind": "column",
+     "ref": "tagger_head_candidate.status",
+     "role": "derived",
+     "from": "the same governed transition functions write the projection in the same transaction (0155 cutover step 1)"
+    }
+   ]
+  },
+  {
+   "id": "tagger.candidate_disposition",
+   "fact": "Rulings on a candidate tag: proceed, defer, dismiss, block, supersede, with reason and validity",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_candidate_disposition"
+   },
+   "writer": {
+    "who": "a person or the machine through tagger_governed_record_candidate_disposition; expiry through tagger_governed_expire_candidate_disposition",
+    "via": [
+     "api/routers/tagger.py",
+     "tagger/learn.py",
+     "tagger/reconciler.py",
+     "api/alembic/versions/0152_tagger_candidate_disposition.py",
+     "api/alembic/versions/0156_disposition_guard_keys_on_tag_id.py",
+     "api/alembic/versions/0227_disposition_condition_any.py"
+    ]
+   },
+   "readers": [
+    "tagger/reconciler.py"
+   ]
+  },
+  {
+   "id": "tagger.candidate_evaluation",
+   "fact": "Descriptive evaluations of a registered candidate against a review set's answers",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_candidate_evaluation"
+   },
+   "writer": {
+    "who": "the canonical evaluation service",
+    "via": [
+     "api/tagger_core/canonical_evaluation.py"
+    ]
+   },
+   "other_places": [
+    {
+     "kind": "env",
+     "ref": "KURA_REVIEW_SCORE_DIR",
+     "role": "legacy",
+     "until": "2026-12-31",
+     "why": "names the directory of frozen model scores per review set that the pools dashboard compares with current pins; scores have no table yet and move to the evaluation records"
+    }
+   ]
+  },
+  {
+   "id": "tagger.lifecycle_stage",
+   "fact": "Each move of a tag between tagger lifecycle stages, with reason and actor",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_lifecycle_event"
+   },
+   "writer": {
+    "who": "tagger_record_lifecycle_event through the lifecycle transitions module",
+    "via": [
+     "api/tagger_core/transitions.py",
+     "api/alembic/versions/0080_tagger_governed_lifecycle_ops.py",
+     "api/alembic/versions/0105_purge_tagger_smoketest_pollution.py"
+    ]
+   }
+  },
+  {
+   "id": "tagger.registration",
+   "fact": "A measured head offered for promotion and its review status",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_registration_request"
+   },
+   "writer": {
+    "who": "the registration API (tagger_governed_submit_registration) and auto review / candidate publication (status, promotion)",
+    "via": [
+     "api/routers/tagger.py",
+     "tagger/auto_review.py",
+     "tagger/candidate_publication.py",
+     "api/alembic/versions/0086_tagger_registration_governed.py",
+     "api/alembic/versions/0092_tagger_registration_idempotency.py",
+     "api/alembic/versions/0101_tagger_registration_promotion.py",
+     "api/alembic/versions/0105_purge_tagger_smoketest_pollution.py",
+     "api/alembic/versions/0132_registration_unique_per_measurement.py",
+     "api/alembic/versions/0135_bind_tagger_to_kura_tags.py",
+     "api/alembic/versions/0154_registration_review_class.py"
+    ]
+   }
+  },
+  {
+   "id": "tagger.measurement",
+   "fact": "Original training measurements as their callers reported them",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_measurement_anchor"
+   },
+   "writer": {
+    "who": "the measurement API through the measurement evidence service",
+    "via": [
+     "api/services/measurement_evidence.py"
+    ]
+   }
+  },
+  {
+   "id": "tagger.measurement_evidence",
+   "fact": "Qualification evidence submitted for an original measurement",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_measurement_evidence"
+   },
+   "writer": {
+    "who": "the measurement API through the measurement evidence service",
+    "via": [
+     "api/services/measurement_evidence.py"
+    ]
+   }
+  },
+  {
+   "id": "tagger.qualification_evidence",
+   "fact": "Qualification reports of a registration as their callers asserted them",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_qualification_evidence"
+   },
+   "writer": {
+    "who": "the qualification API through the qualification evidence service",
+    "via": [
+     "api/services/qualification_evidence.py"
+    ]
+   }
+  },
+  {
+   "id": "tagger.patch",
+   "fact": "A promoted or rejected head of a tag, by version: status, digest, why, metrics, GT, head type, weights",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_patch"
+   },
+   "writer": {
+    "who": "auto review and candidate publication through tagger_governed_upsert_patch; publish_release re-syncs the git patch files into it",
+    "via": [
+     "tagger/auto_review.py",
+     "tagger/candidate_publication.py",
+     "tagger/sync_patch_registry.py",
+     "tagger/publish_release.py",
+     "api/routers/tagger.py",
+     "api/alembic/versions/0077_tagger_lifecycle_statemachine.py",
+     "api/alembic/versions/0087_tagger_governed_publish.py",
+     "api/alembic/versions/0089_tagger_patch_content_head_blob.py",
+     "api/alembic/versions/0093_tagger_patch_updated_at.py",
+     "api/alembic/versions/0105_purge_tagger_smoketest_pollution.py",
+     "api/alembic/versions/0136_conflict_targets_follow_the_new_keys.py"
+    ]
+   },
+   "readers": [
+    "api/routers/tagger.py",
+    "api/services/dashboard_learning.py"
+   ],
+   "other_places": [
+    {
+     "kind": "file",
+     "ref": "tagger/patches/*/v*.json",
+     "role": "legacy",
+     "until": "2026-12-31",
+     "why": "auto review writes each version to git first and sync_patch_registry mirrors it into the table; the release build reads the files, so the table must become what auto review writes and the build reads"
+    },
+    {
+     "kind": "file",
+     "ref": "tagger/patches/content_heads.json",
+     "role": "legacy",
+     "until": "2026-12-31",
+     "why": "the two hand-trained content heads are registered from this file by sync_patch_registry; they move to rows with their weights"
+    },
+    {
+     "kind": "file",
+     "ref": "tagger/patches/MANIFEST.json",
+     "role": "legacy",
+     "until": "2026-12-31",
+     "why": "the hand-curated list of logit patches the base-model build merges lives in git; it moves to a per-patch inclusion in the database that build_release reads"
+    }
+   ],
+   "moving_to": "tagger_patch as the only place of a head version, written by promotion and read by the build"
+  },
+  {
+   "id": "tagger.head_policy",
+   "fact": "How a promoted head is applied (artifact, threshold, mode, gates)",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_head_policy"
+   },
+   "writer": {
+    "who": "auto review and candidate publication through tagger_governed_upsert_head_policy; once, the head policy backfill",
+    "via": [
+     "tagger/auto_review.py",
+     "tagger/candidate_publication.py",
+     "scripts/backfill_head_policy.py",
+     "api/alembic/versions/0134_head_policy.py",
+     "api/alembic/versions/0136_conflict_targets_follow_the_new_keys.py"
+    ]
+   },
+   "readers": [
+    "tagger/head_policy.py",
+    "api/services/tagging.py"
+   ]
+  },
+  {
+   "id": "tagger.artifact",
+   "fact": "Byte objects the tagger knows by digest (size and kind)",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_artifact"
+   },
+   "writer": {
+    "who": "whoever pins bytes: the tagger API, auto review, the release publishers, the head policy backfill",
+    "via": [
+     "api/routers/tagger.py",
+     "tagger/auto_review.py",
+     "tagger/cl2_publish.py",
+     "tagger/register_ensemble.py",
+     "scripts/backfill_head_policy.py",
+     "api/alembic/versions/0139_artifact_kind_and_node_heads.py",
+     "api/alembic/versions/0142_no_identity_without_bytes.py"
+    ]
+   }
+  },
+  {
+   "id": "tagger.release",
+   "fact": "Built tagger releases (base model, patch set, model bytes)",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_release"
+   },
+   "writer": {
+    "who": "the release publishers through tagger_governed_publish_release (0087)",
+    "via": [
+     "tagger/publish_release.py",
+     "tagger/cl2_publish.py",
+     "tagger/register_ensemble.py",
+     "api/alembic/versions/0087_tagger_governed_publish.py"
+    ]
+   }
+  },
+  {
+   "id": "tagger.active_release",
+   "fact": "Which release the workers run now",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_release_active"
+   },
+   "writer": {
+    "who": "the release publishers through tagger_governed_publish_release, in the same transaction as the release; the fresh-install baseline seeds the empty pointer",
+    "via": [
+     "tagger/publish_release.py",
+     "tagger/cl2_publish.py",
+     "tagger/register_ensemble.py",
+     "scripts/schema_baseline.py",
+     "api/alembic/versions/0052_tagger_registry.py",
+     "api/alembic/versions/0087_tagger_governed_publish.py"
+    ]
+   },
+   "readers": [
+    "api/routers/tagger.py",
+    "api/services/dashboard_summary.py"
+   ]
+  },
+  {
+   "id": "tagger.release_manifest",
+   "fact": "The whole ensemble a release is made of, identified by its digest",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_release_manifest"
+   },
+   "writer": {
+    "who": "the ensemble publishers",
+    "via": [
+     "tagger/register_ensemble.py",
+     "tagger/cl2_publish.py",
+     "tagger/character_inheritance.py"
+    ]
+   }
+  },
+  {
+   "id": "tagger.release_component",
+   "fact": "The components (models, heads, parameters) of each release manifest",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_release_component"
+   },
+   "writer": {
+    "who": "the ensemble publishers",
+    "via": [
+     "tagger/register_ensemble.py",
+     "tagger/cl2_publish.py",
+     "tagger/character_inheritance.py"
+    ]
+   }
+  },
+  {
+   "id": "tagger.node_release",
+   "fact": "Which release each host reports it runs, and whether it verified it",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_node_state"
+   },
+   "writer": {
+    "who": "the workers' reports through the tagger API and the auto-tag completion",
+    "via": [
+     "api/routers/tagger.py",
+     "api/services/tagging.py"
+    ]
+   }
+  },
+  {
+   "id": "tagger.node_head",
+   "fact": "Which heads each host reports it loaded",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_node_head"
+   },
+   "writer": {
+    "who": "the workers' reports through the tagger API",
+    "via": [
+     "api/routers/tagger.py"
+    ]
+   }
+  },
+  {
+   "id": "tagger.review_set",
+   "fact": "A frozen review set registered for the owner's answers (its document, tag, purpose)",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_review_set"
+   },
+   "writer": {
+    "who": "the review set registry through tagger_register_review_set",
+    "via": [
+     "api/services/review_set_registry.py",
+     "api/alembic/versions/0203_review_set_registry.py",
+     "api/alembic/versions/0216_review_catalog.py"
+    ]
+   },
+   "readers": [
+    "api/services/dashboard_review_catalog.py",
+    "api/services/age_pending.py"
+   ],
+   "other_places": [
+    {
+     "kind": "table",
+     "ref": "tagger_review_set_member",
+     "role": "derived",
+     "from": "tagger_register_review_set (0203) normalizes the members of the set's document"
+    },
+    {
+     "kind": "table",
+     "ref": "tagger_review_lora_origin",
+     "role": "legacy",
+     "until": "2026-12-31",
+     "why": "the pre-catalog mark of sets that came from LoRA findings; the catalog's tagger_review_set.origin holds it and readers fall back only without the catalog"
+    },
+    {
+     "kind": "env",
+     "ref": "KURA_REVIEW_QUEUE_DIR",
+     "role": "legacy",
+     "until": "2026-12-31",
+     "why": "names the directory of review set files read before the registry was activated; after activation they are never consulted"
+    },
+    {
+     "kind": "env",
+     "ref": "KURA_REVIEW_LORA_ORIGINS_PATH",
+     "role": "legacy",
+     "until": "2026-12-31",
+     "why": "names the file of LoRA-findings set digests read when neither the catalog nor tagger_review_lora_origin exists"
+    },
+    {
+     "kind": "env",
+     "ref": "KURA_REVIEW_KIND_MARKS",
+     "role": "legacy",
+     "until": "2026-12-31",
+     "why": "names the file where the refill writes each recheck set's real kind, because tagger_register_review_set admits only historical_human_training; it moves to the set's provenance kind with the owner-run upgrade that widens the function"
+    },
+    {
+     "kind": "env",
+     "ref": "KURA_REVIEW_REFILL_MADE",
+     "role": "legacy",
+     "until": "2026-12-31",
+     "why": "names the file listing the sets the refill registered (so only those are retired to make room); it moves to the set's origin in the table"
+    },
+    {
+     "kind": "env",
+     "ref": "KURA_REVIEW_REQUEST_DIR",
+     "role": "legacy",
+     "until": "2026-12-31",
+     "why": "names the directory of operator requests that point at frozen review sets; requests have no table yet"
+    },
+    {
+     "kind": "table",
+     "ref": "tagger_review_set_completion",
+     "role": "derived",
+     "from": "statement trigger tagger_review_set_completion on tagger_human_review_event (0251): a set's completion time once every member has an answer"
+    }
+   ]
+  },
+  {
+   "id": "tagger.review_set_retirement",
+   "fact": "Review sets retired from the owner's queue, by whom and when",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_review_set_retirement"
+   },
+   "writer": {
+    "who": "the review reselection and the refill",
+    "via": [
+     "api/services/review_reselection.py",
+     "api/tagger_core/review_refill.py"
+    ]
+   }
+  },
+  {
+   "id": "tagger.review_cohort",
+   "fact": "Which review snapshots belong to a base-switch or an independent holdout cohort",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_review_cohort"
+   },
+   "writer": {
+    "who": "the owner-run review catalog upgrade",
+    "via": [
+     "scripts/archive/review_catalog_upgrade.py"
+    ]
+   }
+  },
+  {
+   "id": "censor.annotation",
+   "fact": "Censored regions marked on a post (type, shape, geometry, mask)",
+   "sot": {
+    "kind": "table",
+    "ref": "censor_annotation"
+   },
+   "writer": {
+    "who": "the censor API (the annotation screen and the censor-check skill through it)",
+    "via": [
+     "api/routers/censor.py"
+    ]
+   },
+   "readers": [
+    "scripts/export_censor_gt.py"
+   ]
+  },
+  {
+   "id": "censor.pair",
+   "fact": "Pairs of the same artwork, one censored and one uncensored",
+   "sot": {
+    "kind": "table",
+    "ref": "censor_pair"
+   },
+   "writer": {
+    "who": "the twin import (scripts/censor_twins.py); the house's pair-assignment pipeline outside the product",
+    "via": [
+     "scripts/censor_twins.py"
+    ]
+   },
+   "readers": [
+    "api/routers/censor.py"
+   ]
+  },
+  {
+   "id": "censor.pair_search_scope",
+   "fact": "Pools the censor pair search covers",
+   "sot": {
+    "kind": "table",
+    "ref": "censor_pair_search_scope"
+   },
+   "writer": {
+    "who": "a person, through the censor API",
+    "via": [
+     "api/routers/censor.py"
+    ]
+   }
+  },
+  {
+   "id": "censor.twin_verdict",
+   "fact": "The vision model's verdict on each candidate censored/uncensored twin",
+   "sot": {
+    "kind": "table",
+    "ref": "censor_twin_verdict"
+   },
+   "writer": {
+    "who": "the twin import",
+    "via": [
+     "scripts/censor_twins.py"
+    ]
+   }
+  },
+  {
+   "id": "post.age_question",
+   "fact": "That someone asked the owner to check a post's age, with the grounds (where in the picture, or which list) — or withdrew the question",
+   "sot": {
+    "kind": "table",
+    "ref": "age_question"
+   },
+   "writer": {
+    "who": "workers, judges and gates through POST /api/age/questions (the database refuses a post answered not_child and an age doubt without a picture ground); the owner's not_child answer withdraws it",
+    "via": [
+     "api/routers/age.py",
+     "scripts/age_import.py",
+     "api/alembic/versions/0235_age_question.py",
+     "api/alembic/versions/0236_age_no_reask.py",
+     "api/alembic/versions/0269_age_answer_retract.py"
+    ]
+   },
+   "readers": [
+    "api/routers/age.py"
+   ],
+   "other_places": [
+    {
+     "kind": "file",
+     "ref": "api/services/age_pending.py:DECLARATION",
+     "role": "legacy",
+     "until": "2026-12-31",
+     "why": "the tag-findings lists named in AGE_SOURCES.json and CHILD_SETS_WITHDRAWN.json were moved by scripts/age_import.py; nothing reads them for the gate since 1.488.0 — left only for the record"
+    }
+   ]
+  },
+  {
+   "id": "owner.accounts",
+   "fact": "Which Kura accounts are the owner's (the only ones whose answers settle an age)",
+   "sot": {
+    "kind": "table",
+    "ref": "kura_owner"
+   },
+   "writer": {
+    "who": "a migration (0235 seeded users 1 and 2); a change is an owner decision",
+    "via": [
+     "api/alembic/versions/0235_age_question.py"
+    ]
+   },
+   "readers": [
+    "api/routers/age.py",
+    "api/routers/characters.py"
+   ],
+   "other_places": [
+    {
+     "kind": "env",
+     "ref": "KURA_OWNER_USER_ID",
+     "role": "legacy",
+     "until": "2027-01-31",
+     "why": "the operator settings screen still names the owner by this setting; it should read kura_owner (#198)",
+     "task": 198
+    }
+   ]
+  },
+  {
+   "id": "character.roster",
+   "fact": "The characters the presets and LoRAs name (key and label; no age in it)",
+   "sot": {
+    "kind": "table",
+    "ref": "kura_character"
+   },
+   "writer": {
+    "who": "the character intake (today the one-time import); POST /api/characters registers a character by its Kura tag (identity only)",
+    "via": [
+     "scripts/age_import.py",
+     "api/alembic/versions/0235_age_question.py",
+     "scripts/character_import.py",
+     "api/routers/characters.py"
+    ]
+   },
+   "readers": [
+    "api/routers/characters.py"
+   ]
+  },
+  {
+   "id": "character.age_question",
+   "fact": "A worker's finding about a character's canon age (school year, age, source, design sheet, not human) put to the owner",
+   "sot": {
+    "kind": "table",
+    "ref": "character_age_question"
+   },
+   "writer": {
+    "who": "workers through POST /api/characters/{key}/questions (refused for a character answered not_minor)",
+    "via": [
+     "api/routers/characters.py",
+     "scripts/age_import.py",
+     "api/alembic/versions/0235_age_question.py",
+     "api/alembic/versions/0236_age_no_reask.py",
+     "api/alembic/versions/0269_age_answer_retract.py"
+    ]
+   },
+   "readers": [
+    "api/routers/characters.py"
+   ]
+  },
+  {
+   "id": "character.age_verdict",
+   "fact": "Whether a character is a minor in canon, as the owner answered it (minor / not_minor / unknown)",
+   "sot": {
+    "kind": "table",
+    "ref": "character_age_answer"
+   },
+   "writer": {
+    "who": "the owner only, through character_age_answer_record (the database checks kura_owner)",
+    "via": [
+     "api/routers/characters.py",
+     "scripts/age_import.py",
+     "api/alembic/versions/0235_age_question.py",
+     "api/alembic/versions/0236_age_no_reask.py"
+    ]
+   },
+   "readers": [
+    "api/routers/characters.py"
+   ]
+  },
+  {
+   "id": "character.lora",
+   "fact": "Which LoRAs a character uses (with the weight), linked and unlinked with who and why — the families shown for a character are derived from these by the view character_families (0238)",
+   "sot": {
+    "kind": "table",
+    "ref": "kura_character_lora"
+   },
+   "writer": {
+    "who": "the character intake through kura_character_link_lora / kura_character_unlink_lora",
+    "via": [
+     "scripts/character_import.py",
+     "api/alembic/versions/0238_character_lora.py"
+    ]
+   },
+   "readers": [
+    "api/alembic/versions/0238_character_lora.py"
+   ]
+  },
+  {
+   "id": "character.words_family",
+   "fact": "In which model family a character can be drawn from words alone (claimed, verified with evidence, or withdrawn)",
+   "sot": {
+    "kind": "table",
+    "ref": "character_words_family"
+   },
+   "writer": {
+    "who": "whoever checks it, through character_words_family_record",
+    "via": [
+     "scripts/character_import.py",
+     "api/alembic/versions/0238_character_lora.py"
+    ]
+   },
+   "readers": [
+    "api/alembic/versions/0238_character_lora.py"
+   ]
+  },
+  {
+   "id": "character.era",
+   "fact": "A character's clothing era (kura-comfy's era axis value, e.g. 和装), read by the preset through the export",
+   "sot": {
+    "kind": "table",
+    "ref": "character_era"
+   },
+   "writer": {
+    "who": "a signed-in user or agent, through PUT /api/comfy/characters/{key}/era (who and why kept)",
+    "via": [
+     "api/routers/comfy_export.py",
+     "api/alembic/versions/0279_character_era.py"
+    ]
+   },
+   "readers": [
+    "api/routers/comfy_export.py"
+   ]
+  },
+  {
+   "id": "post.observation",
+   "fact": "What was found looking at a picture — by a person, an agent's eye or a judge (observer_kind): body region, attribute, identity, relation, pose, scene, object, and the teacher-choice facts (concept, core_clear, teacher_pick, judge); retractions as new rows; a person's row takes precedence in the agent/judge views",
+   "sot": {
+    "kind": "table",
+    "ref": "observation"
+   },
+   "writer": {
+    "who": "observation_record only (the API derives observer and observer_kind from the caller); human_observation_record writes a person's row through it; the one-time moves from Kura 1.0 and from the eye files",
+    "via": [
+     "scripts/human_observation_import.py",
+     "api/alembic/versions/0239_human_observation.py",
+     "api/alembic/versions/0243_observation.py"
+    ]
+   },
+   "readers": [
+    "scripts/human_observation_import.py"
+   ]
+  },
+  {
+   "id": "dashboard.feedback",
+   "fact": "The owner's feedback on a dashboard screen (what to change, from the evaluation screen)",
+   "sot": {
+    "kind": "table",
+    "ref": "dashboard_feedback"
+   },
+   "writer": {
+    "who": "the owner's session through the dashboard evaluation route",
+    "via": [
+     "api/routers/dashboard_evaluation.py"
+    ]
+   },
+   "readers": [
+    "api/routers/dashboard_evaluation.py"
+   ],
+   "task": 198
+  },
+  {
+   "id": "account.user",
+   "fact": "A Kura account (name, rank, password revision)",
+   "sot": {
+    "kind": "table",
+    "ref": "user"
+   },
+   "writer": {
+    "who": "sign-up and the human login (api/human_login.py)",
+    "via": [
+     "api/human_login.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "account.token",
+   "fact": "An account's API tokens (agents and workers sign with them)",
+   "sot": {
+    "kind": "table",
+    "ref": "user_token"
+   },
+   "writer": {
+    "who": "worker setup issues a worker's token (other token writes go through the ORM)",
+    "via": [
+     "scripts/tagger_worker_setup.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "account.human_login_key",
+   "fact": "The one-time keys a person signs in with (the human login)",
+   "sot": {
+    "kind": "table",
+    "ref": "human_login_key"
+   },
+   "writer": {
+    "who": "api/human_login.py",
+    "via": [
+     "api/human_login.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "kura.switch",
+   "fact": "Named on/off switches the product reads at run time (e.g. the censor twin pass)",
+   "sot": {
+    "kind": "table",
+    "ref": "kura_switch"
+   },
+   "writer": {
+    "who": "the route that owns each switch; created by migration",
+    "via": [
+     "api/alembic/versions/",
+     "api/routers/censor_twins.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "pool.record",
+   "fact": "A pool: its identity, cover, visibility, version and timestamps",
+   "sot": {
+    "kind": "table",
+    "ref": "pool"
+   },
+   "writer": {
+    "who": "the pool routes; uploads and tagging touch last-edit through the same router",
+    "via": [
+     "api/alembic/versions/",
+     "api/routers/pools.py",
+     "api/services/tagging.py",
+     "scripts/archive/legacy/dedup_duplicate_pools.py",
+     "scripts/archive/legacy/split_merged_gallery_pools.py",
+     "scripts/merge_duplicate_posts.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "pool.name",
+   "fact": "A pool's names in order",
+   "sot": {
+    "kind": "table",
+    "ref": "pool_name"
+   },
+   "writer": {
+    "who": "the pool routes and the upload route (a new pool's name)",
+    "via": [
+     "api/alembic/versions/",
+     "api/routers/pools.py",
+     "api/routers/upload.py",
+     "scripts/archive/legacy/dedup_duplicate_pools.py",
+     "scripts/archive/legacy/split_merged_gallery_pools.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "pool.member",
+   "fact": "Which posts a pool holds, in order",
+   "sot": {
+    "kind": "table",
+    "ref": "pool_post"
+   },
+   "writer": {
+    "who": "the pool routes and the upload route",
+    "via": [
+     "api/alembic/versions/",
+     "api/routers/pools.py",
+     "api/routers/upload.py",
+     "scripts/archive/legacy/backfill_ugoira_webm.py",
+     "scripts/archive/legacy/dedup_duplicate_pools.py",
+     "scripts/archive/legacy/reorder_pool_by_filename.py",
+     "scripts/archive/legacy/split_merge_pool.py",
+     "scripts/archive/legacy/split_merged_gallery_pools.py",
+     "scripts/merge_duplicate_posts.py"
+    ]
+   },
+   "other_places": [
+    {
+     "kind": "table",
+     "ref": "pool_state",
+     "role": "derived",
+     "from": "api/routers/pools.py (pool_state's counts follow pool_post by trigger and the pool routes)"
+    },
+    {
+     "kind": "table",
+     "ref": "post_link",
+     "role": "derived",
+     "from": "scripts/post_work_refresh.py (0260, #284): from pool_post, post (source, grab_item_id, sha256, duplicate_of), censor_pair and post_generation; queued by triggers, rebuilt daily with the drift recorded — each post's keys"
+    },
+    {
+     "kind": "table",
+     "ref": "collection",
+     "role": "derived",
+     "from": "scripts/post_work_refresh.py (0260, #284): from pool_post, post (source, grab_item_id, sha256, duplicate_of), censor_pair and post_generation; queued by triggers, rebuilt daily with the drift recorded — one row per collection (a mega sub folder's parent is its folder); author_tag_id only from discord_channel_author"
+    },
+    {
+     "kind": "table",
+     "ref": "post_collection",
+     "role": "derived",
+     "from": "scripts/post_work_refresh.py (0260, #284): from pool_post, post (source, grab_item_id, sha256, duplicate_of), censor_pair and post_generation; queued by triggers, rebuilt daily with the drift recorded — which collections a post is in"
+    },
+    {
+     "kind": "table",
+     "ref": "work",
+     "role": "derived",
+     "from": "scripts/post_work_refresh.py (0260, #284): from pool_post, post (source, grab_item_id, sha256, duplicate_of), censor_pair and post_generation; queued by triggers, rebuilt daily with the drift recorded — each work, its split (single_author or unknown_split) and its training group"
+    },
+    {
+     "kind": "table",
+     "ref": "post_work",
+     "role": "derived",
+     "from": "scripts/post_work_refresh.py (0260, #284): from pool_post, post (source, grab_item_id, sha256, duplicate_of), censor_pair and post_generation; queued by triggers, rebuilt daily with the drift recorded — each linked post's work and training group"
+    }
+   ],
+   "task": 198
+  },
+  {
+   "id": "pool.url",
+   "fact": "A pool's source URLs and which is primary, with the count observed there",
+   "sot": {
+    "kind": "table",
+    "ref": "pool_url"
+   },
+   "writer": {
+    "who": "the pool routes",
+    "via": [
+     "api/alembic/versions/",
+     "api/routers/pools.py",
+     "scripts/archive/legacy/dedup_duplicate_pools.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "pool.category",
+   "fact": "The pool categories (names and the default)",
+   "sot": {
+    "kind": "table",
+    "ref": "pool_category"
+   },
+   "writer": {
+    "who": "the schema baseline seeds them; no route edits them",
+    "via": [
+     "scripts/schema_baseline.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "post.record",
+   "fact": "A post: the file, its kind, size, safety, status, duplicate link and perceptual hash",
+   "sot": {
+    "kind": "table",
+    "ref": "post"
+   },
+   "writer": {
+    "who": "the upload route creates it; status, duplicate and hash changes come from the routes and scripts listed (to split by column later, #198)",
+    "via": [
+     "api/alembic/versions/",
+     "api/routers/pools.py",
+     "api/routers/posts.py",
+     "api/services/human_review.py",
+     "scripts/archive/legacy/backfill_pool_near_dups.py",
+     "scripts/archive/legacy/backfill_webp_mime.py",
+     "scripts/archive/legacy/dedup_duplicate_pools.py",
+     "scripts/archive/legacy/recover_overwritten_leftovers.py",
+     "scripts/archive/legacy/regen_video_thumbs.py",
+     "scripts/archive/legacy/split_merged_gallery_pools.py",
+     "scripts/backfill_fingerprints.py",
+     "scripts/backfill_media.py",
+     "scripts/count_policy_apply.py",
+     "scripts/legacy/backfill_tags.py",
+     "scripts/legacy/restore_phash_near_dups.py",
+     "scripts/media_reclaim_run.py",
+     "scripts/merge_duplicate_posts.py",
+     "scripts/rendition_backfill.py",
+     "scripts/rendition_cutover.py",
+     "scripts/repair_posts.py",
+     "scripts/still_view_backfill.py",
+     "scripts/video_view_backfill.py"
+    ]
+   },
+   "other_places": [
+    {
+     "kind": "table",
+     "ref": "post_listing",
+     "role": "derived",
+     "from": "api/read_models/post_listing.py"
+    }
+   ],
+   "task": 198
+  },
+  {
+   "id": "post.favorite",
+   "fact": "Which accounts favourited a post",
+   "sot": {
+    "kind": "table",
+    "ref": "post_favorite"
+   },
+   "writer": {
+    "who": "the post routes (ORM); merging duplicate posts moves them",
+    "via": [
+     "scripts/merge_duplicate_posts.py",
+     "api/routers/posts.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "post.censor_review",
+   "fact": "A person's review of a post's censoring (teacher or not)",
+   "sot": {
+    "kind": "table",
+    "ref": "post_censor_review"
+   },
+   "writer": {
+    "who": "the censor routes (ORM)",
+    "via": [
+     "api/routers/censor.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "collector.library",
+   "fact": "A Collector library (one per install namespace)",
+   "sot": {
+    "kind": "table",
+    "ref": "collector_next.library"
+   },
+   "writer": {
+    "who": "the Collector service (HTTP and MCP share it); an exchange restore fills an empty namespace",
+    "via": [
+     "api/collector/library.py",
+     "scripts/schema_baseline.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "collector.collection",
+   "fact": "A Collector collection (a named, ordered set of assets)",
+   "sot": {
+    "kind": "table",
+    "ref": "collector_next.collection"
+   },
+   "writer": {
+    "who": "the Collector service (HTTP and MCP share it); an exchange restore fills an empty namespace",
+    "via": [
+     "api/collector/import_service.py",
+     "api/collector/restore.py",
+     "api/collector/service.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "collector.collection_entry",
+   "fact": "Which assets a collection holds, in order",
+   "sot": {
+    "kind": "table",
+    "ref": "collector_next.collection_entry"
+   },
+   "writer": {
+    "who": "the Collector service (HTTP and MCP share it); an exchange restore fills an empty namespace",
+    "via": [
+     "api/collector/restore.py",
+     "api/collector/service.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "collector.asset",
+   "fact": "A Collector asset (one stored work)",
+   "sot": {
+    "kind": "table",
+    "ref": "collector_next.asset"
+   },
+   "writer": {
+    "who": "the Collector service (HTTP and MCP share it); an exchange restore fills an empty namespace",
+    "via": [
+     "api/collector/restore.py",
+     "api/collector/service.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "collector.blob",
+   "fact": "A stored original's bytes, by digest",
+   "sot": {
+    "kind": "table",
+    "ref": "collector_next.blob"
+   },
+   "writer": {
+    "who": "the Collector service (HTTP and MCP share it); an exchange restore fills an empty namespace",
+    "via": [
+     "api/collector/restore.py",
+     "api/collector/service.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "collector.blob_location",
+   "fact": "Where a blob's bytes are kept",
+   "sot": {
+    "kind": "table",
+    "ref": "collector_next.blob_location"
+   },
+   "writer": {
+    "who": "the Collector service (HTTP and MCP share it); an exchange restore fills an empty namespace",
+    "via": [
+     "api/collector/restore.py",
+     "api/collector/service.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "collector.media_current",
+   "fact": "An asset's current media (which blob shows it)",
+   "sot": {
+    "kind": "table",
+    "ref": "collector_next.media_current"
+   },
+   "writer": {
+    "who": "the Collector service (HTTP and MCP share it); an exchange restore fills an empty namespace",
+    "via": [
+     "api/collector/restore.py",
+     "api/collector/service.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "collector.receipt",
+   "fact": "The receipt of an ingest (what was stored, when, from what)",
+   "sot": {
+    "kind": "table",
+    "ref": "collector_next.receipt"
+   },
+   "writer": {
+    "who": "the Collector service (HTTP and MCP share it); an exchange restore fills an empty namespace",
+    "via": [
+     "api/collector/restore.py",
+     "api/collector/service.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "collector.import_operation",
+   "fact": "An import run into the Collector",
+   "sot": {
+    "kind": "table",
+    "ref": "collector_next.import_operation"
+   },
+   "writer": {
+    "who": "the Collector service (HTTP and MCP share it); an exchange restore fills an empty namespace",
+    "via": [
+     "api/collector/import_service.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "collector.import_item",
+   "fact": "One item of an import run",
+   "sot": {
+    "kind": "table",
+    "ref": "collector_next.import_item"
+   },
+   "writer": {
+    "who": "the Collector service (HTTP and MCP share it); an exchange restore fills an empty namespace",
+    "via": [
+     "api/collector/import_service.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "collector.tag",
+   "fact": "A Collector tag",
+   "sot": {
+    "kind": "table",
+    "ref": "collector_next.tag"
+   },
+   "writer": {
+    "who": "the Collector service (HTTP and MCP share it); an exchange restore fills an empty namespace",
+    "via": [
+     "api/collector/label_service.py",
+     "api/collector/restore.py"
+    ]
+   },
+   "other_places": [
+    {
+     "kind": "table",
+     "ref": "collector_next.tag_usage",
+     "role": "cache",
+     "from": "api/collector/tag_summary.py"
+    }
+   ],
+   "task": 198
+  },
+  {
+   "id": "collector.label_target",
+   "fact": "What a label is about (an asset, a collection)",
+   "sot": {
+    "kind": "table",
+    "ref": "collector_next.label_target"
+   },
+   "writer": {
+    "who": "the Collector service (HTTP and MCP share it); an exchange restore fills an empty namespace",
+    "via": [
+     "api/collector/label_service.py",
+     "api/collector/restore.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "collector.label_observation",
+   "fact": "A producer's observation of a label on a target",
+   "sot": {
+    "kind": "table",
+    "ref": "collector_next.label_observation"
+   },
+   "writer": {
+    "who": "the Collector service (HTTP and MCP share it); an exchange restore fills an empty namespace",
+    "via": [
+     "api/collector/label_service.py",
+     "api/collector/restore.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "collector.label_head",
+   "fact": "The current label on a target, per producer",
+   "sot": {
+    "kind": "table",
+    "ref": "collector_next.label_head"
+   },
+   "writer": {
+    "who": "the Collector service (HTTP and MCP share it); an exchange restore fills an empty namespace",
+    "via": [
+     "api/collector/label_service.py",
+     "api/collector/restore.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "collector.label_operation",
+   "fact": "A change to labels (who, when, what)",
+   "sot": {
+    "kind": "table",
+    "ref": "collector_next.label_operation"
+   },
+   "writer": {
+    "who": "the Collector service (HTTP and MCP share it); an exchange restore fills an empty namespace",
+    "via": [
+     "api/collector/label_service.py",
+     "api/collector/restore.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "collector.label_producer",
+   "fact": "Who produces labels (an account, a model)",
+   "sot": {
+    "kind": "table",
+    "ref": "collector_next.label_producer"
+   },
+   "writer": {
+    "who": "the Collector service (HTTP and MCP share it); an exchange restore fills an empty namespace",
+    "via": [
+     "api/collector/label_service.py",
+     "api/collector/restore.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "collector.label_producer_kind",
+   "fact": "The kinds of label producer",
+   "sot": {
+    "kind": "table",
+    "ref": "collector_next.label_producer_kind"
+   },
+   "writer": {
+    "who": "seeded by the Collector's migrations",
+    "via": [
+     "api/collector/migrations/"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "collector.label_policy",
+   "fact": "The label policy version in force",
+   "sot": {
+    "kind": "table",
+    "ref": "collector_next.label_policy"
+   },
+   "writer": {
+    "who": "seeded by the Collector's migrations",
+    "via": [
+     "api/collector/migrations/"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "collector.asset_label_state",
+   "fact": "An asset's label state (what is decided)",
+   "sot": {
+    "kind": "table",
+    "ref": "collector_next.asset_label_state"
+   },
+   "writer": {
+    "who": "the Collector service (HTTP and MCP share it); an exchange restore fills an empty namespace",
+    "via": [
+     "api/collector/label_service.py",
+     "api/collector/restore.py"
+    ]
+   },
+   "task": 198
+  },
+  {
+   "id": "grab.source",
+   "fact": "A pool's walkable source URL (a creator page, gallery, feed) and its walk state: pending, walking under a lease, done, failed",
+   "sot": {
+    "kind": "table",
+    "ref": "grab_source"
+   },
+   "writer": {
+    "who": "the grab extension's acquisition: its API routes and walk/patrol workers",
+    "via": [
+     "api/alembic/versions/0038_grab_source_torrent_probe.py",
+     "api/alembic/versions/0255_grab_close.py",
+     "kura-grab:overlay/schema/facts.d/grab.json"
+    ]
+   },
+   "readers": [
+    "api/routers/dashboards_index.py"
+   ]
+  },
+  {
+   "id": "grab.torrent_candidate",
+   "fact": "The torrent candidates found for a grab source, with their infohash, and at most one completed",
+   "sot": {
+    "kind": "table",
+    "ref": "grab_source_torrent"
+   },
+   "writer": {
+    "who": "the grab extension's acquisition: its API routes and walk/patrol workers",
+    "via": [
+     "api/alembic/versions/0039_grab_source_torrent_obsolete.py",
+     "kura-grab:overlay/schema/facts.d/grab.json"
+    ]
+   }
+  },
+  {
+   "id": "grab.item",
+   "fact": "One discovered remote post or gallery under a source and its download-or-skip decision (UNIQUE source + remote id is the skip key)",
+   "sot": {
+    "kind": "table",
+    "ref": "grab_item"
+   },
+   "writer": {
+    "who": "the grab extension's acquisition: its API routes and walk/patrol workers",
+    "via": [
+     "kura-grab:overlay/schema/facts.d/grab.json"
+    ]
+   }
+  },
+  {
+   "id": "grab.file",
+   "fact": "Each file of a grab item: its stable pre-download identity (source_key) and its acquisition state",
+   "sot": {
+    "kind": "table",
+    "ref": "grab_file"
+   },
+   "writer": {
+    "who": "the grab extension's acquisition: its API routes and walk/patrol workers; only the derived stage column (#256): 0249's triggers and its fill pass",
+    "via": [
+     "api/alembic/versions/0249_grab_file_stage.py",
+     "kura-grab:overlay/schema/facts.d/grab.json"
+    ]
+   }
+  },
+  {
+   "id": "grab.attempt",
+   "fact": "Every grab attempt and its outcome for a grab item, append-only (a trigger blocks UPDATE)",
+   "sot": {
+    "kind": "table",
+    "ref": "grab_audit"
+   },
+   "writer": {
+    "who": "the grab extension's acquisition: its API routes and walk/patrol workers",
+    "via": [
+     "api/alembic/versions/0146_grab_audit_holds_no_key_material.py",
+     "kura-grab:overlay/schema/facts.d/grab.json"
+    ]
+   }
+  },
+  {
+   "id": "grab.cookies",
+   "fact": "The browser cookies per provider that the grab workers use to sign in (rendered to cookies.txt at API start and on POST)",
+   "sot": {
+    "kind": "table",
+    "ref": "grab_cookies"
+   },
+   "writer": {
+    "who": "the grab extension's cookie route (an operator uploads exported cookies)",
+    "via": [
+     "kura-grab:overlay/schema/facts.d/grab.json"
+    ]
+   },
+   "readers": [
+    "scripts/public_artifact_manifest.py"
+   ]
+  },
+  {
+   "id": "mega.folder_origin",
+   "fact": "Where a MEGA share came from (the Discord message and folder), stored once; pool provenance is derived from it",
+   "sot": {
+    "kind": "table",
+    "ref": "mega_folder_origin"
+   },
+   "writer": {
+    "who": "the grab extension's MEGA/Discord route and key dispatcher",
+    "via": [
+     "kura-grab:overlay/schema/facts.d/grab.json"
+    ]
+   }
+  },
+  {
+   "id": "mega.key_pending",
+   "fact": "A MEGA decryption key seen on Patreon, or a keyless Discord link, waiting for its other half",
+   "sot": {
+    "kind": "table",
+    "ref": "mega_key_pending"
+   },
+   "writer": {
+    "who": "the grab extension's MEGA/Discord route and Patreon key capture",
+    "via": [
+     "kura-grab:overlay/schema/facts.d/grab.json"
+    ]
+   }
+  },
+  {
+   "id": "post.archived_original",
+   "fact": "An original kept but not listed because a censored twin replaces it while the archive is in force (an owner's own row, or the switch)",
+   "sot": {
+    "kind": "table",
+    "ref": "post_archive"
+   },
+   "writer": {
+    "who": "censor twins (scripts/censor_twins.py)",
+    "via": [
+     "scripts/censor_twins.py"
+    ]
+   },
+   "readers": [
+    "api/read_models/post_listing.py",
+    "api/routers/censor_twins.py"
+   ]
+  },
+  {
+   "id": "post.variant",
+   "fact": "An alternate rendering of a post's image (an AI reconstruction) with its own blobs, its review state and the original version it was made from",
+   "sot": {
+    "kind": "table",
+    "ref": "post_variant"
+   },
+   "writer": {
+    "who": "the post variant route",
+    "via": [
+     "api/db/models.py"
+    ]
+   },
+   "readers": [
+    "api/main.py",
+    "api/routers/post_variant.py"
+   ]
+  },
+  {
+   "id": "rendition.object",
+   "fact": "What a content-addressed display rendition's bytes are (hash, format, size); the bytes live in files",
+   "sot": {
+    "kind": "table",
+    "ref": "rendition_object"
+   },
+   "writer": {
+    "who": "api/services/renditions.py",
+    "via": [
+     "api/services/renditions.py"
+    ]
+   },
+   "readers": [
+    "api/routers/pool_png.py",
+    "api/services/human_review.py",
+    "api/tagger_core/exclusive_training.py",
+    "api/tagger_core/review_refill.py",
+    "scripts/censor_twins.py",
+    "scripts/library_recovery_backup.py",
+    "scripts/rendition_backfill.py",
+    "scripts/rendition_cutover.py"
+   ]
+  },
+  {
+   "id": "post.rendition",
+   "fact": "Which post uses which rendition, and for what (thumbnail, display)",
+   "sot": {
+    "kind": "table",
+    "ref": "post_rendition"
+   },
+   "writer": {
+    "who": "api/services/renditions.py",
+    "via": [
+     "api/alembic/versions/0177_rendition_store.py",
+     "api/alembic/versions/0188_video_view_renditions.py",
+     "api/alembic/versions/0189_video_only_view_invalidation.py",
+     "api/services/renditions.py"
+    ]
+   },
+   "readers": [
+    "api/routers/pool_png.py",
+    "api/services/human_review.py",
+    "api/tagger_core/canonical_evaluation.py",
+    "api/tagger_core/exclusive_training.py",
+    "api/tagger_core/review_censor_variants.py",
+    "api/tagger_core/review_refill.py",
+    "scripts/censor_twins.py",
+    "scripts/library_recovery_backup.py",
+    "scripts/media_invariant.py",
+    "scripts/original_archive.py",
+    "scripts/rendition_backfill.py",
+    "scripts/rendition_cutover.py",
+    "scripts/repair_posts.py",
+    "scripts/still_view_backfill.py",
+    "scripts/video_view_backfill.py",
+    "tagger/display_bytes.py",
+    "tagger/heads/canonical_gt.py",
+    "tagger/heads/promote_verified.py"
+   ]
+  },
+  {
+   "id": "post.perceptual_hash",
+   "fact": "A post's perceptual hash: posts with status 'ok' sharing one are shown together as similar (near duplicates)",
+   "sot": {
+    "kind": "column",
+    "ref": "post.perceptual_hash"
+   },
+   "writer": {
+    "who": "the upload path and the fingerprint backfill",
+    "via": [
+     "api/routers/upload.py",
+     "scripts/backfill_fingerprints.py"
+    ]
+   },
+   "readers": [
+    "api/routers/similar.py",
+    "scripts/similar_cluster_refresh.py"
+   ],
+   "other_places": [
+    {
+     "kind": "table",
+     "ref": "similar_cluster",
+     "role": "cache",
+     "from": "scripts/similar_cluster_refresh.py: the hashes queued by post's row triggers (0248: similar_cluster_mark_*), and all of them daily — the clusters of two or more displayable posts, their censor/training marks and first-two change rate"
+    }
+   ]
+  },
+  {
+   "id": "post.generation",
+   "fact": "How a self-made image was generated: prompt, preset, seed, LoRAs, which image it was derived from, and its batch",
+   "sot": {
+    "kind": "table",
+    "ref": "post_generation"
+   },
+   "writer": {
+    "who": "the one-time read of the three source spellings (post_generation_backfill), then the maker's record through /api/upload's generation field or PUT /api/post/{id}/generation (#298)",
+    "via": [
+     "scripts/post_generation_backfill.py",
+     "api/services/post_generation.py"
+    ]
+   },
+   "readers": [
+    "scripts/post_work_refresh.py",
+    "api/routers/dashboards_index.py"
+   ],
+   "other_places": [
+    {
+     "kind": "column",
+     "ref": "post.source",
+     "role": "legacy",
+     "until": "2027-01-31",
+     "why": "self-made images were recognisable only by their source text, in three spellings; the self-made intake moves to post_generation (#284)"
+    }
+   ]
+  },
+  {
+   "id": "discord_channel.author",
+   "fact": "Which Discord channels the owner declared to be an author's own channel",
+   "sot": {
+    "kind": "table",
+    "ref": "discord_channel_author"
+   },
+   "writer": {
+    "who": "the owner's declaration (never inferred)",
+    "via": [
+     "scripts/post_work_refresh.py"
+    ]
+   },
+   "readers": [
+    "scripts/post_work_refresh.py"
+   ],
+   "other_places": [
+    {
+     "kind": "column",
+     "ref": "collection.author_tag_id",
+     "role": "derived",
+     "from": "scripts/post_work_refresh.py: a mega folder posted in a declared channel takes the declared author"
+    }
+   ]
+  },
+  {
+   "id": "tagger.hold_rule",
+   "fact": "Why a candidate can be held and what releases it: per hold class, released by more labels (on which terms) or only by a person",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_hold_rule"
+   },
+   "writer": {
+    "who": "the lead or the owner, by a migration (a change of a rule is a ruling of its own)",
+    "via": [
+     "api/alembic/versions/0265_hold_rule.py"
+    ]
+   },
+   "readers": [
+    "tagger/reconciler.py",
+    "api/routers/pools.py"
+   ]
+  },
+  {
+   "id": "tagger.candidate_decision",
+   "fact": "The reconciler's current decision for each candidate tag (dispatch, hold and why, in flight, ...) and the numbers behind it",
+   "sot": {
+    "kind": "table",
+    "ref": "tagger_candidate_state"
+   },
+   "writer": {
+    "who": "the reconciler, once per tick (0266, #295)",
+    "via": [
+     "tagger/reconciler.py",
+     "api/services/tagger_progress.py"
+    ]
+   },
+   "readers": [
+    "api/services/tagger_progress.py",
+    "api/routers/pools.py",
+    "api/services/tagger_situation.py"
+   ],
+   "other_places": [
+    {
+     "kind": "table",
+     "ref": "tagger_candidate_state_event",
+     "role": "derived",
+     "from": "the row trigger on tagger_candidate_state: one row when a decision changes"
+    }
+   ]
+  },
+  {
+   "id": "age.tag",
+   "fact": "Which tags say a body's age or age itself (the age tags: the learning exclusion, the age questions and the sampler read them; clothing, belongings and places are not age tags — owner 12-06)",
+   "sot": {
+    "kind": "table",
+    "ref": "age_tag"
+   },
+   "writer": {
+    "who": "the lead or the owner, by a migration",
+    "via": [
+     "api/alembic/versions/0268_age_tag.py",
+     "api/alembic/versions/0289_age_tag_implies_child.py"
+    ]
+   },
+   "readers": [
+    "scripts/age_tag_sample.py",
+    "scripts/age_tag_uncertain.py"
+   ],
+   "other_places": [
+    {
+     "kind": "const",
+     "ref": "api/tagger_core/post_exclusion.py:YOUTH_TAGS",
+     "role": "derived",
+     "from": "a mirror the SQL fragments are built from; tests/test_age_tag_db.py keeps it equal to the table"
+    }
+   ]
+  },
+  {
+   "id": "owner.ruling",
+   "fact": "What the owner has ruled (teacher charter, LoRA use/retire/hold, GPU order, node operations, storage policy …): one append-only table; readers read ruling_current (not revoked, not expired, not superseded) — owner 12-06: the lead may transcribe, the owner revokes",
+   "sot": {
+    "kind": "table",
+    "ref": "ruling"
+   },
+   "writer": {
+    "who": "the owner's screen, the lead's transcription and lanes (owner_only topics: the owner's rulings only), through the API",
+    "via": [
+     "api/routers/rulings.py",
+     "scripts/kura_ruling.py"
+    ]
+   },
+   "readers": [
+    "api/routers/rulings.py"
+   ],
+   "other_places": []
+  },
+  {
+   "id": "owner.ruling_topic",
+   "fact": "What a ruling can be about, and which topics only the owner decides (owner_only) and the keys their rules carry",
+   "sot": {
+    "kind": "table",
+    "ref": "ruling_topic"
+   },
+   "writer": {
+    "who": "the lead, by a migration (a new topic is a new row)",
+    "via": [
+     "api/alembic/versions/0271_ruling_topic.py",
+     "api/alembic/versions/0294_teacher_charter_keys.py"
+    ]
+   },
+   "readers": [
+    "api/routers/rulings.py"
+   ],
+   "other_places": []
+  },
+  {
+   "id": "grab.quota_budget",
+   "fact": "A site's daily image allowance as measured, the share huge galleries may take of it, what counts as huge and when the allowance renews",
+   "sot": {
+    "kind": "table",
+    "ref": "grab_quota_budget"
+   },
+   "writer": {
+    "who": "the grab lane, with why and the task (measured, never a code constant)",
+    "via": [
+     "api/alembic/versions/0278_grab_quota_budget.py"
+    ]
+   },
+   "readers": [],
+   "other_places": []
+  },
+  {
+   "id": "grab.quota_spend",
+   "fact": "Pages fetched from a site per day and lane (giant / ordinary), counted by the grab worker",
+   "sot": {
+    "kind": "table",
+    "ref": "grab_quota_spend"
+   },
+   "writer": {
+    "who": "the grab worker",
+    "via": [
+     "api/alembic/versions/0278_grab_quota_budget.py"
+    ]
+   },
+   "readers": [],
+   "other_places": []
+  },
+  {
+   "id": "tag.group",
+   "fact": "Named groups of tags (censor_core, censor_any …): the members by tag id, who added each and why; readers take a group's tags as they are, without adding implied tags",
+   "sot": {
+    "kind": "table",
+    "ref": "tag_group_member"
+   },
+   "writer": {
+    "who": "lanes and the lead through the API (why required; owner_only groups from the owner's screen), a tag merge moves its rows",
+    "via": [
+     "api/routers/tag_groups.py",
+     "api/routers/tags.py",
+     "api/alembic/versions/0273_tag_group.py"
+    ]
+   },
+   "readers": [
+    "api/routers/tag_groups.py"
+   ],
+   "other_places": [
+    {
+     "kind": "const",
+     "ref": "api/routers/similar.py:CENSOR_TAGS",
+     "role": "derived",
+     "from": "inside censor_any until /api/similar reads the group (docs/notes/tag-group.md §3); tests/test_tag_group_db.py keeps it inside"
+    },
+    {
+     "kind": "const",
+     "ref": "api/tagger_core/review_censor_variants.py:CENSOR_REVIEW_TAGS",
+     "role": "derived",
+     "from": "censor_core plus uncensored until it reads the group; tests/test_tag_group_db.py"
+    },
+    {
+     "kind": "const",
+     "ref": "scripts/censor_twins.py:MARKERS",
+     "role": "derived",
+     "from": "equal to censor_core until it reads the group; tests/test_tag_group_db.py"
+    },
+    {
+     "kind": "const",
+     "ref": "scripts/export_censor_gt.py:CENSORED_TAGS",
+     "role": "derived",
+     "from": "equal to censor_core until it reads the group; tests/test_tag_group_db.py"
+    }
+   ]
+  },
+  {
+   "id": "tag.group_change",
+   "fact": "Each add and remove of a tag group's member, with who, how and why (append-only)",
+   "sot": {
+    "kind": "table",
+    "ref": "tag_group_event"
+   },
+   "writer": {
+    "who": "tag_group_member's trigger",
+    "via": [
+     "api/alembic/versions/0273_tag_group.py"
+    ]
+   },
+   "readers": [
+    "api/routers/tag_groups.py"
+   ],
+   "other_places": []
+  },
+  {
+   "id": "age.tag_score",
+   "fact": "What the tagger scored each age tag on a post (the latest score per post and tag, the threshold it was compared with, the release and host; scores under tagger_config.age_score_floor are not kept) — an estimate, not an answer",
+   "sot": {
+    "kind": "table",
+    "ref": "age_tag_score"
+   },
+   "writer": {
+    "who": "each auto-tag completion that carries age_scores (the workers), through the completion route",
+    "via": [
+     "api/services/age_scores.py",
+     "api/alembic/versions/0275_age_tag_score.py"
+    ]
+   },
+   "readers": [
+    "scripts/age_tag_uncertain.py"
+   ]
+  },
+  {
+   "id": "post.original_problem",
+   "fact": "Posts whose original on disk is not the post's bytes (bytes_mismatch: another post's bytes; file_missing; corrupt; encrypted) and when it was found and resolved",
+   "sot": {
+    "kind": "table",
+    "ref": "post_original_problem"
+   },
+   "writer": {
+    "who": "the original-storage side (the ops lane owns it — part of the map's post_original stage); whoever finds a problem records it; resolution only through POST /api/original-problems/{post_id}/resolve, which proves it by sha1",
+    "via": [
+     "api/alembic/versions/0274_post_original_problem.py",
+     "api/routers/original_problems.py"
+    ]
+   },
+   "readers": []
+  },
+  {
+   "id": "tag.description_event",
+   "fact": "Who wrote each tag description, from which source and revision, and how it was checked (verified / excerpt / human / unverified); reports that a description is wrong, sample audits and source changes",
+   "sot": {
+    "kind": "table",
+    "ref": "tag_description_event"
+   },
+   "writer": {
+    "who": "tag_description_write() (the description writer script), a person's tag edit, the description report route, the docs fetcher (stale)",
+    "via": [
+     "api/alembic/versions/0280_tag_description_provenance.py",
+     "api/routers/tags.py",
+     "scripts/tag_description_write.py",
+     "scripts/tag_docs_fetch.py"
+    ]
+   },
+   "readers": [
+    "scripts/tag_docs_fetch.py",
+    "scripts/tag_description_write.py"
+   ]
+  },
+  {
+   "id": "tag.docs_source",
+   "fact": "The Danbooru docs text a tag description is made from, with its version and hash",
+   "sot": {
+    "kind": "table",
+    "ref": "tag_docs_source"
+   },
+   "writer": {
+    "who": "the docs fetcher",
+    "via": [
+     "scripts/tag_docs_fetch.py",
+     "api/alembic/versions/0280_tag_description_provenance.py"
+    ]
+   },
+   "readers": [
+    "scripts/tag_description_write.py"
+   ]
+  },
+  {
+   "id": "post.character_candidate",
+   "fact": "The tagger's character output for a post, as candidates (not confirmed tags): the score it gave (NULL when never kept), the release and when",
+   "sot": {
+    "kind": "table",
+    "ref": "character_candidate"
+   },
+   "writer": {
+    "who": "each auto-tag completion (the latest replaces the post's), never over a person's absent pin; a tag merge moves the source's candidates to the target; #238 stage 2's move of the tagger's character rows to candidates and its undo (scripts/character_candidate_move.py, recorded in character_candidate_move)",
+    "via": [
+     "api/services/character_candidates.py",
+     "api/alembic/versions/0282_character_candidate.py",
+     "api/routers/tags.py",
+     "scripts/character_candidate_move.py"
+    ]
+   },
+   "readers": []
+  }
+ ],
+ "infra": [
+  {
+   "kind": "table",
+   "ref": "kura_alembic_version",
+   "why": "migration ledger"
+  },
+  {
+   "kind": "table",
+   "ref": "collector_next.schema_version",
+   "why": "migration ledger of the collector schema"
+  },
+  {
+   "kind": "table",
+   "ref": "post_tagging_work",
+   "why": "the auto-tag work queue per post (status, lease, attempts); its priority column is derived from tagging_priority"
+  },
+  {
+   "kind": "table",
+   "ref": "tagger_worker_heartbeat",
+   "why": "worker heartbeats"
+  },
+  {
+   "kind": "table",
+   "ref": "tagger_execution_receipt",
+   "why": "receipts of worker executions"
+  },
+  {
+   "kind": "table",
+   "ref": "tagger_content_head_execution",
+   "why": "receipts of one completed content-head inference per worker and head identity"
+  },
+  {
+   "kind": "table",
+   "ref": "tagger_sweep_run",
+   "why": "receipts of head-apply sweeps"
+  },
+  {
+   "kind": "table",
+   "ref": "tagger_operation",
+   "why": "idempotency records of governed lifecycle operations"
+  },
+  {
+   "kind": "table",
+   "ref": "tagger_lifecycle_lock",
+   "why": "the lifecycle lease and its fencing token"
+  },
+  {
+   "kind": "table",
+   "ref": "tagger_reconciler_state",
+   "why": "the reconciler's pause switch and halt reason (singleton)"
+  },
+  {
+   "kind": "table",
+   "ref": "tagger_allowed_executor",
+   "why": "which database roles may run which governed scope; written only by migrations"
+  },
+  {
+   "kind": "table",
+   "ref": "tagger_stage",
+   "why": "the lifecycle state machine's stages, written only by migrations"
+  },
+  {
+   "kind": "table",
+   "ref": "tagger_stage_transition",
+   "why": "the lifecycle state machine's allowed edges, written only by migrations"
+  },
+  {
+   "kind": "table",
+   "ref": "tagger_learning_execution",
+   "why": "the fenced learning execution and its registration outbox"
+  },
+  {
+   "kind": "table",
+   "ref": "tagger_learning_execution_event",
+   "why": "the event ledger of learning executions"
+  },
+  {
+   "kind": "table",
+   "ref": "tagger_learning_forgiveness",
+   "why": "the reason kept when a failure Kura caused is forgiven on a learning execution"
+  },
+  {
+   "kind": "table",
+   "ref": "tagger_review_registry_activation",
+   "why": "the one-time switch from review set files to the registry"
+  },
+  {
+   "kind": "table",
+   "ref": "tagger_review_catalog_receipt",
+   "why": "the receipt of the 0216 review catalog upgrade"
+  },
+  {
+   "kind": "table",
+   "ref": "claim_storage.migration",
+   "why": "progress of the copy from the legacy claim table into claim storage (singleton)"
+  },
+  {
+   "kind": "table",
+   "ref": "censor_pair_search",
+   "why": "the censor pair search's per-post progress (status, attempts, best candidate)"
+  },
+  {
+   "kind": "table",
+   "ref": "censor_twin_batch",
+   "why": "receipts of twin verdict imports"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_ARTIFACT_DIR",
+   "why": "setting: the directory holding the bytes that tagger_artifact names by digest; a location, not a fact"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_REVIEW_REFILL_ON_COMPLETION",
+   "why": "setting: whether completing a review set starts the refill; a switch, not a fact"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_REVIEW_REFILL_UNIT",
+   "why": "setting: the systemd unit the review refill runs as; a switch, not a fact"
+  },
+  {
+   "kind": "table",
+   "ref": "dashboard_stat",
+   "why": "computed numbers of the dashboard cards, rebuilt by api/services/dashboard_stats.py from the tables they count — a cache, not a fact"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_AGE_FINDINGS_DIR",
+   "why": "path of the old tag-findings files (post.age_verdict lists them as legacy)"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_API_KEY",
+   "why": "secret: the machine key"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_API_KEY_ENFORCE",
+   "why": "switch: whether a missing machine key refuses"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_ARCHIVE_OBJECTS_URL",
+   "why": "URL of the archive object server on a node without the disk"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_ARCHIVE_READ_KEY",
+   "why": "secret: the archive read key"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_BACKUP_STATUS_FILE",
+   "why": "path of the backup status the settings screen shows"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_COLLECTOR_MCP_ORIGINS",
+   "why": "wiring: origins allowed to call the Collector MCP"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_COLLECTOR_NEXT",
+   "why": "switch: the Collector is on"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_COLLECTOR_NEXT_ROOT",
+   "why": "path of the Collector's storage"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_DASHBOARD_KEY",
+   "why": "secret: the dashboards' key"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_DB_APP",
+   "why": "wiring: the application name a database connection reports"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_DB_ROLE",
+   "why": "wiring: whether this node's database is canonical, a replica or a rehearsal"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_ENV",
+   "why": "path of the API's environment file"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_EXCLUDE_SOURCE_DSN",
+   "why": "wiring: the database the learning exclusion is copied from"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_EXCLUDE_TARGET_DSN",
+   "why": "wiring: the database it is copied to"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_FS_MEDIA",
+   "why": "wiring: whether this node holds media files"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_FS_NAME_SALT",
+   "why": "secret: the file name salt"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_FS_NAME_SALT_LEGACY",
+   "why": "secret: the previous salt during a rename"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_FS_NAME_SALT_NEXT",
+   "why": "secret: the next salt during a rename"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_GPU_STATE_DIR",
+   "why": "path of the node's GPU state directory"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_GROUPED_REVIEW_PATH",
+   "why": "path of the grouped review state file"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_HUMAN_LOGIN_MODE",
+   "why": "switch: the human login is in bootstrap or active mode"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_LEGACY_ORIGINAL_ROOT",
+   "why": "path of the old originals directory"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_MEASUREMENT_CONTINUATION_DIR",
+   "why": "path of the measurement continuation packets"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_MEASUREMENT_OBSERVER_DIR",
+   "why": "path of the measurement observer's files"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_MEDIA_AUTHORITY",
+   "why": "URL of the node that serves media for a node without files"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_MEDIA_ROLE",
+   "why": "wiring: this node is the media authority or a client"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_MIGRATE_SESSION_AUTHORIZATION",
+   "why": "wiring: the role a migration connection becomes"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_MODELS_DIR",
+   "why": "path of the tagger models"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_NAV_LINKS",
+   "why": "wiring: the operator's links to their other services (URLs) in the menu"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_ORIGINAL_ARCHIVE_ID",
+   "why": "wiring: which archive disk this node mounts"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_ORIGINAL_ARCHIVE_ROOT",
+   "why": "path of the archive disk"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_ORIGINAL_CACHE_BYTES",
+   "why": "capacity of this node's originals cache (a device budget)"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_ORIGINAL_CACHE_DIR",
+   "why": "path of the originals cache"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_REAP_AUTHORITY_PATH",
+   "why": "path of the reap authority file"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_RENDITION_ROOT",
+   "why": "path of the renditions"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_REQUIREMENTS",
+   "why": "path of the requirements a dependency check reads"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_SECRET",
+   "why": "secret: the API's signing secret"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_SESSION_SECRET",
+   "why": "secret: the session secret"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_SOURCE_URL",
+   "why": "URL where the menu offers the source (AGPL-3.0)"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_STRICT_DEPS",
+   "why": "switch: a dependency mismatch stops the start"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_TOKEN",
+   "why": "secret: a script's account token"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_TORRENT_ENGINE_ROOT",
+   "why": "path of the torrent engine's state"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_UI_LOCALE",
+   "why": "switch: one interface language for every user"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_UPLOAD_LOCK_LIMIT",
+   "why": "wiring: the database lock timeout of an upload"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_UPLOAD_SLOW_S",
+   "why": "wiring: when an upload is logged as slow"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_UPLOAD_TX_IDLE_LIMIT",
+   "why": "wiring: the idle-in-transaction timeout of an upload"
+  },
+  {
+   "kind": "env",
+   "ref": "KURA_DB_READ_ONLY",
+   "why": "switch: the database refuses every write of this process (a branch smoke against production data)"
+  },
+  {
+   "kind": "table",
+   "ref": "grab_task",
+   "why": "the grab work queue (requests to fetch, their lease and retries) — work, not a fact"
+  },
+  {
+   "kind": "table",
+   "ref": "grab_close_event",
+   "why": "the record of each close and reopen of a dead source or a held task (0255, #270): history of decisions, not a fact"
+  },
+  {
+   "kind": "table",
+   "ref": "grab_worker_progress",
+   "why": "a walk's pagination cursor and seen/new counts for resuming — mechanism"
+  },
+  {
+   "kind": "table",
+   "ref": "grab_auth_health",
+   "why": "the last sign-in check per grab provider — a health signal, rebuilt by the next check"
+  },
+  {
+   "kind": "table",
+   "ref": "post_category_count_pass",
+   "why": "where the category-count reconcile got to, its drift per category, and when its last pass completed (0247, 0254)"
+  },
+  {
+   "kind": "table",
+   "ref": "similar_cluster_dirty",
+   "why": "hashes whose posts changed, waiting for the similar-cluster refresh (0248)"
+  },
+  {
+   "kind": "table",
+   "ref": "similar_cluster_pass",
+   "why": "when the similar-cluster refresh's last full pass completed (0248); /api/similar reads the table only after one"
+  },
+  {
+   "kind": "table",
+   "ref": "tag_representative_pass",
+   "why": "when the tag representative refresh last completed a full pass; until then /api/tags searches per page (0252)"
+  },
+  {
+   "kind": "table",
+   "ref": "post_category_count_category",
+   "why": "which tag categories post_category_count counts (0254: character, artist); a change is a migration and a new reconcile pass"
+  },
+  {
+   "kind": "table",
+   "ref": "tag_pin_count",
+   "why": "per tag, the human pins present/absent and how many of them the machine had added — kept by post_tag_pin's statement triggers, recounted daily (scripts/tag_pin_count_reconcile.py, 0258, #282); read instead of counting every pin against the tag audit"
+  },
+  {
+   "kind": "table",
+   "ref": "post_tag_pin_machine",
+   "why": "the pinned (post, tag) pairs the machine had added (from the tag audit when the pin is written), kept by post_tag_pin's statement triggers beside tag_pin_count and recounted daily (0258, #282)"
+  },
+  {
+   "kind": "table",
+   "ref": "tagger_gt_withheld",
+   "why": "the GT labels that may not teach (excluded post, an evaluation answer's pin, a people-count label of a crossdressing post) with their reasons, kept by statement triggers on the labels, pins, exclusions, review events and post_tag (0259, #283); teaching = a label with no row here"
+  },
+  {
+   "kind": "table",
+   "ref": "tagger_evaluation_audit",
+   "why": "the review events answered on an evaluation purpose, by event id — derived from tagger_human_review_event by its insert trigger (0259, #283)"
+  },
+  {
+   "kind": "table",
+   "ref": "count_label_exempt_tag",
+   "why": "the crossdressing tags whose posts' people-count labels do not teach (count_policy.CROSSDRESS_TAGS, every name) — a declaration seeded by 0259 (#283)"
+  },
+  {
+   "kind": "table",
+   "ref": "tagger_gt_tag_state",
+   "why": "per tag, the teaching GT labels counted (positive/negative, human ones) and an order-free hash of them, recounted by the triggers in tag order and daily by scripts/gt_tag_state_reconcile.py (0259, #283)"
+  },
+  {
+   "kind": "table",
+   "ref": "link_kind",
+   "why": "which kinds of link join a work and which a collection (0260, #284); a change is a migration and a --full pass"
+  },
+  {
+   "kind": "table",
+   "ref": "post_work_dirty",
+   "why": "posts whose links changed, waiting for the collections-and-works refresh (0260)"
+  },
+  {
+   "kind": "table",
+   "ref": "work_pass",
+   "why": "when the collections-and-works refresh last completed a full pass and its drift (0260)"
+  },
+  {
+   "kind": "table",
+   "ref": "tagger_candidate_state_pass",
+   "why": "when the reconciler last wrote its decisions and the floors it used — the dashboard's freshness (0266)"
+  }
+ ],
+ "leaving": [
+  {
+   "kind": "table",
+   "ref": "kura_task",
+   "why": "operations, not the product: leaves the product schema"
+  },
+  {
+   "kind": "table",
+   "ref": "kura_task_cause",
+   "why": "operations, not the product: leaves the product schema"
+  },
+  {
+   "kind": "table",
+   "ref": "kura_task_event",
+   "why": "operations, not the product: leaves the product schema"
+  },
+  {
+   "kind": "table",
+   "ref": "lora_judgment",
+   "why": "no code writes it (1,441 old rows); the VLM judge answers are in files today — the LoRA design (#173) gives judgments a question and a writer, or the table is dropped"
+  },
+  {
+   "kind": "table",
+   "ref": "lora_file_digest",
+   "why": "no code writes or reads it (0 rows); file digests live in lora_asset.sha256"
+  },
+  {
+   "kind": "table",
+   "ref": "tag_pin_inventory",
+   "why": "a one-off provenance bootstrap (0066); only scripts/legacy/bootstrap_tag_pin_inventory.py reads or writes it"
+  },
+  {
+   "kind": "table",
+   "ref": "tagger_release_admissibility",
+   "why": "no code writes or reads it (0 rows); release admission is decided elsewhere"
+  },
+  {
+   "kind": "table",
+   "ref": "censor_trained_post",
+   "why": "no product code writes it; 2,544 rows written once (2026-06) by a decensor trainer outside the product, read only by api/routers/similar.py to hide used teachers — the decensor design gives it a writer or it is dropped"
+  },
+  {
+   "kind": "table",
+   "ref": "kura_signal_owner",
+   "why": "operations, not the product: which Review lane owns each kind of dashboard alarm (0244); leaves the product schema with the task table"
+  },
+  {
+   "kind": "table",
+   "ref": "kura_task_wait",
+   "why": "operations, not the product: what a waiting task waits on (0246, kura-ops #227); leaves the product schema with the task table"
+  },
+  {
+   "kind": "table",
+   "ref": "kura_node",
+   "why": "operations, not the product: the nodes Kura runs on, keyed by Review's machine name (0256, #197); leaves the product schema with the task table"
+  },
+  {
+   "kind": "table",
+   "ref": "kura_node_role",
+   "why": "operations, not the product: what each node is for (canonical, replica) (0256, #197); leaves the product schema with the task table"
+  },
+  {
+   "kind": "table",
+   "ref": "kura_node_setting",
+   "why": "operations, not the product: how Kura runs on each node, one row per key, with why and its task (0256, #197); leaves the product schema with the task table"
+  },
+  {
+   "kind": "table",
+   "ref": "kura_node_setting_history",
+   "why": "operations, not the product: every value a node setting had, append-only (0256, #197); leaves the product schema with the task table"
+  },
+  {
+   "kind": "table",
+   "ref": "kura_node_document",
+   "why": "operations, not the product: the node declaration's own text (0256, #197); leaves the product schema with the task table"
+  },
+  {
+   "kind": "table",
+   "ref": "pool_dedup_candidate",
+   "why": "no code reads or writes it since the dedup scan became report-only; drop it in a migration (#198)"
+  },
+  {
+   "kind": "file",
+   "ref": "api/dashboard_evaluation/history/*",
+   "why": "records of past dashboard reviews: operations, they leave the product (#186)"
+  },
+  {
+   "kind": "file",
+   "ref": "api/dashboard_evaluation/*-review.json",
+   "why": "a dashboard review's result: operations records, they leave the product (#186)"
+  },
+  {
+   "kind": "file",
+   "ref": "api/dashboard_evaluation/review-*.json",
+   "why": "a dashboard review's scope, notes and provenance: operations records, they leave the product (#186)"
+  },
+  {
+   "kind": "table",
+   "ref": "post_character_count_0247",
+   "why": "0247's per-post character count, replaced by post_category_count in 0254 and no longer kept; renamed, not dropped, because dropping it locks post — drop in a quiet window"
+  }
+ ],
+ "design": [
+  {
+   "kind": "file",
+   "ref": "api/alembic/baseline/*.json",
+   "why": "schema baseline (design)"
+  },
+  {
+   "kind": "file",
+   "ref": "api/contracts/*.json",
+   "why": "API contracts (design)"
+  },
+  {
+   "kind": "file",
+   "ref": "release/capability_policy.json",
+   "why": "the capability contract (design)"
+  },
+  {
+   "kind": "file",
+   "ref": "release/core_schema/*.json",
+   "why": "the core schema contract (design)"
+  },
+  {
+   "kind": "file",
+   "ref": "schema/list_budgets.json",
+   "why": "every list API's page budget and its dated debts (#172) — a contract, checked by tests/test_list_budget.py"
+  },
+  {
+   "kind": "file",
+   "ref": "api/dashboard_evaluation/criteria.json",
+   "why": "the dashboards' evaluation criteria (the rubric, design)"
+  },
+  {
+   "kind": "file",
+   "ref": "release/placed_sources.json",
+   "why": "the pinned sources placed onto nodes (kura-comfy commit and version) — a reviewed record in git, like a lock file"
+  }
+ ],
+ "undecided": [],
+ "decided": [
+  {
+   "id": "ruling.owner",
+   "decision": "The owner's rulings (what to drop, GPU order, quarantine, judge-set limits, restarts): one table, a topic per kind of ruling",
+   "into": {
+    "kind": "planned",
+    "ref": "ruling",
+    "shape": "ruling(id, subject, topic, rule jsonb, text, decided_by, via, decided_at, supersedes) + ruling_current view"
+   },
+   "merges": [
+    {
+     "kind": "table",
+     "ref": "tagger_candidate_disposition"
+    },
+    {
+     "kind": "table",
+     "ref": "tagger_config"
+    },
+    {
+     "kind": "table",
+     "ref": "kura_switch"
+    },
+    {
+     "kind": "proposed",
+     "ref": "owner_ruling",
+     "proposed_in": "T §2.1"
+    },
+    {
+     "kind": "proposed",
+     "ref": "policy",
+     "proposed_in": "O §2.1, S §3"
+    },
+    {
+     "kind": "proposed",
+     "ref": "asset_ruling",
+     "proposed_in": "S §3, O §2.4"
+    }
+   ],
+   "decided": {
+    "by": "the lead",
+    "on": "2026-12-06",
+    "task": 173,
+    "ref": "docs/notes/kura-design-map.md §0"
+   }
+  },
+  {
+   "id": "setting.operating",
+   "decision": "Operating values: the kura_node_setting shape (value, why, task, history) everywhere, with a global scope or a same-shaped kura_setting",
+   "into": {
+    "kind": "table",
+    "ref": "kura_node_setting"
+   },
+   "merges": [
+    {
+     "kind": "table",
+     "ref": "tagger_config"
+    },
+    {
+     "kind": "table",
+     "ref": "kura_switch"
+    },
+    {
+     "kind": "env",
+     "ref": "KURA_*",
+     "why": "55 settings (W §2.1)"
+    },
+    {
+     "kind": "proposed",
+     "ref": "kura_setting",
+     "proposed_in": "W §2.1"
+    },
+    {
+     "kind": "proposed",
+     "ref": "node_setting",
+     "proposed_in": "O §2.1"
+    }
+   ],
+   "decided": {
+    "by": "the lead",
+    "on": "2026-12-06",
+    "task": 173,
+    "ref": "docs/notes/kura-design-map.md §0"
+   }
+  },
+  {
+   "id": "node.identity",
+   "decision": "Nodes: kura_node is the only key; learning, grab and tagger workers are kura_node_role rows plus small per-role tables; every host column gets a foreign key",
+   "into": {
+    "kind": "table",
+    "ref": "kura_node"
+   },
+   "merges": [
+    {
+     "kind": "table",
+     "ref": "tagger_expected_worker"
+    },
+    {
+     "kind": "proposed",
+     "ref": "node",
+     "proposed_in": "O §2.1"
+    },
+    {
+     "kind": "proposed",
+     "ref": "learning_worker",
+     "proposed_in": "T §2.8"
+    },
+    {
+     "kind": "proposed",
+     "ref": "acq_worker",
+     "proposed_in": "W §2.5"
+    }
+   ],
+   "decided": {
+    "by": "the lead",
+    "on": "2026-12-06",
+    "task": 173,
+    "ref": "docs/notes/kura-design-map.md §0"
+   }
+  },
+  {
+   "id": "ops.observation",
+   "decision": "Operations observations: kura-status/1 into Review is the source; if Kura needs one, a single ops_observation table. The name observation stays with posts (0243)",
+   "into": {
+    "kind": "outside",
+    "ref": "Review (kura-status/1)"
+   },
+   "merges": [
+    {
+     "kind": "proposed",
+     "ref": "ops_observation",
+     "proposed_in": "W §2.1"
+    },
+    {
+     "kind": "proposed",
+     "ref": "observation (operations)",
+     "proposed_in": "O §2.6"
+    }
+   ],
+   "decided": {
+    "by": "the lead",
+    "on": "2026-12-06",
+    "task": 173,
+    "ref": "docs/notes/kura-design-map.md §0"
+   }
+  },
+  {
+   "id": "asset.identity",
+   "decision": "Assets: asset(sha256 PK, kind, bytes, origin) is the core; lora_asset and head are per-kind detail tables",
+   "into": {
+    "kind": "planned",
+    "ref": "asset"
+   },
+   "merges": [
+    {
+     "kind": "table",
+     "ref": "lora_asset"
+    },
+    {
+     "kind": "table",
+     "ref": "tagger_artifact"
+    },
+    {
+     "kind": "proposed",
+     "ref": "asset",
+     "proposed_in": "O §2.4"
+    },
+    {
+     "kind": "proposed",
+     "ref": "model_asset",
+     "proposed_in": "S §3"
+    },
+    {
+     "kind": "proposed",
+     "ref": "head",
+     "proposed_in": "T §2.6"
+    }
+   ],
+   "decided": {
+    "by": "the lead",
+    "on": "2026-12-06",
+    "task": 173,
+    "ref": "docs/notes/kura-design-map.md §0"
+   }
+  },
+  {
+   "id": "job.periodic",
+   "decision": "Periodic work: no job_run in Kura; definitions are Review Work, unit declarations are operations; Kura keeps only content periods (acq_subscription.every)",
+   "into": {
+    "kind": "outside",
+    "ref": "Review Work (#165)"
+   },
+   "merges": [
+    {
+     "kind": "proposed",
+     "ref": "job",
+     "proposed_in": "O §2.3"
+    },
+    {
+     "kind": "proposed",
+     "ref": "job_run",
+     "proposed_in": "O §2.3"
+    }
+   ],
+   "decided": {
+    "by": "the lead",
+    "on": "2026-12-06",
+    "task": 173,
+    "ref": "docs/notes/kura-design-map.md §0"
+   }
+  },
+  {
+   "id": "gpu.owner",
+   "decision": "Who holds the GPU: Review's claim is the source; the seven flag files become readers of it; the order is ruling(topic='gpu_order')",
+   "into": {
+    "kind": "outside",
+    "ref": "Review GPU claim (#228)"
+   },
+   "merges": [
+    {
+     "kind": "proposed",
+     "ref": "gpu_claim",
+     "proposed_in": "T §2.7"
+    },
+    {
+     "kind": "proposed",
+     "ref": "gpu_yield_request",
+     "proposed_in": "T §2.7"
+    }
+   ],
+   "decided": {
+    "by": "the lead",
+    "on": "2026-12-06",
+    "task": 173,
+    "ref": "docs/notes/kura-design-map.md §0"
+   }
+  },
+  {
+   "id": "age.verdict",
+   "decision": "Age: settled in the 0235 shape; T §2.4 is withdrawn",
+   "into": {
+    "kind": "table",
+    "ref": "age_answer"
+   },
+   "merges": [
+    {
+     "kind": "table",
+     "ref": "age_question"
+    },
+    {
+     "kind": "table",
+     "ref": "age_state"
+    },
+    {
+     "kind": "proposed",
+     "ref": "age_evidence",
+     "proposed_in": "T §2.4"
+    },
+    {
+     "kind": "proposed",
+     "ref": "age_question",
+     "proposed_in": "T §2.4"
+    }
+   ],
+   "decided": {
+    "by": "the lead",
+    "on": "2026-12-06",
+    "task": 173,
+    "ref": "docs/notes/kura-design-map.md §0"
+   }
+  },
+  {
+   "id": "character.identity",
+   "decision": "Characters: S's character is kura_character; only character_garment is added",
+   "into": {
+    "kind": "table",
+    "ref": "kura_character"
+   },
+   "merges": [
+    {
+     "kind": "table",
+     "ref": "kura_character_lora"
+    },
+    {
+     "kind": "proposed",
+     "ref": "character",
+     "proposed_in": "S §1"
+    },
+    {
+     "kind": "proposed",
+     "ref": "character_garment",
+     "proposed_in": "S §1"
+    }
+   ],
+   "decided": {
+    "by": "the lead",
+    "on": "2026-12-06",
+    "task": 173,
+    "ref": "docs/notes/kura-design-map.md §0"
+   }
+  },
+  {
+   "id": "label.human_judgement",
+   "decision": "Human judgements (GT): counts on pins first (TC), label_event later with pins derived from it",
+   "into": {
+    "kind": "table",
+    "ref": "post_tag_pin"
+   },
+   "merges": [
+    {
+     "kind": "table",
+     "ref": "post_tag_audit"
+    },
+    {
+     "kind": "table",
+     "ref": "observation"
+    },
+    {
+     "kind": "proposed",
+     "ref": "label_event",
+     "proposed_in": "T §2.3"
+    }
+   ],
+   "decided": {
+    "by": "the lead",
+    "on": "2026-12-06",
+    "task": 173,
+    "ref": "docs/notes/kura-design-map.md §0"
+   }
+  },
+  {
+   "id": "actor.who",
+   "decision": "Who did it: two columns everywhere (actor_user_id, actor_via); new tables start with them",
+   "into": {
+    "kind": "planned",
+    "ref": "actor_user_id + actor_via"
+   },
+   "merges": [
+    {
+     "kind": "column",
+     "ref": "*.updated_by",
+     "why": "free text today; five actor column types (W §2.1)"
+    }
+   ],
+   "decided": {
+    "by": "the lead",
+    "on": "2026-12-06",
+    "task": 173,
+    "ref": "docs/notes/kura-design-map.md §0"
+   }
+  }
+ ]
+}

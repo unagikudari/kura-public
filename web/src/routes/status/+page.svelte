@@ -1,261 +1,119 @@
 <script lang="ts">
-  import * as env from '$app/env/public';
+  // 稼働 on the dashboards' build (#94 step 5): the nav strip, full width, tiles for the intake and one DataTable for
+  // the cards installed extensions add (an extension's task states, …), sortable and searchable like every other board.
   import { onMount } from 'svelte';
-  import { t } from '#lib/i18n/index.ts';
-  const m = t();
-
-  // same-origin default — see src/lib/api.ts (avoids the '/api/api' bake bug)
-  const BASE = env.PUBLIC_API_URL ?? '';
+  import Header from '#lib/components/Header.svelte';
+  import Row from '#lib/layout/Row.svelte';
+  import Grid from '#lib/layout/Grid.svelte';
+  import DashboardNav from '#lib/components/DashboardNav.svelte';
+  import DataTable, { type Column } from '#lib/components/DataTable.svelte';
 
   interface PipelineStatus {
     totalPosts: number;
+    /** true when totalPosts is the planner's estimate (shown as 約) */
+    totalEstimated?: boolean;
     uploads1h: number;
     uploads24h: number;
     latestPost: { id: number; created: string; source: string | null } | null;
     poolCount: number;
     newPools24h: number;
     /** cards installed extensions add */
-    extensions?: { title: string; stats: { label: string; value: number; color?: string }[] }[];
+    extensions?: { title: string; extension?: string; stats: { label: string; value: number; color?: string }[] }[];
   }
+  type Stat = { area: string; label: string; value: number; color?: string; i: number };
 
   let data = $state<PipelineStatus | null>(null);
   let error = $state('');
-  let lastRefresh = $state('');
-  let autoRefresh = $state(true);
-  let timer: ReturnType<typeof setInterval> | null = null;
+  let updated = $state('');
+  let loading = $state(false);
 
   async function load() {
+    if (loading) return;
+    loading = true;
     try {
-      const res = await fetch(`${BASE}/api/pipeline/status`);
-      if (!res.ok) throw new Error(`${res.status}`);
+      const res = await fetch('/api/pipeline/status', { cache: 'no-store', signal: AbortSignal.timeout(10_000) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       data = await res.json();
       error = '';
-      lastRefresh = new Date().toLocaleTimeString('ja-JP');
-    } catch (e: any) {
-      error = e.message ?? 'fetch failed';
-    }
-  }
-
-  function startTimer() {
-    if (timer) clearInterval(timer);
-    timer = setInterval(load, 15_000);
+      updated = new Date().toLocaleTimeString('ja-JP');
+    } catch (e) {
+      error = `読めません (${(e as Error).message})`;
+    } finally { loading = false; }
   }
 
   onMount(() => {
-    load();
-    startTimer();
-    return () => { if (timer) clearInterval(timer); };
+    void load();
+    const t = setInterval(() => { if (!document.hidden) void load(); }, 60_000);
+    return () => clearInterval(t);
   });
 
-  function fmtAgo(iso: string): string {
-    const diff = Date.now() - new Date(iso).getTime();
-    const mins = Math.floor(diff / 60_000);
-    if (mins < 60) return `${mins}m ago`;
-    const hrs = Math.floor(mins / 60);
-    return `${hrs}h ${mins % 60}m ago`;
+  const n = (v: number) => v.toLocaleString('ja-JP');
+  function ago(iso: string): string {
+    const mins = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 60_000));
+    if (mins < 60) return `${mins} 分前`;
+    const h = Math.floor(mins / 60);
+    return h < 48 ? `${h} 時間 ${mins % 60} 分前` : `${Math.floor(h / 24)} 日前`;
   }
 
-  function toggleAuto() {
-    autoRefresh = !autoRefresh;
-    if (autoRefresh) startTimer();
-    else if (timer) { clearInterval(timer); timer = null; }
-  }
+  const stats = $derived<Stat[]>((data?.extensions ?? []).flatMap(c => c.stats.map(s => ({ area: c.title, ...s })))
+    .map((s, i) => ({ ...s, i })));
+  const COLS: Column<Stat>[] = [
+    { key: 'area', title: '区分', value: s => s.area },
+    { key: 'label', title: '項目', value: s => s.label },
+    { key: 'value', title: '件数', value: s => s.value, num: true, cell: valueCell },
+  ];
 </script>
 
-<svelte:head><title>Pipeline Status — kura</title></svelte:head>
+<svelte:head><title>稼働 — Kura</title></svelte:head>
 
-<div class="page">
-  <header class="top-bar">
-    <a href="/" class="back">{m.pages.status.back}</a>
-    <h1>Pipeline Status</h1>
-    <div class="controls">
-      <button onclick={load} class="refresh-btn">↻</button>
-      <button onclick={toggleAuto} class="auto-btn" class:active={autoRefresh}>
-        {autoRefresh ? '⏸ auto' : '▶ auto'}
-      </button>
-      {#if lastRefresh}<span class="ts">{lastRefresh}</span>{/if}
-    </div>
-  </header>
+{#snippet valueCell(s: Stat)}<b style:color={s.color}>{n(s.value)}</b>{/snippet}
 
-  {#if error}
-    <div class="card error">Error: {error}</div>
-  {/if}
-
+<Header showSearch={false} />
+<DashboardNav />
+<main class="status">
+  <Row gap="12px" style="margin-top:16px">
+    <h1>稼働</h1>
+    <span class="note">{updated ? `取得 ${updated} · 15 秒ごとに更新` : ''}</span>
+    <button type="button" class="refresh" onclick={() => load()} disabled={loading}>{loading ? '取得中…' : '更新'}</button>
+  </Row>
+  <p class="lead">取り込みの量と、拡張 (取得など) の作業の状態。</p>
+  {#if error}<p class="err" role="alert">{error}{data ? '。前回の値を表示しています。' : ''}</p>{/if}
   {#if data}
-    <div class="grid">
-      <!-- Upload Stats -->
-      <section class="card">
-        <h2>Uploads</h2>
-        <div class="stat-row">
-          <div class="stat">
-            <span class="stat-val">{data.totalPosts.toLocaleString()}</span>
-            <span class="stat-label">total posts</span>
-          </div>
-          <div class="stat">
-            <span class="stat-val highlight">{data.uploads1h.toLocaleString()}</span>
-            <span class="stat-label">last 1h</span>
-          </div>
-          <div class="stat">
-            <span class="stat-val">{data.uploads24h.toLocaleString()}</span>
-            <span class="stat-label">last 24h</span>
-          </div>
-        </div>
+    <Grid fill min="12.5rem" gap="8px" data-status-tiles>
+      <div class="tile"><b>{n(data.uploads1h)}</b><span>取り込み / 1 時間</span></div>
+      <div class="tile"><b>{n(data.uploads24h)}</b><span>取り込み / 24 時間</span></div>
+      <div class="tile"><b>{data.totalEstimated ? '約 ' : ''}{n(data.totalPosts)}</b><span>画像の総数</span></div>
+      <div class="tile"><b>{n(data.newPools24h)}</b><span>新しい pool / 24 時間</span></div>
+      <div class="tile"><b>{n(data.poolCount)}</b><span>pool の総数</span></div>
+      <div class="tile latest">
         {#if data.latestPost}
-          <div class="latest">
-            Latest: <a href="/post/{data.latestPost.id}">#{data.latestPost.id}</a>
-            — {fmtAgo(data.latestPost.created)}
-            {#if data.latestPost.source}
-              <div class="source">{data.latestPost.source}</div>
-            {/if}
-          </div>
-        {/if}
-      </section>
-
-      <!-- Pools -->
-      <section class="card">
-        <h2>Pools</h2>
-        <div class="stat-row">
-          <div class="stat">
-            <span class="stat-val">{data.poolCount.toLocaleString()}</span>
-            <span class="stat-label">total</span>
-          </div>
-          <div class="stat">
-            <span class="stat-val highlight">{data.newPools24h.toLocaleString()}</span>
-            <span class="stat-label">new (24h)</span>
-          </div>
-        </div>
-      </section>
-
-      {#each data.extensions ?? [] as card (card.title)}
-        <section class="card">
-          <h2>{card.title}</h2>
-          <div class="stat-row">
-            {#each card.stats as stat (stat.label)}
-              <div class="stat">
-                <span class="stat-val" style:color={stat.color}>{stat.value}</span>
-                <span class="stat-label">{stat.label}</span>
-              </div>
-            {/each}
-          </div>
-        </section>
-      {/each}
-    </div>
+          <b><a href={`/post/${data.latestPost.id}`}>#{data.latestPost.id}</a></b>
+          <span>最新の取り込み · {ago(data.latestPost.created)}</span>
+          {#if data.latestPost.source}<span class="src" title={data.latestPost.source}>{data.latestPost.source}</span>{/if}
+        {:else}<b>—</b><span>最新の取り込み</span>{/if}
+      </div>
+    </Grid>
+    <h2>拡張の作業</h2>
+    <DataTable rows={stats} columns={COLS} key={s => s.i} label="拡張の作業の件数" initialSort="area"
+               search={s => `${s.area} ${s.label}`} empty="作業を報告する拡張はありません" />
   {:else if !error}
-    <div class="card muted">Loading...</div>
+    <p class="note" role="status">読み込み中…</p>
   {/if}
-</div>
+</main>
 
 <style>
-  .page {
-    max-width: 720px;
-    margin: 0 auto;
-    padding: var(--control-padding-x);
-    color: var(--text);
-  }
-  .top-bar {
-    display: flex;
-    align-items: center;
-    gap: var(--control-gap);
-    margin-bottom: var(--control-gap);
-  }
-  .back {
-    color: #e0c97f;
-    text-decoration: none;
-    font-weight: bold;
-    font-size: var(--control-font);
-   white-space: nowrap;}
-  h1 { font-size: 14px; margin: 0; flex: 1; }
-  .controls {
-    display: flex;
-    align-items: center;
-    gap: var(--control-gap);
-  }
-  .refresh-btn, .auto-btn {
-    padding: 0 var(--control-padding-x);
-    background: var(--surface-raised);
-    border: 1px solid var(--line);
-    color: #bbb;
-    border-radius: var(--control-radius);
-    cursor: pointer;
-    font-size: var(--control-font);
-   height: var(--control-height); box-sizing: border-box;}
-  .refresh-btn:hover, .auto-btn:hover { background: var(--surface-hover); }
-  .auto-btn.active { border-color: #4caf50; color: #4caf50; }
-  .ts { font-size: 0.75rem; color: var(--muted); }
-
-  .grid {
-    display: flex;
-    flex-direction: column;
-    gap: var(--control-gap);
-  }
-  .card {
-    background: var(--surface);
-    border: 1px solid var(--line);
-    border-radius: var(--control-radius);
-    padding: var(--control-padding-x);
-  }
-  .card.error {
-    border-color: #e05050;
-    color: #e05050;
-  }
-  .card.muted { color: var(--muted); }
-  h2 {
-    font-size: var(--control-font);
-    color: #888;
-    margin: 0 0 var(--control-gap);
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-  }
-  .stat-row {
-    display: flex;
-    gap: var(--control-padding-x);
-   justify-content: space-between; flex-wrap: wrap;}
-  .stat {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-  }
-  .stat-val {
-    font-size: 1.6rem;
-    font-weight: bold;
-    color: var(--text);
-    line-height: 1.2;
-  }
-  .stat-val.highlight { color: #4a9eff; }
-  .stat-label {
-    font-size: 0.72rem;
-    color: var(--muted);
-    margin-top: 2px;
-  }
-  .latest {
-    margin-top: var(--control-gap);
-    font-size: 0.82rem;
-    color: #999;
-  }
-  .latest a { color: #4a9eff; text-decoration: none; }
-  .latest a:hover { text-decoration: underline; }
-  .source {
-    margin-top: 2px;
-    color: var(--muted);
-    font-size: 0.75rem;
-    word-break: break-all;
-  }
-  .lock {
-    display: flex;
-    align-items: flex-start;
-    gap: 0.6rem;
-    padding: 0.6rem;
-    border-radius: 6px;
-  }
-  .lock.locked { background: #2a1a1a; }
-  .lock.unlocked { background: #1a2a1a; color: #6d6; }
-  .lock-icon { font-size: 1.2rem; }
-  .lock-text { font-size: 0.82rem; word-break: break-all; }
-  .lock-age { font-size: 0.72rem; color: #888; margin-top: 2px; }
-
-  .top-bar, .controls { flex-wrap: wrap; }
-  @media (max-width: 600px) {
-    h1 { font-size: var(--control-font); }
-    .ts { font-size: var(--control-count-font); }
-  }
+  .status { padding: 0 20px 24px; }
+  h1 { font-size: 1.25rem; margin: 0; }
+  h2 { font-size: 15px; margin: 20px 0 8px; }
+  .lead { margin: 4px 0 12px; color: var(--muted); font-size: .85rem; }
+  .note { font-size: 12px; color: var(--muted); }
+  .refresh { margin-left: auto; padding: 4px 12px; border: 1px solid var(--line); border-radius: 5px;
+    background: var(--background); color: var(--text); cursor: pointer; }
+  .err { color: #f85149; font-size: 13px; }
+  .tile { border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; font-size: 12px; color: var(--muted);
+    display: flex; flex-direction: column; min-width: 0; }
+  .tile b { font-size: 22px; color: var(--text); }
+  .tile.latest { grid-column: span 2; }
+  .src { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @media (max-width: 30em) { .status { padding: 0 12px 16px; } .tile.latest { grid-column: auto; } }
 </style>

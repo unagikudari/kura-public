@@ -69,7 +69,14 @@ def _write_backup(target,env):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output',type=Path,required=True);p.add_argument('--mount',type=Path,required=True)
-    args=p.parse_args();print(json.dumps(backup(args.output,args.mount)))
+    args=p.parse_args();result=backup(args.output,args.mount);print(json.dumps(result))
+    try:   # kura #460: the last success, apart from the running status; never fails the backup
+        import os as _os, sys as _sys
+        _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+        from backup_stamp import record
+        record('claim-storage', 'claims backed up')
+    except Exception as exc:  # noqa: BLE001
+        print(f'backup succeeded; its last-success stamp was not written: {exc}', file=_sys.stderr)
 
 
 if __name__=='__main__':main()

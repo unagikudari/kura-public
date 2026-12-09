@@ -1,0 +1,113 @@
+{
+ "_doc": "The shape of each node setting's value (#197, api/node_registry.py): PUT /api/nodes/{machine}/settings/{key} refuses a value that does not match, and a key that is not here. Change a shape here, in git, before writing a value of the new shape.",
+ "schema": "kura-node-settings/1",
+ "keys": {
+  "absorbs": {
+   "type": "array",
+   "items": {
+    "type": "string"
+   }
+  },
+  "checkout": {
+   "type": "string",
+   "pattern": "^/"
+  },
+  "comfy": {
+   "type": "object",
+   "required": [
+    "dir",
+    "restart"
+   ],
+   "properties": {
+    "dir": {
+     "type": "string",
+     "pattern": "^/"
+    },
+    "restart": {
+     "type": "string",
+     "enum": [
+      "next",
+      "queue_empty"
+     ]
+    },
+    "python": {
+     "type": "object",
+     "minProperties": 1,
+     "maxProperties": 1,
+     "properties": {
+      "venv": {
+       "type": "string",
+       "pattern": "^/"
+      },
+      "image": {
+       "type": "string"
+      }
+     },
+     "additionalProperties": false
+    }
+   }
+  },
+  "delivery": {
+   "type": "string",
+   "enum": [
+    "pull",
+    "push"
+   ]
+  },
+  "edge": {
+   "type": "object"
+  },
+  "env": {
+   "type": "object"
+  },
+  "home": {
+   "type": "string",
+   "pattern": "^/"
+  },
+  "instances": {
+   "type": "object"
+  },
+  "models_dir": {
+   "type": "string"
+  },
+  "notes": {
+   "type": "array"
+  },
+  "original_archive": {
+   "type": "object"
+  },
+  "profiles": {
+   "type": "array"
+  },
+  "repo_units": {
+   "type": "array",
+   "items": {
+    "type": "string"
+   }
+  },
+  "repo_units_note": {
+   "type": "array"
+  },
+  "service": {
+   "type": "object"
+  },
+  "thermal_guard": {
+   "type": "object"
+  },
+  "thermal_pace": {
+   "type": "object"
+  },
+  "trial_requires_yield": {
+   "type": "boolean"
+  },
+  "units": {
+   "type": "object"
+  },
+  "venv": {
+   "type": "string"
+  },
+  "venv_bounds": {
+   "type": "object"
+  }
+ }
+}

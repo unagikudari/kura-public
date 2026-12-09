@@ -38,6 +38,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from node_files import node_file  # noqa: E402  kura #91: api/env from the main checkout, also from a worktree
 BASELINES = REPO / "api/alembic/baseline"
 NAME = re.compile(r"[a-z_][a-z0-9_]*")
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -217,11 +219,48 @@ def upgrade(s: dict) -> None:
     print("upgraded to head")
 
 
+def runtime_python(show=None) -> str | None:
+    """The python kura-api runs on: its unit's ExecStart (a drop-in may point at a runtime:
+    runtimes/<v>/bin/python), else the venv the README names. None when neither is here."""
+    if show is None:
+        try:
+            show = subprocess.run(["systemctl", "--user", "show", "kura-api", "-p", "ExecStart", "--value"],
+                                  capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            show = ""
+    for m in re.finditer(r"path=(\S+)", show or ""):
+        exe = Path(m.group(1))
+        python = exe if exe.name.startswith("python") else exe.with_name("python")
+        if python.exists():
+            return str(python)
+    venv = Path.home() / ".local/share/kura-api/venv/bin/python"
+    return str(venv) if venv.exists() else None
+
+
+def ensure_alembic(argv: list[str], *, can_import=None, find=runtime_python, execv=os.execv) -> None:
+    """12-06: the owner ran this with /usr/bin/python3, which has no alembic, and the upgrade failed twice. Re-run
+    under kura-api's own python when this one cannot import alembic; when there is none, stop and name the command."""
+    if can_import is None:
+        import importlib.util
+        can_import = importlib.util.find_spec("alembic") is not None
+    if can_import:
+        return
+    python = find()
+    if python and Path(python).resolve() != Path(sys.executable).resolve() and not os.environ.get("KURA_DATABASE_REEXEC"):
+        os.environ["KURA_DATABASE_REEXEC"] = "1"
+        print(f"alembic is not importable by {sys.executable}; running under kura-api's python {python}", flush=True)
+        execv(python, [python, str(Path(__file__).resolve()), *argv])
+        return                                       # only an injected execv returns
+    raise SystemExit(f"alembic is not importable by {sys.executable}. Run it with kura-api's python: "
+                     f"{python or '<kura-api runtime>/bin/python'} ops/install/database.py {' '.join(argv)}")
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("operation", choices=["create", "upgrade"])
-    p.add_argument("--environment", type=Path, default=REPO / "api/env")
+    p.add_argument("--environment", type=Path, default=node_file("api/env"))
     a = p.parse_args()
+    ensure_alembic(sys.argv[1:])
     (create if a.operation == "create" else upgrade)(settings(a.environment))
     return 0
 

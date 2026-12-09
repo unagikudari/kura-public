@@ -151,14 +151,15 @@ def test_cycle_stops_before_training_when_exclusion_refresh_fails(tmp_path):
     scripts.mkdir(); data.mkdir()
     shutil.copy2(Path(sync.__file__).with_name('update_cycle.sh'), scripts / 'update_cycle.sh')
     (scripts / 'fetch_excluded.py').write_text('raise SystemExit(1)\n')
-    (scripts / 'cycle_signal.py').write_text('from pathlib import Path\nPath("failure-signal").write_text("recorded")\n')
+    bin_dir = tmp_path / 'bin'; bin_dir.mkdir()
+    (bin_dir / 'logger').write_text('#!/bin/sh\necho "$@" > failure-signal\n'); (bin_dir / 'logger').chmod(0o755)
     for name in ('train_heads.py','auto_apply.py','retire_pools.py','record_generation.py'):
         (scripts / name).write_text('from pathlib import Path\nPath("must-not-run").touch()\n')
     result = subprocess.run(['bash', str(scripts / 'update_cycle.sh')], env={
-        'PATH':os.environ['PATH'], 'HOME':str(tmp_path), 'TAGGER_HEADS_DATA':str(data),
+        'PATH':f"{bin_dir}:{os.environ['PATH']}", 'HOME':str(tmp_path), 'TAGGER_HEADS_DATA':str(data),
         'KTOK':'test-only', 'PY':'python3'
     }, capture_output=True, text=True)
     assert result.returncode == 1
-    assert (data / 'failure-signal').exists()
+    assert 'exclusions が失敗' in (data / 'failure-signal').read_text()   # the journal line
     assert not (data / 'must-not-run').exists()
     assert 'exclusions FAILED' in (data / 'cycle.log').read_text()

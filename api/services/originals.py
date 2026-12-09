@@ -85,6 +85,15 @@ def classify(path: Path) -> Location | None:
     return None
 
 
+def unreachable(path: Path) -> bool:
+    """The name is a link whose target cannot be reached now (#307: the external disk is detached) — as opposed
+    to a name that is not there at all."""
+    try:
+        return path.is_symlink() and not path.exists()
+    except OSError:
+        return True
+
+
 def remote() -> bool:
     return bool(config.ARCHIVE_OBJECTS_URL)
 

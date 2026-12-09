@@ -14,6 +14,8 @@ class PagedResult(BaseModel, Generic[T]):
     limit: int = 40
     total: int = 0
     totalBytes: int = 0  # sum of file_size over the whole filtered set
+    totalApprox: bool = False  # total from a shared snapshot taken before the listing last changed (shown as 約)
+    nextCursor: Optional[str] = None  # keyset position of this page's last row; set only when a further page exists
     results: list[T] = []
 
 
@@ -31,6 +33,10 @@ class MicroTag(BaseModel):
     # post_tag_pin.state ('present' = 施錠/人間が明示確定、タガー上書き不可)。
     # 単一 post 詳細でのみ populate — 一覧経路は None のまま (payload 節約)。
     pinned: str | None = None
+    # where the tag on this post came from (post_tag.origin, 0240 — owner 12-05 #173 (A)): human / tagger /
+    # source_author / unknown, and the unit (page / work). Single post detail only, like pinned.
+    origin: str | None = None
+    originUnit: str | None = None
 
     @model_serializer(mode='wrap')
     def serialize(self, handler):

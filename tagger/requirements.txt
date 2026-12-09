@@ -12,7 +12,7 @@ requests>=2.31
 # an existing venv must replace the vulnerable versions too (PSIRT 2026-11-11).
 anyio>=4.14.2
 certifi>=2026.10.19
-filelock>=4.2.1
+filelock>=4.3.0  # PSIRT 2026-12-09: 30 advisories against 4.2.10 in the primary tagger venv
 setuptools>=84.1.0
 urllib3>=2.8.0
 

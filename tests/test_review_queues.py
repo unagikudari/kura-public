@@ -204,6 +204,14 @@ def test_explicit_recheck_preserves_frozen_provenance_and_uses_new_response_rout
     assert q['source_provenance'] == explicit_item()['source_provenance']
     assert q['model_sha256'] is None
 
+@pytest.mark.parametrize('kind', ['priority_boundary', 'overassigned_recheck', 'blocked_group_split'])
+def test_the_refills_own_recheck_kinds_are_admitted(tmp_path, kind):
+    """2026-11-30 20:28 – 12-01: every refill import was refused (provenance_invalid) because these kinds,
+    which the refill writes and the catalog counts as needed, were never admitted by the parser."""
+    write(tmp_path, dict(explicit_item(), source_provenance={'kind': kind, 'artifact_sha256': 'c'*64}))
+    q, = load_queues(tmp_path)
+    assert q['source_provenance']['kind'] == kind
+
 @pytest.mark.parametrize('change', [
     {'media_sha256':{'3':'d'*64}},
     {'media_sha256':{'3':'d'*64,'8':'d'*64,'12':'not-hash'}},

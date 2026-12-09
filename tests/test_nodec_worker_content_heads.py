@@ -35,7 +35,7 @@ class _Head:
 
 @pytest.fixture(autouse=True)
 def _stub_prob(monkeypatch):
-    monkeypatch.setattr(w, "_content_head_prob", lambda img, m: m.prob)
+    monkeypatch.setattr(w, "_content_head_prob", lambda img, m, features=None: m.prob)
 
 
 # policy 由来の head 束を作る。**タグ名の表はテスト側にも置かない** —
@@ -125,7 +125,7 @@ def test_no_heads_at_all_is_harmless():
 
 def test_inference_failure_does_not_lose_other_heads(monkeypatch):
     """1 つの head が落ちても、残りの head とタグ付け全体は生き残る。"""
-    def flaky(img, m):
+    def flaky(img, m, features=None):
         if m.prob == 0.9:
             raise RuntimeError("boom")
         return m.prob
@@ -236,6 +236,7 @@ def test_execution_identity_excludes_loaded_but_unevaluated_heads():
 
 
 def test_loaded_artifact_exposes_full_execution_hash(monkeypatch, tmp_path):
+    pytest.importorskip("torch")  # the tagger venv's inference runtime, absent from the API venv
     from types import SimpleNamespace
     from tagger import content_head_model, nodec_autotag_worker
     from tagger.content_head_policy import executed_heads

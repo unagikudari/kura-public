@@ -14,15 +14,21 @@ echo "=== cycle start $(date -Is) ==="
 # GPU 排他は gpu_batch_gate.py (--once --no-wait) に一本化。
 # ExecStart 側の gate が HOLD なら rc75 で skip し、この cycle は起動しない。
 # (旧: inline nvidia-smi used>10000 skip は plan kura-lora-schema-dashboard rev2 P2 で撤去)
-# ── 失敗を broker から見えるようにする ────────────────────────────────────
+# ── 失敗を journal から見えるようにする ───────────────────────────────────
 # 2026-08-02〜03 に本サイクルは **5 回連続で失敗し 2 日間止まった**が誰も気づか
 # なかった。journal に出るのは gate の `WORKER_EXIT rc=1` だけで、本文は cycle.log
 # に埋もれる (上の exec で stdout/stderr をここへ流しているため)。
-# **失敗が黙るなら監視は存在しないのと同じ**なので、結果を signal にする。
+# **失敗が黙るなら監視は存在しないのと同じ**なので、結果を journal (logger) に出す。
+# 2026-11-29: 以前は broker の signal (tagger/heads/cycle_signal.py、
+# ~/deploy-checkout/.env と localhost:8000 前提) だったが、broker は退役済みで何も届いていなかった。
+signal() {  # signal <priority> <message>
+  logger -t kura-heads-cycle -p "user.$1" -- "$2" 2>/dev/null || true
+  echo "[cycle] $2" >&2
+}
 fail() {  # fail <段階名> — 直近のエラー行を添える (「失敗した」だけでは次の 1 手が無い)
   local last
   last=$(grep -E "Error|error:|Traceback|FAILED" cycle.log | tail -1 | cut -c1-300)
-  python3 "$HERE/cycle_signal.py" 1 "$1 が失敗: ${last:-(詳細なし)}"
+  signal err "$1 が失敗: ${last:-(詳細なし)}"
   echo "$1 FAILED"
   exit 1
 }
@@ -64,5 +70,5 @@ python3 "$HERE/record_generation.py" || echo "gen record skipped"
 # (nginx/kura-api の static マウントに無し)、push しても誰も見ていない。
 # retrain+auto_apply(本体作業)は継続。dashboard 3行だけを撤去した。
 # 復活が要る場合は git 履歴 / update_cycle.sh.pre-gate.bak 参照。
-python3 "$HERE/cycle_signal.py" 3 "cycle 完了 (generation=$GEN)"
+signal info "cycle 完了 (generation=$GEN)"
 echo "=== cycle done $(date -Is) ==="

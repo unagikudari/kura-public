@@ -29,7 +29,16 @@ from api.db.models import Base  # noqa: E402
 from api.routers import posts as P  # noqa: E402
 from scripts import merge_duplicate_posts as M  # noqa: E402
 
-DATA = b"one image, two posts"
+def _png():
+    import io
+    from PIL import Image
+    out = io.BytesIO()
+    Image.new("RGB", (8, 8), (40, 120, 200)).save(out, "PNG")
+    return out.getvalue()
+
+
+# A real picture: the merge compares the duplicate's original with its served view (2026-11-22).
+DATA = _png()
 SHA1 = hashlib.sha1(DATA).hexdigest()
 T_DUP, T_REP = datetime(2026, 3, 1, 9, 0), datetime(2026, 5, 1, 9, 0)
 
@@ -113,6 +122,7 @@ def db(cluster, monkeypatch):
                           "mime-type": "image/png", "version": 1, "creation_time": datetime(2026, 1, 1)})
     eng.dispose()
     monkeypatch.setattr(M, "original_bytes", lambda pid, mime, checksum: (DATA, []))
+    monkeypatch.setattr(M, "current_rendition", lambda db, pid, kind: ("v" * 64, DATA))  # its view shows it
     monkeypatch.setattr(M, "contents", lambda pid, mime: ({SHA1: DATA}, {SHA1: [f"{pid}.png"]}))
     monkeypatch.setattr(M.files, "content_lock", lambda pid: contextlib.nullcontext())
     yield cluster

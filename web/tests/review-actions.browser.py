@@ -13,6 +13,7 @@ def exercise(context,base,width,phone,evidence):
  p.route('**/api/tagger-dashboard/nodes',lambda r:r.fulfill(json={'nodes':[],'unexpected':[]}))
  p.route('**/api/tagger-dashboard?*',lambda r:r.fulfill(content_type='text/html',body='<section data-tagger-category="overview">runtime</section>'))
  p.route('**/api/tagger-dashboard/experiment',lambda r:r.fulfill(content_type='text/html',body='<div id="experiment-observation"></div>'))
+ p.add_init_script("sessionStorage.setItem('kura-review-card','page')")  # the page's controls, not the phone card
  p.goto(base+'/tagger-dashboard#overview',wait_until='networkidle')
  box=p.locator('.actions')
  def settled_refresh(background=False):
@@ -231,7 +232,7 @@ def exercise(context,base,width,phone,evidence):
  expect(p.get_by_role('region',name='確認セットの受領と比較')).to_have_count(0)
  expect(p.get_by_role('region',name='あなたへの確認依頼').get_by_role('alert')).to_be_visible()
  expect(p.get_by_role('region',name='本番と改善処理の現在地')).to_be_visible()
- assert p.locator('.dash-frame').bounding_box()['height']>=p.viewport_size['height']*.6
+ expect(p.locator('iframe')).to_have_count(0)   # 概要's 詳細 render on the dashboards' build (#94)
  assert box.evaluate('e=>e.scrollHeight<=e.clientHeight+1')
  assert not errors and p.evaluate('document.documentElement.scrollWidth<=innerWidth')
  p.close();return {'width':width,'historical_uncertain_is_response_not_quality':True,'keyboard_graph_toggle_and_request_focus':True,'pointer_request_feedback':True,'touch_request_feedback':phone,'multi_request_target':True,'request_identity_preserved_on_refresh':True,'request_timestamp_nearby':True,'zero_track_visible':True,'completed_queue_has_no_request_link':True,'remaining_link':True,'failure_not_no_work':True,'optional_direct_link':True,'total_denominator':True,'filter_and_clear':True,'request_priority':True,'tap_targets_44px':True,'collapsed_graph_marker':True,'remaining_sort_order':True,'disagreement_sort_order':True,'completed_browse_link':True,'candidate_request_then_received':True}

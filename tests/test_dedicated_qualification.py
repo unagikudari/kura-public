@@ -34,6 +34,7 @@ def test_invalid_quality_evidence_cannot_pass(changes):
 
 
 def test_full_worker_probe_needs_actual_execution_and_same_decision(monkeypatch):
+    pytest.importorskip("av")  # the tagger venv's inference runtime, absent from the API venv
     from tagger import dedicated_qualification as q, infer
 
     identity = dict(tag="fixture", artifact_sha256="a" * 64, threshold=.5, apply_mode="replace")
@@ -105,6 +106,7 @@ def test_trial_staging_is_idempotent_and_checks_display_identity(tmp_path):
 
 
 def test_trial_loader_requires_exact_release_and_uses_trial_inventory(monkeypatch):
+    pytest.importorskip("av")  # the tagger venv's inference runtime, absent from the API venv
     from unittest.mock import Mock
     from tagger import character_policy, dedicated_qualification as q, dedicated_protocol as p, infer
 

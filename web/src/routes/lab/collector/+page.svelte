@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import Row from '#lib/layout/Row.svelte';
   import { droppedFiles, planFiles, selectedFiles, type ImportFile } from '#lib/collector/importFiles.ts';
   import { collectorApi, CollectorApiError as ApiError, parseTagInput } from '#lib/collector/api.ts';
   import { planImport, readImportItems, matchImportFiles, type ImportPlan, type ImportItem, type ImportOperation } from '#lib/collector/importOperations.ts';
@@ -320,11 +321,11 @@
     <button disabled={busy || tagBusy} aria-label={m.collector.page.search} title={m.collector.page.search}>🔍</button>
     <button type="button" disabled={busy || tagBusy} onclick={() => { kind = ''; void filter([]); }} aria-label={m.collector.page.clearFilter} title={m.collector.page.clearFilter}>✕</button>
   </form>
-  <section class="selection" aria-label={m.collector.page.selectionLabel}>
+  <Row as="section" gap="10px" style="margin:18px 0" aria-label={m.collector.page.selectionLabel}>
     <button disabled={busy || tagBusy || !items.length} onclick={() => { chosen = new Set([...new Set(items.map(item => item.id))].slice(0, 100)); }}>{m.collector.page.selectShown}</button>
     <button disabled={busy || tagBusy || !chosen.size} onclick={() => { chosen = new Set(); }}>{m.collector.page.clearSelection}</button>
     <button disabled={busy || tagBusy} onclick={() => statusReady ? refresh() : initialize()}>{m.collector.page.reloadList}</button>
-  </section>
+  </Row>
   {#if tagTargets.length || tagBusy}
     <TagEditor targets={tagTargets} currentTags={tagTargets.length === 1 ? items.find(item => item.id === tagTargets[0].asset_id)?.tags ?? [] : []}
       disabled={busy} onchanged={labelsChanged} onbusy={(value) => { tagBusy = value; }} />
@@ -343,7 +344,7 @@
   <div class="grid">
     {#each items as item (item.entry_id ?? item.id)}
       <article>
-        <label class="choose"><input type="checkbox" aria-label={m.collector.page.selectItem(item.relative_path ?? item.original_name)} checked={chosen.has(item.id)} disabled={busy || tagBusy} onchange={() => toggle(item)} />{m.collector.page.select}</label>
+        <Row as="label" gap="6px" style="margin-bottom:6px"><input type="checkbox" aria-label={m.collector.page.selectItem(item.relative_path ?? item.original_name)} checked={chosen.has(item.id)} disabled={busy || tagBusy} onchange={() => toggle(item)} />{m.collector.page.select}</Row>
         {#if item.media_type.startsWith('video/')}
           <VideoPreview asset={item.id} name={item.original_name} />
           <a href={`/m/collector-next/media/${item.id}/original`}>{m.collector.page.downloadOriginal}</a>
@@ -365,26 +366,25 @@
 </main>
 
 <style>
-  main { max-width: 1200px; margin: auto; padding: 24px; color: var(--text, #ddd); }
+  main { max-width: 75rem; margin: auto; padding: 24px; color: var(--text, #ddd); }
   h1 { font-size: 1.7rem; } p { line-height: 1.7; } a { color: #8cc4ff; }
   .controls, form { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
   .controls { margin: 24px 0; } input, select, button { padding: 10px; border: 1px solid #555; border-radius: 7px; background: #222; color: #eee; }
   button { cursor: pointer; } button:disabled { opacity: .55; cursor: wait; }
   .file { display: none; } .drop { width: 100%; padding: 36px 12px; border: 2px dashed #6994ba; background: #19232e; }
-  .intro { display:flex; align-items:center; justify-content:space-between; gap:16px; margin:20px 0 12px; }.intro h1 { margin:6px 0; font-size:clamp(21px,3vw,30px); line-height:1.3; }.intro p { color:var(--muted); margin:6px 0; }.intro>a { font-size:13px; flex-shrink:0; }.preview-label { color:var(--muted); font-size:12px; }.import-help { font-size:13px; color:var(--muted); }.import-help summary { cursor:pointer; }.import-help p { max-width:850px; }
-  .drop { display:flex; flex-direction:column; align-items:center; gap:8px; padding:24px 12px; }.drop svg { width:36px; height:36px; color:var(--accent,#8cc4ff); }.drop strong { font-size:18px; }.drop span { font-size:12px; color:var(--muted,#aaa); }.drop:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+  .intro { display:flex; align-items:center; justify-content:space-between; gap:16px; margin:20px 0 12px; }.intro h1 { margin:6px 0; font-size:clamp(21px,3vw,30px); line-height:1.3; }.intro p { color:var(--muted); margin:6px 0; }.intro>a { font-size:13px; flex-shrink:0; }.preview-label { color:var(--muted); font-size:12px; }.import-help { font-size:13px; color:var(--muted); }.import-help summary { cursor:pointer; }.import-help p { max-width:53.125rem; }
+  .drop { display:flex; flex-direction:column; align-items:center; gap:8px; padding:24px 12px; }.drop svg { width:2.25rem; height:36px; color:var(--accent,#8cc4ff); }.drop strong { font-size:18px; }.drop span { font-size:12px; color:var(--muted,#aaa); }.drop:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
   .import-footer { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin:10px 0; }.destination { font-size:13px; overflow-wrap:anywhere; color:var(--muted); }.folder { padding:6px 10px; }
   .import-history { margin:18px 0; border-top:1px solid var(--line,#444); padding-top:10px; }.import-history li { overflow-wrap:anywhere; }.import-history h2 { font-size:15px; }.history-row { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:8px 0; border-bottom:1px solid var(--line,#444); font-size:12px; }.history-row>div { min-width:0; }.history-row small { display:block; margin-top:4px; overflow-wrap:anywhere; }.history-row button { flex-shrink:0; }.muted { color:var(--muted); font-size:12px; }
   .import-status { margin:12px 0; }.import-status p { font-size:13px; margin:6px 0; overflow-wrap:anywhere; }.progress-heading { display:flex; flex-wrap:wrap; gap:8px; justify-content:space-between; font-size:13px; }progress { width:100%; height:8px; accent-color:var(--accent,#8cc4ff); }
-  @media(max-width:600px) { main { padding:16px 12px; }.intro { align-items:flex-start; flex-direction:column; gap:6px; }.controls { gap:8px; margin:16px 0; }.controls>label { display:flex; flex-direction:column; gap:6px; width:100%; }.controls select { max-width:100%; }.controls form { width:100%; gap:8px; }.controls input { min-width:0; flex:1; width:100px; }.search input { min-width:0; width:100%; }.grid { grid-template-columns:repeat(auto-fill,minmax(135px,1fr)); gap:10px; } }
+  @media(max-width: 37.5em) { main { padding:16px 12px; }.intro { align-items:flex-start; flex-direction:column; gap:6px; }.controls { gap:8px; margin:16px 0; }.controls>label { display:flex; flex-direction:column; gap:6px; width:100%; }.controls select { max-width:100%; }.controls form { width:100%; gap:8px; }.controls input { min-width:0; flex:1; width:6.25rem; }.search input { min-width:0; width:100%; }.grid { grid-template-columns:repeat(auto-fill,minmax(8.4375rem,1fr)); gap:10px; } }
 
-  .search, .selection { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 18px 0; }
-  .search input { flex: 1; min-width: 240px; }
-  .choose { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+  .search { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 18px 0; }
+  .search input { flex: 1; min-width: 15rem; }
   .tags { display: flex; flex-wrap: wrap; gap: 5px; }
   .tags button { padding: 3px 7px; border-color: #45627e; background: #1e3245; color: #b9dcff; font-size: .8rem; }
   .export small { display: block; margin-top: 6px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px,1fr)); gap: 18px; margin: 24px 0; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(11.25rem,1fr)); gap: 18px; margin: 24px 0; }
   article { min-width: 0; } article div { overflow-wrap: anywhere; margin-top: 6px; }
   img { width: 100%; height: 180px; object-fit: contain; background: #171717; border-radius: 6px; }
   small { color: #aaa; } .error { color: #ffaaaa; } .notice { padding: 12px; background: #403820; border-radius: 7px; }

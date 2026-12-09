@@ -2,7 +2,7 @@
 import asyncio,logging,os
 from typing import Literal
 from uuid import UUID
-from fastapi import APIRouter,Depends
+from fastapi import APIRouter,Depends,Response
 from pydantic import BaseModel,ConfigDict,Field
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
@@ -59,7 +59,8 @@ async def review_set(ref:str,db:AsyncSession=Depends(get_db),user:User=Depends(g
   answered=len(ids)-len(incomplete)
  if third and not answered and not await awaiting_resolution(db,q):
   answered=len(ids)
- return dict(counts=counts,tag_description=definition["description"] if definition else None,
+ retired=await service.queue_retired(db,q)
+ return dict(retired=retired,counts=counts,tag_description=definition["description"] if definition else None,
              exclusive_tags=definition["exclusive_tags"] if definition else [],
              paired_frame_sha256=q["frame_sha256"] if is_paired_review(q) else None,adjudication=third,queue_sha256=ref,tag=q['tag'],purpose=q['purpose'],source_provenance=q['source_provenance'],post_ids=ids,excluded_count=len(q['post_ids'])-len(ids),decisions=states,remaining=len(ids)-answered,quality_granted=False)
 
@@ -93,29 +94,66 @@ async def judge_group(ref:str,post_id:int,body:GroupJudgment,db:AsyncSession=Dep
  except Exception:
   await db.rollback();raise
 
+class Marks:
+ """Where an answer's time goes (owner 2026-12-04 「タグ判定に対する反応が遅い」): ms per stage, one journal line per
+ answer (review-judgment-timing {...}) and a Server-Timing header. Measures only; changes nothing."""
+ def __init__(self):
+  import time
+  self.clock=time.perf_counter;self.t0=self.last=self.clock();self.ms={}
+ def __call__(self,stage):
+  now=self.clock();self.ms[stage]=round((now-self.last)*1000,1)+self.ms.get(stage,0);self.last=now
+ def total(self):return round((self.clock()-self.t0)*1000,1)
+ def header(self):return ', '.join(f'{k};dur={v}' for k,v in self.ms.items())+f', total;dur={self.total()}'
+ def log(self,**extra):
+  import json
+  logging.getLogger('kura.review_timing').warning('review-judgment-timing %s',json.dumps({**extra,'ms':self.ms,'total_ms':self.total()},sort_keys=True))
+
+REFILL_UNIT='kura-tagger-review-refill.service'
+
+async def start_refill():
+ """The answer that completes a set asks systemd to run the refill now and returns at once. Running the refill inside
+ the request cost the owner 2-4 s on that answer and never finished there: on primary, from 2026-12-04 05:15 all 14 inline
+ runs ended in the 4 s timeout (9) or the refill's 2 s lock timeout while the timer held the registry lock (5); the
+ timer's own runs take 5-8 s. `start` of a oneshot unit that is already running adds nothing, and the timer still
+ covers a failed start."""
+ log=logging.getLogger(__name__)
+ try:
+  proc=await asyncio.create_subprocess_exec('systemctl','--user','--no-block','start',
+   os.environ.get('KURA_REVIEW_REFILL_UNIT') or REFILL_UNIT,
+   stdin=asyncio.subprocess.DEVNULL,stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.PIPE)
+  _,err=await asyncio.wait_for(proc.communicate(),timeout=2)
+  if proc.returncode:log.warning("Review refill left to its timer: systemctl rc=%s %s",proc.returncode,err.decode(errors='replace').strip()[:200])
+ except Exception as exc:
+  log.warning("Review refill left to its timer: %s",type(exc).__name__)
+
 @router.post('/{ref}/posts/{post_id}/judgments')
-async def judge(ref:str,post_id:int,body:Judgment,db:AsyncSession=Depends(get_db),user:User=Depends(get_current_user)):
+async def judge(ref:str,post_id:int,body:Judgment,db:AsyncSession=Depends(get_db),user:User=Depends(get_current_user),response:Response=None):
+ mark=Marks()
  try:
   q=await service.resolve_queue(db,ref)
+  mark('resolve_queue')
   refill = os.environ.get('KURA_REVIEW_REFILL_ON_COMPLETION') == '1'
   if refill:
    await service.bounded_transaction(db)
    await db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),
                     {'key':'tagger-review-completion:'+ref})
-  result=await service.submit(db,q,post_id,body.model_dump(mode='json'),user)
+  mark('completion_lock')
+  result=await service.submit(db,q,post_id,body.model_dump(mode='json'),user,mark=mark)
   ids=await service.reviewable_post_ids(db,q)
+  mark('reviewable_after')
   decisive = not is_adjudication(q) or result['decision'] != 'uncertain'
   complete = refill and decisive and not result.get('replayed') and (await db.execute(text(
    'SELECT count(DISTINCT post_id) = :total FROM tagger_human_review_event '
    'WHERE queue_sha256=:ref AND post_id=ANY(:ids)'
   ),{'ref':ref,'total':len(ids),'ids':ids})).scalar_one()
+  mark('completion_count')
   await db.commit()
+  mark('commit')
   if complete:
-   from api.tagger_core.review_refill import run
-   try:
-    await asyncio.wait_for(run(execute=True), timeout=4)
-   except Exception as exc:
-    logging.getLogger(__name__).warning("Review refill deferred to timer: %s", type(exc).__name__)
+   await start_refill()
+   mark('refill')
+  if response is not None:response.headers['Server-Timing']=mark.header()
+  mark.log(post_id=post_id,purpose=q['purpose'],decision=result['decision'],replayed=bool(result.get('replayed')),refill=refill,complete=bool(complete))
   return result
  except DBAPIError as exc:
   await db.rollback()

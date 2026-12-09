@@ -1,4 +1,6 @@
+import { CAND_COOKIE, candidatesFrom, candParam } from '#lib/candidates.ts';
 import * as env from '$app/env/private';
+import { screenFetch } from '#lib/server/access.ts';
 import { gridScope, gridCookie, readGridSettings, defaultGridSettings } from '#lib/gridSettings.ts';
 import { apiErrorMessage } from '#lib/apiError.ts';
 import { messagesFor, resolveUiLocale, UI_LOCALE_COOKIE } from '#lib/i18n/index.ts';
@@ -53,10 +55,11 @@ export const load: PageServerLoad = async ({ url, cookies, request }) => {
   dir = ['asc', 'desc'].includes(url.searchParams.get('dir') ?? '') ? dir : displaySettings.dir;
   const effectiveDisplay = { ...displaySettings, sort, dir };
   const safeMode = cookies.get('kura_safe') === '1';
+  const candidates = candidatesFrom(cookies.get(CAND_COOKIE));
 
   // Pool 一覧モードではポスト取得不要
   if (mode === 'pools') {
-    return { displaySettings: effectiveDisplay, hasSavedDisplay: !!savedDisplay, displayScope, posts: { results: [], total: 0, offset: 0, limit: 40, query: '' }, query: q, mode, scrollTo, initialOffset, bulk, bulkTag, embed, showEmpty, safeMode, lb, lbp, open, sort, dir, searchError: null };
+    return { displaySettings: effectiveDisplay, hasSavedDisplay: !!savedDisplay, displayScope, posts: { results: [], total: 0, offset: 0, limit: 40, query: '' }, query: q, mode, scrollTo, initialOffset, bulk, bulkTag, embed, showEmpty, safeMode, candidates, lb, lbp, open, sort, dir, searchError: null };
   }
 
   // 直接/コールド nav で `?lb=<id>` が来た場合（ブックマーク・再読込・lightbox モード時の
@@ -68,8 +71,8 @@ export const load: PageServerLoad = async ({ url, cookies, request }) => {
     const lbId = Number(lb);
     if (Number.isFinite(lbId) && lbId > 0) {
       try {
-        const idxRes = await fetch(
-          `${INTERNAL_API}/api/post/${lbId}/index?query=${encodeURIComponent(q)}${sort ? `&sort=${sort}&dir=${dir}` : ''}${safeMode ? '&safe=1' : ''}`
+        const idxRes = await screenFetch(
+          `${INTERNAL_API}/api/post/${lbId}/index?query=${encodeURIComponent(q)}${sort ? `&sort=${sort}&dir=${dir}` : ''}${safeMode ? '&safe=1' : ''}${candParam(candidates)}`
         );
         if (idxRes.ok) {
           const { idx } = await idxRes.json();
@@ -87,15 +90,16 @@ export const load: PageServerLoad = async ({ url, cookies, request }) => {
   const params = new URLSearchParams({ query: q, limit: '40', offset: String(initialOffset) });
   if (sort) { params.set('sort', sort); params.set('dir', dir); }
   if (safeMode) params.set('safe', '1');
-  const res = await fetch(`${INTERNAL_API}/api/posts?localize=true&${params}`);
+  if (candidates) params.set('candidates', '1');
+  const res = await screenFetch(`${INTERNAL_API}/api/posts?localize=true&${params}`);
   if (!res.ok) {
     const body = await res.json().catch(() => null);
     const fix = body?.detail?.fix;
     const searchError = typeof fix === 'string' && fix.trim()
       ? fix
       : apiErrorMessage(body, messagesFor(resolveUiLocale(cookies.get(UI_LOCALE_COOKIE), request.headers.get('accept-language'))).home.grid.searchFailedHttp(res.status));
-    return { displaySettings: effectiveDisplay, hasSavedDisplay: !!savedDisplay, displayScope, posts: { results: [], total: 0, offset: 0, limit: 40, query: q }, query: q, mode, scrollTo, initialOffset, bulk, bulkTag, embed, showEmpty, safeMode, lb, lbp, open, sort, dir, searchError };
+    return { displaySettings: effectiveDisplay, hasSavedDisplay: !!savedDisplay, displayScope, posts: { results: [], total: 0, offset: 0, limit: 40, query: q }, query: q, mode, scrollTo, initialOffset, bulk, bulkTag, embed, showEmpty, safeMode, candidates, lb, lbp, open, sort, dir, searchError };
   }
   const posts = await res.json();
-  return { displaySettings: effectiveDisplay, hasSavedDisplay: !!savedDisplay, displayScope, posts, query: q, mode, scrollTo, initialOffset, bulk, bulkTag, embed, showEmpty, safeMode, lb, lbp, open, sort, dir, searchError: null };
+  return { displaySettings: effectiveDisplay, hasSavedDisplay: !!savedDisplay, displayScope, posts, query: q, mode, scrollTo, initialOffset, bulk, bulkTag, embed, showEmpty, safeMode, candidates, lb, lbp, open, sort, dir, searchError: null };
 };

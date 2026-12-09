@@ -169,6 +169,7 @@ def claim(kind: str, limit: int) -> list[dict]:
 def complete(
     kind: str, item_id: int, status: str, tags: list[dict] | None = None, error: str | None = None,
     veto_gates: list[str] | None = None, executed_content_heads: list[dict] | None = None,
+    age_scores: list[dict] | None = None, character_scores: list[dict] | None = None,
 ) -> None:
     body = {
         "id": item_id,
@@ -189,7 +190,27 @@ def complete(
         body.update(worker_id=WORKER_ID, execution_receipt_sha256=EXECUTION_RECEIPT["receipt_sha256"])
         if status == "ok" and executed_content_heads:
             body["executed_content_heads"] = executed_content_heads
+    if status == "ok" and age_scores:
+        body["age_scores"] = age_scores
+    if status == "ok" and character_scores:
+        body["character_scores"] = character_scores
     _req("POST", "/api/internal/tagging/complete", body)
+
+
+# The age tags come from the server, not the release (the owner's list changes without one); at most every 10 minutes,
+# the last list kept on failure (#342 step 3).
+_AGE = {"names": (), "at": float("-inf")}
+
+
+def age_tag_names() -> tuple:
+    import time
+    if time.monotonic() - _AGE["at"] > 600:
+        _AGE["at"] = time.monotonic()
+        try:
+            _AGE["names"] = tuple(_req("GET", "/api/age/tags", timeout=10).get("tags") or ())
+        except Exception as e:  # noqa: BLE001
+            print(f"[tagger] age tags not fetched: {e}", file=sys.stderr, flush=True)
+    return _AGE["names"]
 
 
 #: The 404 the complete route answers when the post was deleted after its claim
@@ -213,7 +234,7 @@ def process_one(item: dict, models: dict) -> tuple[bool, str]:
     if not content_url:
         return False, "no content_url"
     image_bytes = _fetch_bytes(content_url)
-    notes: dict = {}
+    notes: dict = {"age_tags": age_tag_names()}
     tags = tag_image(image_bytes, item.get("mime_type") or "", models, notes=notes)
     note = f"{len(tags)} tags"
     cc_review = notes.get("chastity_cage_review")
@@ -236,7 +257,8 @@ def process_one(item: dict, models: dict) -> tuple[bool, str]:
         note += f" (chastity_belt_review prob={cb_review['prob']})"
     complete("auto_tag", item_id, "ok", tags=tags,
              veto_gates=sorted(set(VETO_GATES) | set(notes.get("content_head_reap") or [])),
-             executed_content_heads=notes.get("executed_content_heads"))
+             executed_content_heads=notes.get("executed_content_heads"), age_scores=notes.get("age_scores"),
+             character_scores=notes.get("character_scores"))
     return True, note
 
 
@@ -258,7 +280,9 @@ def main() -> int:
         flush=True,
     )
 
+    from . import status_file
     print("[kura-tagger] loading models (download on first run may take minutes)...", flush=True)
+    status_file.write("waiting", wait_reason="loading_models")
     t0 = time.time()
     from . import character_policy
     policy = character_policy.fetch(KURA_URL, {"Authorization": _auth_header()})
@@ -305,6 +329,7 @@ def main() -> int:
         yield_flag = os.environ.get("KURA_TAGGER_YIELD_FLAG", "")
         if yield_flag and os.path.exists(yield_flag):
             print(f"[kura-tagger] yield flag present ({yield_flag}) — graceful exit", flush=True)
+            status_file.write("waiting", wait_reason="yield_flag", detail=f"yield flag present ({yield_flag})")
             break
         if not _head_configuration_matches(
                 loaded_heads, api_url=KURA_URL, headers={"Authorization": _auth_header()}):
@@ -314,6 +339,7 @@ def main() -> int:
             return 75
         items = claim("auto_tag", BATCH_LIMIT)
         if not items:
+            status_file.write("idle", detail="no posts to tag", done=total_ok)
             if idle_waited >= IDLE_MAX_WAIT:
                 break
             time.sleep(IDLE_POLL_INTERVAL)
@@ -328,6 +354,7 @@ def main() -> int:
                 if ok:
                     total_ok += 1
                     print(f"  [OK]   post {item['id']} — {note}", flush=True)
+                    status_file.write("working", done=total_ok)
                 else:
                     total_fail += 1
                     complete("auto_tag", item["id"], "failed", error=note)
@@ -338,11 +365,13 @@ def main() -> int:
                 print(f"[DEFER] post {item['id']}: content unavailable ({exc}); batch stopped, "
                       f"no completion sent; leases expire within {LEASE_SECONDS}s; "
                       f"retry in {DEFER_SECONDS}s", flush=True)
+                status_file.write("waiting", wait_reason="content_unavailable", detail=str(exc), done=total_ok)
                 time.sleep(DEFER_SECONDS)
                 break
             except (RequiredCharacterComponentError, RequiredContentHeadError) as exc:
                 print(f"[DEFER] post {item['id']}: {exc}; batch stopped, no completion sent; "
                       f"leases expire within {LEASE_SECONDS}s; reload components on next worker start", flush=True)
+                status_file.write("error", detail=str(exc), done=total_ok)
                 return 1
             except urllib.error.HTTPError as e:
                 if _post_gone(e):

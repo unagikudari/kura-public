@@ -1,8 +1,10 @@
 <script lang="ts">
+  import { CAND_COOKIE } from '#lib/candidates.ts';
+  import ViewportLock from '#lib/components/ViewportLock.svelte';
   import { rememberWindow, recallWindow } from '#lib/historyWindow.ts';
   import { hoverPreviewMs } from '#lib/hoverPreview.ts';
   import { legacyGridSettings, gridScope, gridCookie, type GridSettings } from '#lib/gridSettings.ts';
-  import { assertCompletePage } from '#lib/gridPage.ts';
+  import { assertCompletePage, chunkCurrent, holdRows, pageShifted, placePage, type HeldRows } from '#lib/gridPage.ts';
   import { POSTS_ADDED_EVENT } from '#lib/dropImport.ts';
   import { badgeFor } from '#lib/site.ts';
   import { extensionNav, poolBadges, poolExpected } from '#lib/extensions.ts';
@@ -23,6 +25,7 @@
   import { applyBulkTag, frameState, toggleAll, toggleCandidate, type BulkApplyResult } from '#lib/bulkTag.ts';
   import ThumbCategoryTags from '#lib/components/ThumbCategoryTags.svelte';
   import IdleMount from '#lib/components/IdleMount.svelte';
+  import Corners from '#lib/layout/Corners.svelte';
   import { postHasTag as postHasTagByName, verifyTarget, verifyHeaderOn, verifyFocusTags, bulkTagHistory } from '#lib/verify.ts';
   import { get } from 'svelte/store';
   import { reorderActive } from '#lib/stores.ts';
@@ -41,6 +44,12 @@
   let total = $state(data.posts.total);
   // postsArr[absoluteIndex] = Post | null（全 total 件分のスパース配列）
   let postsArr = $state<(Post | null)[]>([]);
+  // Where each held post sits and which listing state its row came from (gridPage.ts). Not
+  // reactive: read and written per fetched page only. listingGen moves on when a page shows
+  // the listing moved under the reader (an edit); older rows stay shown until refetched.
+  let heldRows: HeldRows = new Map();
+  let listingGen = 0;
+  function holdAll(rows: (Post | null)[]) { heldRows = holdRows(rows, ++listingGen); return rows; }
   let loadingChunks = $state(new Set<number>());
 
   // censor status per post → 💢 badge on the grid (censored = unwelcome metric).
@@ -117,7 +126,7 @@
     chunkControllers.clear();
     loadingChunks = new Set();
     resetChunkFailures();
-    postsArr = new Array(postsArr.length).fill(null);
+    postsArr = holdAll(new Array(postsArr.length).fill(null));
     const first = Math.floor(renderStart / LIMIT) * LIMIT;
     const last = Math.floor(Math.max(renderStart, renderEnd) / LIMIT) * LIMIT;
     for (let offset = first; offset <= last; offset += LIMIT) loadChunk(offset, true);
@@ -379,10 +388,11 @@
     // first chunk too, rather than mixing default-order rows with sorted chunks.
     const defaultOrder = untrack(() => (postSort ?? '') === data.sort && postSortDir === data.dir);
     if (defaultOrder) data.posts.results.forEach((p: Post, i: number) => { arr[off + i] = p; });
-    postsArr = arr;
+    postsArr = holdAll(arr);
     total    = t;
     requestCensorStatus(data.posts.results);
     postTotalBytes = (data.posts as any).totalBytes ?? 0;
+    postTotalApprox = !!(data.posts as any).totalApprox;
     query    = data.query;
     if (data.bulk) bulkMode = true;
     // タグ検証ボタン経由の着地: 一括編集の target を検証対象タグでプリセット
@@ -418,11 +428,7 @@
   });
 
   function chunkLoaded(offset: number): boolean {
-    const end = Math.min(offset + LIMIT, total);
-    for (let i = offset; i < end; i++) {
-      if (!postsArr[i]) return false;
-    }
-    return end > offset;
+    return chunkCurrent(postsArr, heldRows, listingGen, offset, LIMIT, total);
   }
 
   async function loadChunk(offset: number, refresh = false) {
@@ -437,19 +443,28 @@
     loadingChunks = new Set([...loadingChunks, offset]);
     try {
       const d = await fetchPosts(query, offset, LIMIT, fetch,
-        AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]), postSort, postSortDir);
+        AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]), postSort, postSortDir, data.candidates ?? true);
       if (!controller.signal.aborted && chunkControllers.get(offset) === controller) {
         assertCompletePage(d, offset, LIMIT);
         const nextFailures = new Map(chunkFailures);
         nextFailures.delete(offset); chunkFailures = nextFailures;
         if (d.totalBytes != null) postTotalBytes = d.totalBytes;
-        d.results.forEach((p, i) => { postsArr[offset + i] = p; });
+        postTotalApprox = !!(d as any).totalApprox;
+        if (pageShifted(heldRows, listingGen, total, d, offset)) {
+          // The listing moved since the held rows were fetched (an edit: a tag added or
+          // removed, last-edit order). Keep the reader's position: this page starts the new
+          // state, the other rows stay shown until checkAndLoad refetches the ones in view
+          // (chunkLoaded counts only the current state), and fetches of the old one stop.
+          listingGen++;
+          for (const [o, ctrl] of chunkControllers) if (o !== offset) ctrl.abort();
+          for (const o of [...chunkControllers.keys()]) if (o !== offset) chunkControllers.delete(o);
+          loadingChunks = new Set([offset]);
+          resetChunkFailures();
+          if (d.total !== total) { total = d.total; postsArr.length = total; }
+        }
+        placePage(postsArr, heldRows, listingGen, d.results, offset);
         queuePinFetch(d.results.map((p: Post) => p.id));
         requestCensorStatus(d.results);
-        if (d.total !== total) {
-          total = d.total;
-          postsArr.length = total;
-        }
         requestAnimationFrame(checkAndLoad);
       }
     } catch (e: any) {
@@ -700,7 +715,7 @@
           const d = await fetchPosts(query, off, REORDER_CHUNK);
           d.results.forEach((p, i) => { arr[off + i] = p; });
         }
-        postsArr = arr;
+        postsArr = holdAll(arr);
         total = first.total;
         requestCensorStatus(arr);
       }
@@ -796,6 +811,7 @@
       await reorderPoolPosts(activePoolId, reorderPosts.map(p => p.id));
       // postsArr に並び替え結果を反映
       reorderPosts.forEach((p, i) => { postsArr[i] = p; });
+      heldRows = holdRows(reorderPosts, ++listingGen);
       exitReorderMode();
     } catch (e) {
       console.error('reorderPoolPosts failed', e);
@@ -831,6 +847,8 @@
 
   // Total storage of the current filtered set, shown next to the count.
   let postTotalBytes = $state(0);
+  // the listing total came from a snapshot taken before the listing last changed (shown as 約; exact again within ~1 s)
+  let postTotalApprox = $state(false);
   let poolTotalBytes = $state(0);
 
   // On sort change, drop cached chunks and refetch in the new order. Sentinel
@@ -844,7 +862,7 @@
     chunkControllers.clear();
     resetChunkFailures();
     loadingChunks = new Set();
-    postsArr = new Array(total).fill(null);
+    postsArr = holdAll(new Array(total).fill(null));
     renderStart = 0;
     renderEnd = Math.min(Math.max(0, total - 1), INITIAL_RENDER - 1);
     if (vscrollEl) vscrollEl.scrollTop = 0;
@@ -869,7 +887,7 @@
         if (scope === 'pools' && !page.url.searchParams.has('dir')) dir = legacy.dir;
       } catch {}
     }
-    columnsPerRow = cols ?? (matchMedia('(max-width: 600px)').matches ? 2 : 5);
+    columnsPerRow = cols ?? (matchMedia('(max-width: 37.5em)').matches ? 2 : 5);
     openMode = (incoming.embed ? incoming.open : (incoming.open || open)) === 'manga' ? 'manga' : 'single';
     if (scope === 'pools') { poolSort = sort === 'updated' ? 'updated' : 'id'; poolSortDir = dir; }
     else { postSort = sort; postSortDir = dir; _lastPostSortKey = `${postSort}-${postSortDir}`; }
@@ -1111,6 +1129,17 @@
     ? m.home.grid.navRefreshing : m.home.grid.navMoving));
   let safePending = $state(false);
   let safeSwitchError = $state('');
+  // 「キャラ候補も含める」 (#403): a cookie like safe mode, then the server load runs again with the new set.
+  let candidatesPending = $state(false);
+  async function toggleCandidates() {
+    if (candidatesPending) return;
+    candidatesPending = true;
+    const previous = data.candidates ?? true;
+    document.cookie = `${CAND_COOKIE}=${previous ? '0' : '1'}; path=/; max-age=31536000; samesite=lax`;
+    try { await goto(location.pathname + location.search, { refreshAll: true }); }
+    catch { document.cookie = `${CAND_COOKIE}=${previous ? '1' : '0'}; path=/; max-age=31536000; samesite=lax`; }
+    finally { candidatesPending = false; }
+  }
   async function toggleSafeMode() {
     if (safePending) return;
     safePending = true;
@@ -1204,7 +1233,7 @@
         chunkControllers.clear(); resetChunkFailures(); loadingChunks = new Set();
         const arr = new Array<Post | null>(total).fill(null);
         if (saved) saved.rows.forEach((row, i) => { arr[saved.offset + i] = row as Post | null; });
-        postsArr = arr;
+        postsArr = holdAll(arr);
       }
       const count = poolMode ? poolsArr.length : total;
       const index = Math.min(Math.max(0, value.index), Math.max(0, count - 1));
@@ -2043,6 +2072,8 @@
 
 </script>
 
+<ViewportLock />
+
 <svelte:head><title>{m.home.grid.pageTitle}</title></svelte:head>
 <svelte:window onkeydown={gridKeys} />
 
@@ -2052,6 +2083,7 @@
     tagPost={lightboxIdx !== null ? ((lightboxKind === 'pool' ? lbPoolPosts : postsArr)[lightboxIdx] ?? null) : null}
     query={data.query}
     total={gridTotal}
+    totalApprox={!poolMode && postTotalApprox}
     totalBytes={gridBytes}
     sortKeys={gridSortKeys}
     sort={poolMode ? poolSort : (postSort ?? (activePoolId ? 'page' : 'id'))}
@@ -2073,6 +2105,8 @@
     onToggleReorder={(!!activePoolId && !bulkMode) ? (() => reorderMode ? exitReorderMode() : enterReorderMode()) : undefined}
     onToggleOpenMode={bulkMode ? undefined : toggleOpenMode}
     onToggleSafe={toggleSafeMode}
+    candidates={poolMode ? null : (data.candidates ?? true)}
+    onToggleCandidates={toggleCandidates}
     hideVerify={hideVerify}
     onToggleHideVerify={poolMode ? toggleHideVerify : undefined}
   />
@@ -2224,24 +2258,32 @@
                  バグを踏んだ (loading='eager' へ強制書換えで即解消を確認)。窓自体が
                  十分な絞り込みなので eager で問題ない。 -->
 <img use:thumbnailLoader={mediaUrl(pool.thumbnailUrl)} src={mediaUrl(pool.thumbnailUrl)} alt={poolDisplayName(pool.name)} draggable="false" />
+            {:else if obs === 0}
+              <!-- A pool the patrol registered before anything was ingested (the download
+                   can wait hours for its turn): say so instead of a blank card. -->
+              <div class="pool-no-thumb pool-awaiting" title={m.home.grid.poolAwaitingIngestHint}>{m.home.grid.poolAwaitingIngest}</div>
             {:else}
               <div class="pool-no-thumb">No image</div>
             {/if}
-            <div class="pool-id-badge">
-              <span>#{pool.id}</span>
+            <Corners inset="3px" gap="1px">
+            {#snippet tl()}
+              <span class="pool-id">#{pool.id}</span>
               <span class="pool-count-badge" class:complete>{obs}{exp != null && exp > 0 ? `/${exp}` : ''}</span>
               {#if pool.hasCensored}
                 <span class="pool-cz" title={m.home.grid.poolCensorAnnotated}>&#128162;</span>
               {:else if pool.hasCensoredTag}
                 <span class="pool-cz tagonly" title={m.home.grid.poolCensoredTag}>&#128162;</span>
               {/if}
-            </div>
-            <!-- verify > domain > 名前 heuristic の badge 優先順位は
-                 PoolSourceBadge (card variant) が一元化 -->
-            <PoolSourceBadge domain={badge} />
-            {#each poolBadges(pool) as badge (badge.text)}
-              <span class="pool-kind-badge {badge.className}" title={badge.title}>{badge.text}</span>
-            {/each}
+            {/snippet}
+            {#snippet tr()}
+              <!-- verify > domain > 名前 heuristic の badge 優先順位は
+                   PoolSourceBadge (card variant) が一元化 -->
+              <PoolSourceBadge domain={badge} />
+              {#each poolBadges(pool) as badge (badge.text)}
+                <span class="pool-kind-badge {badge.className}" title={badge.title}>{badge.text}</span>
+              {/each}
+            {/snippet}
+            </Corners>
             <div class="pool-overlay">
               <!-- The caption identifies the pool; the entire card remains its link. -->
               <span class="pool-name">{poolDisplayName(pool.name)}</span>
@@ -2298,18 +2340,24 @@
             ontouchstart={(e) => onTouchStart(e, i)}
           >
             <img use:thumbnailLoader={mediaUrl(post.thumbnailUrl)} src={mediaUrl(post.thumbnailUrl)} alt="#{post.id}" draggable="false" />
-            <span class="post-id-label">
-              {#if fname}
-                <span class="post-filename">{fname}</span>
-              {/if}
-              #{post.id}
-            </span>
-            <span class="reorder-idx">{i + 1}</span>
-            {#if post.type === 'video' || post.type === 'animation'}
-              <span class="badge vid">▶</span>
-            {:else if post.type === 'document'}
-              <span class="badge doc">PDF</span>
-            {/if}
+            <Corners>
+              {#snippet tl()}
+                <span class="post-id-label">
+                  {#if fname}
+                    <span class="post-filename">{fname}</span>
+                  {/if}
+                  #{post.id}
+                </span>
+              {/snippet}
+              {#snippet bl()}<span class="reorder-idx">{i + 1}</span>{/snippet}
+              {#snippet br()}
+                {#if post.type === 'video' || post.type === 'animation'}
+                  <span class="badge vid">▶</span>
+                {:else if post.type === 'document'}
+                  <span class="badge doc">PDF</span>
+                {/if}
+              {/snippet}
+            </Corners>
           </div>
         {/each}
       </div>
@@ -2359,59 +2407,95 @@
                      アップロード判定される事故の元 (layout 側 internalDrag guard と二重防御) -->
                 <img use:thumbnailLoader={mediaUrl(post.thumbnailUrl)} src={mediaUrl(post.thumbnailUrl)} alt="#{post.id}" draggable="false" />
               {/if}
-              <span class="post-id-label">
-                {#if fname}
-                  <span class="post-filename">{fname}</span>
-                {/if}
-                #{post.id}
-              </span>
-              {#if activePoolId}
-                <span class="excl-toggle" class:on={isExcluded(post)}
-                  role="button" tabindex="0"
-                  title={isExcluded(post) ? m.home.grid.excludedTitle : m.home.grid.excludeTitle}
-                  onclick={(e) => { e.preventDefault(); e.stopPropagation(); toggleImageExclude(post, absoluteIdx); }}
-                  onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); toggleImageExclude(post, absoluteIdx); } }}>
-                  {isExcluded(post) ? m.home.grid.excludedMark : '−'}
-                </span>
-              {/if}
-              {#if censorStatus.get(post.id) || isCensoredByTag(post)}
-                {@const cs = censorStatus.get(post.id)}
-                {@const n = cs?.annotationCount ?? 0}
-                {#if n > 0 || isCensoredByTag(post)}
-                  <span class="cz-badge" title={m.home.grid.censoredTitle}>&#128162;{n > 0 ? n : ''}</span>
-                {/if}
-                {#if cs?.pair}
-                  <span class="pair-badge" class:unconfirmed={!cs.pair.confirmed}
-                        title={m.home.grid.pairTitle(cs.pair.role === 'censored' ? 'uncensored' : 'censored', cs.pair.partner, !!cs.pair.confirmed)}>⿻</span>
-                {/if}
-              {/if}
-              {#if post.type === 'video'}
-                {#if hoverVideoId !== post.id}
-                  <span class="media-ind vid" title={m.home.grid.video}>
-                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z" /></svg>
+              <Corners>
+                {#snippet tl()}
+                  {#if activePoolId}
+                    <span class="excl-toggle" class:on={isExcluded(post)}
+                      role="button" tabindex="0"
+                      title={isExcluded(post) ? m.home.grid.excludedTitle : m.home.grid.excludeTitle}
+                      onclick={(e) => { e.preventDefault(); e.stopPropagation(); toggleImageExclude(post, absoluteIdx); }}
+                      onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); toggleImageExclude(post, absoluteIdx); } }}>
+                      {isExcluded(post) ? m.home.grid.excludedMark : '−'}
+                    </span>
+                  {/if}
+                  <span class="post-id-label">
+                    {#if fname}
+                      <span class="post-filename">{fname}</span>
+                    {/if}
+                    #{post.id}
                   </span>
-                {/if}
-              {:else if post.type === 'animation'}
-                <span class="media-ind gif" title={m.home.grid.gif}>GIF</span>
-              {:else if post.type === 'document'}
-                <span class="badge doc">PDF</span>
-              {/if}
-              {#if post.safety === 'unsafe'}
-                <span class="badge unsafe">!</span>
-              {/if}
-              {#if st === 'adding'}
-                <span class="state-mark add-mark">✓</span>
-              {:else if st === 'removing'}
-                <span class="state-mark remove-mark">✕</span>
-              {:else if st === 'has'}
-                <span class="tag-dot">●</span>
-              {/if}
-              {#if post.ownFavorite && !isFavRemoving}
-                <span class="fav-star">★</span>
-              {/if}
-              {#if isCover}
-                <span class="cover-badge">{m.home.grid.cover}</span>
-              {/if}
+                  {#if post.candidateMatch?.length}
+                    <!-- matched only as a character candidate (#403; owner 12-06 『Include, mark them』) -->
+                    <span class="cand-mark" data-candidate-match
+                      title={m.home.grid.candidateMark(post.candidateMatch.map(c => [c.tag, c.score == null ? '' : c.score.toFixed(2), c.release_id == null ? '' : `rel${c.release_id}`].filter(Boolean).join(' ')).join(', '))}>候</span>
+                  {/if}
+                  {#if post.age === 'pending'}
+                    <!-- the owner's age check (#194): someone asked, the owner has not answered yet -->
+                    <span class="age-badge" data-age-pending title="年齢: 確認待ち (owner の答え待ち)">年齢?</span>
+                  {/if}
+                  {#if st === 'adding'}
+                    <span class="state-mark add-mark">✓</span>
+                  {:else if st === 'removing'}
+                    <span class="state-mark remove-mark">✕</span>
+                  {:else if st === 'has'}
+                    <span class="tag-dot">●</span>
+                  {/if}
+                  {#if isFavAdding}
+                    <span class="state-mark fav-add-mark">★</span>
+                  {:else if isFavRemoving}
+                    <span class="state-mark remove-mark">✕</span>
+                  {/if}
+                {/snippet}
+                {#snippet tr()}
+                  {#if !bulkMode}
+                    <span class="ov-fav" class:active={post.ownFavorite}
+                      onpointerdown={(e) => e.stopPropagation()}
+                      onclick={(e) => { e.stopPropagation(); e.preventDefault(); handleToggleFav(post, absoluteIdx); }}>&#9733;</span>
+                  {/if}
+                  {#if isCover}
+                    <span class="cover-badge">{m.home.grid.cover}</span>
+                  {/if}
+                  {#if activePoolId && !bulkMode && !isCover}
+                    <button
+                      class="cover-btn"
+                      class:setting={coverSettingId === post.id}
+                      onclick={(e) => { e.preventDefault(); e.stopPropagation(); handleSetCover(post); }}
+                      title={m.home.grid.setCoverTitle}
+                    >{m.home.grid.cover}</button>
+                  {/if}
+                  {#if censorStatus.get(post.id) || isCensoredByTag(post)}
+                    {@const cs = censorStatus.get(post.id)}
+                    {@const n = cs?.annotationCount ?? 0}
+                    {#if n > 0 || isCensoredByTag(post)}
+                      <span class="cz-badge" title={m.home.grid.censoredTitle}>&#128162;{n > 0 ? n : ''}</span>
+                    {/if}
+                    {#if cs?.pair}
+                      <span class="pair-badge" class:unconfirmed={!cs.pair.confirmed}
+                            title={m.home.grid.pairTitle(cs.pair.role === 'censored' ? 'uncensored' : 'censored', cs.pair.partner, !!cs.pair.confirmed)}>⿻</span>
+                    {/if}
+                  {/if}
+                {/snippet}
+                {#snippet bl()}
+                  {#if post.ownFavorite && !isFavRemoving}
+                    <span class="fav-star">★</span>
+                  {/if}
+                {/snippet}
+                {#snippet br()}
+                  {#if post.type === 'document'}<span class="badge doc">PDF</span>{/if}
+                  {#if post.safety === 'unsafe'}<span class="badge unsafe">!</span>{/if}
+                {/snippet}
+                {#snippet center()}
+                  {#if post.type === 'video'}
+                    {#if hoverVideoId !== post.id}
+                      <span class="media-ind vid" title={m.home.grid.video}>
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z" /></svg>
+                      </span>
+                    {/if}
+                  {:else if post.type === 'animation'}
+                    <span class="media-ind gif" title={m.home.grid.gif}>GIF</span>
+                  {/if}
+                {/snippet}
+              </Corners>
               {#if bulkTagOn && bulkTagCategory}
                 <IdleMount>
                 <div class="tct-stack">
@@ -2424,24 +2508,6 @@
                 {/each}
                 </div>
                 </IdleMount>
-              {/if}
-              {#if activePoolId && !bulkMode && !isCover}
-                <button
-                  class="cover-btn"
-                  class:setting={coverSettingId === post.id}
-                  onclick={(e) => { e.preventDefault(); e.stopPropagation(); handleSetCover(post); }}
-                  title={m.home.grid.setCoverTitle}
-                >{m.home.grid.cover}</button>
-              {/if}
-              {#if isFavAdding}
-                <span class="state-mark fav-add-mark">★</span>
-              {:else if isFavRemoving}
-                <span class="state-mark remove-mark">✕</span>
-              {/if}
-              {#if !bulkMode}
-                <span class="ov-fav" class:active={post.ownFavorite}
-                  onpointerdown={(e) => e.stopPropagation()}
-                  onclick={(e) => { e.stopPropagation(); e.preventDefault(); handleToggleFav(post, absoluteIdx); }}>&#9733;</span>
               {/if}
             </a>
             </div>
@@ -2500,9 +2566,8 @@
 {/if}
 
 <style>
-  :global(html) { max-width: 100%; overflow: hidden; height: 100%; }
   :global(body) {
-    margin: 0; max-width: 100%; overflow: hidden; height: 100%;
+    margin: 0;
     background: #111518; color: #e3e6e8; font-size: 14px;
   }
   /* ── ページ縦積みレイアウト ── */
@@ -2531,9 +2596,9 @@
   }
   .empty { text-align: center; color: #b6bfc6; padding: 4rem 1.5rem; line-height: 1.8; }
   .search-error { color: #f0b4ad; }
-  .list-loading { position: absolute; z-index: 20; top: calc(var(--header-height, 60px) + 8px); left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 8px; max-width: calc(100% - 24px); padding: 8px 14px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface, #20252b); color: var(--text, #eee); pointer-events: none; box-shadow: 0 2px 10px #0006; }
+  .list-loading { position: absolute; z-index: 20; top: calc(var(--header-height, 60px) + 8px); left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 8px; max-width: calc(100% - 1.5rem); padding: 8px 14px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface, #20252b); color: var(--text, #eee); pointer-events: none; box-shadow: 0 2px 10px #0006; }
   .list-initial-loading, .loading-more { display: flex; justify-content: center; }
-  .loading-spinner { width: 14px; height: 14px; flex-shrink: 0; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: loading-spin .8s linear infinite; }
+  .loading-spinner { width: .875rem; height: .875rem; flex-shrink: 0; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: loading-spin .8s linear infinite; }
   @keyframes loading-spin { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) { .loading-spinner { animation: none; } }
   .pool-load-error { flex-shrink: 0; min-width: 0; display: flex; align-items: center; justify-content: center; gap: var(--control-gap); padding: 2px 6px; color: #f0b4ad; font-size: 0.8rem; }
@@ -2617,9 +2682,8 @@
   }
 
   .state-mark {
-    position: absolute; top: 4px; left: 4px;
     border-radius: 50%;
-    width: 22px; height: 22px;
+    width: 1.375rem; height: 1.375rem;
     display: flex; align-items: center; justify-content: center;
     font-size: 0.85rem; font-weight: bold; line-height: 1;
     pointer-events: none;
@@ -2628,13 +2692,11 @@
   .add-mark    { background: rgba(76, 175, 80, 0.92); }
   .remove-mark { background: rgba(200, 60, 60, 0.92); }
   .tag-dot {
-    position: absolute; top: 4px; left: 4px;
     color: #4a9eff; font-size: 0.8rem;
     pointer-events: none; text-shadow: 0 0 3px #000;
   }
 
-  .badge {
-    position: absolute; bottom: 4px; right: 4px; z-index: 6; pointer-events: none;
+  .badge { pointer-events: none;
     padding: 1px 5px; border-radius: 3px; font-size: 0.68rem; font-weight: bold;
   }
   .badge.vid { background: rgba(0,0,0,0.7); color: #fff; }
@@ -2643,17 +2705,16 @@
 
   /* 動画 / GIF の種別インジケータ（中央表示で一目で分かる・クリックは透過） */
   .media-ind {
-    position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
-    pointer-events: none; z-index: 2;
+    pointer-events: none;
     filter: drop-shadow(0 1px 3px rgba(0,0,0,0.6));
   }
   .media-ind.vid {
-    width: 34px; height: 34px; border-radius: 50%;
+    width: 2.125rem; height: 2.125rem; border-radius: 50%;
     background: rgba(0,0,0,0.5);
     border: 2px solid rgba(255,255,255,0.9);
     display: flex; align-items: center; justify-content: center;
   }
-  .media-ind.vid svg { width: 15px; height: 15px; fill: #fff; margin-left: 2px; display: block; }
+  .media-ind.vid svg { width: .9375rem; height: .9375rem; fill: #fff; margin-left: 2px; display: block; }
   .media-ind.gif {
     font-size: 0.78rem; font-weight: 800; letter-spacing: 0.5px; line-height: 1;
     color: #fff; padding: 3px 7px; border-radius: 4px;
@@ -2666,12 +2727,11 @@
 
   /* お気に入りオーバーレイボタン */
   .ov-fav {
-    position: absolute; top: 0; right: 0;
-    min-width: 32px; min-height: 32px;
+    min-width: 2rem; min-height: 2rem;
     display: flex; align-items: center; justify-content: center;
     font-size: 1.1rem; color: rgba(255,255,255,0.2);
     text-shadow: 0 0 4px rgba(0,0,0,0.8);
-    cursor: pointer; z-index: 5; line-height: 1;
+    cursor: pointer; line-height: 1;
     opacity: 0; transition: opacity 0.15s, color 0.15s;
     pointer-events: none;
     -webkit-tap-highlight-color: transparent;
@@ -2685,7 +2745,7 @@
   .missing-slot { display: grid; place-content: center; text-align: center; color: #b9c7d5; font-size: 13px; }
   .thumb:has(:global(img[data-thumbnail-state="loading"]))::before,
   .thumb:has(:global(img[data-thumbnail-state="retrying"]))::before {
-    content: ''; position: absolute; top: 50%; left: 50%; width: 16px; height: 16px;
+    content: ''; position: absolute; top: 50%; left: 50%; width: 1rem; height: 1rem;
     border: 2px solid #b9c7d5; border-right-color: transparent; border-radius: 50%;
     transform: translate(-50%, -50%); animation: thumb-loading-spin .8s linear infinite;
     pointer-events: none; z-index: 2;
@@ -2701,10 +2761,10 @@
   .thumb:has(:global(img[data-thumbnail-state="offline"]))::before,
   .thumb:has(:global(img[data-thumbnail-state="failed"]))::before {
     content: var(--thumb-offline-msg); position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
-    background: #17212fee; color: #e5edf5; padding: 7px 10px; border-radius: 5px; font-size: 12px; white-space: normal; width: max-content; max-width: calc(100% - 12px); box-sizing: border-box; text-align: center; pointer-events: none; z-index: 2;
+    background: #17212fee; color: #e5edf5; padding: 7px 10px; border-radius: 5px; font-size: 12px; white-space: normal; width: max-content; max-width: calc(100% - .75rem); box-sizing: border-box; text-align: center; pointer-events: none; z-index: 2;
   }
   .thumb:has(:global(img[data-thumbnail-state="failed"]))::before { content: var(--thumb-failed-msg); background: #4a2727ee; }
-  @media (max-width: 600px) {
+  @media (max-width: 37.5em) {
     .thumb:has(:global(img[data-thumbnail-state="offline"]))::before { content: var(--thumb-offline-short); padding: 4px 6px; }
     .thumb:has(:global(img[data-thumbnail-state="failed"]))::before { content: var(--thumb-failed-short); padding: 4px 6px; }
   }
@@ -2729,16 +2789,7 @@
     display: block;
   }
   .pool-card:hover { border-color: var(--accent); }
-  .pool-id-badge {
-    position: absolute;
-    top: 3px; left: 3px;
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 1px;
-    pointer-events: none;
-  }
-  .pool-id-badge span:first-child {
+  .pool-id {
     font-size: 0.65rem;
     color: #aaa;
     background: rgba(0,0,0,0.55);
@@ -2765,6 +2816,7 @@
     display: flex; align-items: center; justify-content: center;
     color: #444; font-size: 0.75rem;
   }
+  .pool-awaiting { color: var(--muted); font-size: 0.85rem; }
   .pool-overlay {
     position: absolute;
     bottom: 0; left: 0; right: 0;
@@ -2806,8 +2858,7 @@
     max-width: 55%; max-height: 45%; overflow-y: auto;
   }
   .excl-toggle {
-    position: absolute; top: 3px; left: 3px; z-index: 4;
-    min-width: 16px; height: 16px; padding: 0 3px; border-radius: 4px;
+    min-width: 1rem; height: 1rem; padding: 0 3px; border-radius: 4px;
     background: rgba(0,0,0,0.55); color: #999; border: 1px solid #444;
     font-size: 10px; line-height: 14px; text-align: center; cursor: pointer;
     opacity: 0; transition: opacity .12s;
@@ -2816,12 +2867,12 @@
   .excl-toggle.on { opacity: 1; background: #5c3a3a; color: #f0a0a0; border-color: #a05050; }
   /* 検索型 pool の指標 — source-badge (右上) の直下に積む */
   .pool-kind-badge {
-    position: absolute; top: 24px; right: 5px;
     font-size: 0.6rem; font-weight: bold; padding: 1px 5px;
     border-radius: 3px; pointer-events: none; line-height: 1.4;
     opacity: 0.92;
   }
   .badge-search  { background: #2d8a4e; color: #fff; }
+  .badge-lora    { background: #8a6d1f; color: #fff; }
   /* 💢 sits in the existing top-left status stack (one line below #id / count) */
   .pool-cz {
     font-size: 0.8rem; line-height: 1.1; margin-top: 1px;
@@ -2829,25 +2880,29 @@
   }
   .pool-cz.tagonly { opacity: 0.4; }   /* censored-tag only (unannotated) = fainter */
   .post-id-label {
-    position: absolute; top: 3px; left: 4px;
     font-size: 0.6rem; color: rgba(255,255,255,0.75);
     text-shadow: 0 0 3px #000, 0 0 3px #000;
     pointer-events: none; line-height: 1.3;
     display: flex; flex-direction: column; align-items: flex-start;
-    max-width: calc(100% - 8px);
+    max-width: calc(100% - .5rem);
   }
   .cz-badge {
-    position: absolute; top: 3px; right: 4px;
     font-size: 0.72rem; font-weight: 700; padding: 0 5px; border-radius: 7px;
     background: rgba(0,0,0,0.55); color: #ff5b6b;   /* censored = unwelcome */
-    pointer-events: none; line-height: 1.6; z-index: 2;
+    pointer-events: none; line-height: 1.6;
   }
   /* uncensored ペアあり (censor_pair)。cz-badge の下に縦積み。緑=確定 / 黄=未確定 */
+  .cand-mark { font-size: 11px; line-height: 1.3; padding: 0 4px; border-radius: 3px; background: #3a2f5acc; color: #e0d4ff;
+    border: 1px dashed #b9a6f0; }
+  .age-badge {                                      /* under the #id label */
+    font-size: 0.72rem; font-weight: 700; padding: 0 5px; border-radius: 7px;
+    background: rgba(0,0,0,0.6); color: #e3b341; border: 1px solid #d29922;
+    pointer-events: none; line-height: 1.5;
+  }
   .pair-badge {
-    position: absolute; top: 24px; right: 4px;
     font-size: 0.78rem; font-weight: 700; padding: 0 5px; border-radius: 7px;
     background: rgba(0,0,0,0.55); color: #8fd19e;
-    pointer-events: none; line-height: 1.5; z-index: 2;
+    pointer-events: none; line-height: 1.5;
   }
   .pair-badge.unconfirmed { color: #f5c518; }
   .post-filename {
@@ -2885,7 +2940,6 @@
 
   /* お気に入り状態 */
   .fav-star {
-    position: absolute; bottom: 4px; left: 4px;
     color: #f5c518; font-size: 0.85rem;
     text-shadow: 0 0 4px #000;
     pointer-events: none;
@@ -2932,9 +2986,9 @@
   .reorder-cancel:hover { color: #bbb; background: #2a2a2a; }
 
   .grid-reorder {
-    grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(6.875rem, 1fr));
   }
-  @media (max-width: 600px) {
+  @media (max-width: 37.5em) {
     .grid-reorder { grid-template-columns: repeat(5, 1fr); }
   }
 
@@ -2953,16 +3007,13 @@
     content: '';
     position: absolute;
     top: 0; bottom: 0;
-    width: 3px;
+    width: .1875rem;
     background: #e8a030;
     z-index: 10;
   }
   .reorder-thumb.insert-before::before { left: -2px; }
   .reorder-thumb.insert-after::after   { right: -2px; }
   .reorder-idx {
-    position: absolute;
-    bottom: 4px;
-    left: 4px;
     background: rgba(0,0,0,0.7);
     color: #e8a030;
     font-size: 0.65rem;
@@ -2974,8 +3025,6 @@
   /* カバー — 常時表示バッジ（カバー画像） */
   .thumb.is-cover { outline-color: #e8a030; }
   .cover-badge {
-    position: absolute;
-    top: 4px; right: 4px;
     padding: 2px 7px;
     background: rgba(180, 110, 0, 0.88);
     border: 1px solid #e8a030;
@@ -2990,8 +3039,6 @@
 
   /* カバー設定ボタン（ホバー時のみ・非カバー画像） */
   .cover-btn {
-    position: absolute;
-    top: 4px; right: 4px;
     padding: 2px 6px;
     background: rgba(0,0,0,0.65);
     border: 1px solid #888;
@@ -3012,7 +3059,7 @@
   .thumb:focus-within .ov-fav { opacity: 1; pointer-events: auto; }
   /* Browsing tiles are image targets. Editing modes keep their explicit controls. */
   main:not(.editing) .post-id-label { display: none; }
-  @media (pointer: coarse), (max-width: 600px) {
+  @media (pointer: coarse), (max-width: 37.5em) {
     main:not(.editing) .thumb:not(:focus-visible) { outline-color: transparent; }
     main:not(.editing) .ov-fav,
     main:not(.editing) .cover-btn,

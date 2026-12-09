@@ -16,15 +16,15 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 HTTP=urllib.request.build_opener(NoRedirect)
 def command(*args):return subprocess.check_output(args,text=True,stderr=subprocess.PIPE)
 def validate_node(node):
-    """Reject runtimes predating the October 2026 Node security releases."""
+    """Reject runtimes predating the November 2026 Node security releases (PSIRT kura #77)."""
     node=Path(node)
     if not node.is_absolute() or not node.is_file():raise ValueError('Absolute Node runtime required')
     version=subprocess.check_output([str(node),'--version'],text=True,stderr=subprocess.PIPE,timeout=10).strip()
     match=re.fullmatch(r'v(\d+)\.(\d+)\.(\d+)',version)
-    minimum={22:(22,23,4),24:(24,22,1),26:(26,12,1)}
+    minimum={22:(22,23,5),24:(24,22,3),26:(26,13,1)}
     parsed=tuple(map(int,match.groups())) if match else ()
     if not parsed or parsed[0] not in minimum or parsed<minimum[parsed[0]]:
-        raise ValueError(f'Unsupported or insecure Node runtime: {version}; require 22.23.4+, 24.22.1+, or 26.12.1+ in those release lines')
+        raise ValueError(f'Unsupported or insecure Node runtime: {version}; require 22.23.5+, 24.22.3+, or 26.13.1+ in those release lines')
     return version
 def validate_probe_env(source):
     """Check metadata only; the authenticated probe still verifies the credentials."""
@@ -231,7 +231,7 @@ def activate(source,root,release,manifest,origin,edge=EDGE):
     envdir=Path.home()/'.config/kura-web-releases';envdir.mkdir(mode=0o700,parents=True,exist_ok=True)
     envfile=envdir/(manifest['name']+'.env')
     values={'NODE_BINARY':manifest['node'],'PORT':str(port),'HOST':'127.0.0.1','NODE_ENV':'production','ORIGIN':origin,
-            'INTERNAL_API_URL':'http://127.0.0.1:8001','BODY_SIZE_LIMIT':'2149580800'}
+            'INTERNAL_API_URL':'http://127.0.0.1:8001','THUMB_API_URL':'http://127.0.0.1:8002','MACHINE_API_URL':'http://127.0.0.1:8003','BODY_SIZE_LIMIT':'2149580800'}
     with envfile.open('x') as out:os.fchmod(out.fileno(),0o600);out.write(''.join(k+'='+json.dumps(v)+'\n' for k,v in values.items()))
     unit=f"kura-web-release@{manifest['name']}.service"
     command('systemctl','--user','start',unit)

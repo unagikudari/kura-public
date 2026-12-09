@@ -61,6 +61,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import requests
+
+from tagger.stage_clock import CLOCK
 from PIL import Image
 
 import release_client as rc
@@ -87,6 +89,9 @@ RELEASE_CACHE_DIR = Path(
 # yield するだけでよい。ゲートに包まれていない場合は環境変数が空文字列 → 判定は常にFalse
 # で従来通り動く(非GPUノード・ゲート未配線ノードでも無害)。
 YIELD_FLAG = os.environ.get("KURA_TAGGER_YIELD_FLAG", "")
+from tagger import gpu_yield  # noqa: E402
+from tagger import status_file  # noqa: E402
+from tagger import thermal_pace  # noqa: E402
 AUTOTAG_HOST = os.environ.get("KURA_AUTOTAG_HOST") or os.uname().nodename
 
 
@@ -104,10 +109,27 @@ def _device() -> str:
 DEVICE = "cpu"  # _resolve_device() が起動時に一度だけ上書きする (import torch を遅延させるための暫定値)
 
 
+#: Exit status for "this node is not what nodes.json declares" (EX_CONFIG): the unit does not
+#: restart on it (RestartPreventExitStatus), so the missing heartbeat shows on fleet health.
+DEVICE_MISMATCH_EXIT = 78
+
+
 def _resolve_device() -> None:
+    """KURA_TAGGER_DEVICE (nodes.json) is the node's declared device. A node declared cuda
+    whose torch has no GPU (a venv upgraded past its GPU: ROCm EP gone in onnxruntime 1.23,
+    Pascal gone in CUDA 13 -- research note 2026-11-29) stops with an error instead of
+    quietly tagging on CPU at a tenth of the speed."""
     global DEVICE
     DEVICE = _device()
     print(f"[kura-autotag] device={DEVICE}", flush=True)
+    declared = os.environ.get("KURA_TAGGER_DEVICE", "")
+    if declared and declared != DEVICE:
+        import torch
+        print(f"[kura-autotag] ERROR device: nodes.json declares {declared}, torch {torch.__version__} "
+              f"(cuda={torch.version.cuda}, hip={getattr(torch.version, 'hip', None)}) gives {DEVICE} — "
+              "not tagging on the wrong device; fix the venv (tagger/deploy/nodes.json venv_bounds)",
+              file=sys.stderr, flush=True)
+        raise SystemExit(DEVICE_MISMATCH_EXIT)
 
 
 def auth_header():
@@ -272,8 +294,8 @@ def refresh_model(state: "ModelState", *, trial_release_id=None) -> None:
             print(f"[kura-autotag] node-state report failed ({e})", flush=True)
 
 
-def infer(model, names, cats, size, img, veto_heads=None, *, characters=(), patched_characters=(),
-          transform=None):
+def infer(model, names, cats, size, img, veto_heads=None, *, characters=(), patched_characters=(), age_out=None,
+          transform=None, patched_out=None):
     """release_client.py が配布する merged checkpoint 専用の前処理: Resize+ToTensor、
     正規化なし(意図的 — tagger/infer.py の _run_wd14_fixed と同一。全パッチ行は
     このパイプラインで学習されており、timm の「正しい」変換に変えると全パッチが
@@ -288,14 +310,16 @@ def infer(model, names, cats, size, img, veto_heads=None, *, characters=(), patc
 
     # A release built on another base names its own contract (build_release
     # records it); without one this is the pipeline every patch was trained on.
-    if transform is None:
-        x = transforms.Compose([
-            transforms.Resize((size, size)),
-            transforms.ToTensor(),
-        ])(img.convert("RGB")).unsqueeze(0)
-    else:
-        x = transform(img).unsqueeze(0)
+    with CLOCK.stage("base_preprocess"):
+        if transform is None:
+            x = transforms.Compose([
+                transforms.Resize((size, size)),
+                transforms.ToTensor(),
+            ])(img.convert("RGB")).unsqueeze(0)
+        else:
+            x = transform(img).unsqueeze(0)
     pooled = None
+    t_forward = CLOCK.clock()  # base_forward: to the device, forward, back to host (the sync)
     try:
         x = x.to(DEVICE)
         with torch.no_grad():
@@ -312,14 +336,23 @@ def infer(model, names, cats, size, img, veto_heads=None, *, characters=(), patc
             probs = probs.float()
         probs_np = probs.cpu().numpy()
     except Exception as exc:
+        CLOCK.add("base_forward", CLOCK.clock() - t_forward)
         if patched_characters or set(veto_heads or {}) & set(characters):
             raise RequiredCharacterComponentError(f"character correction model unavailable: {exc}") from exc
         raise
+    CLOCK.add("base_forward", CLOCK.clock() - t_forward)
     if patched_characters or set(veto_heads or {}) & set(characters):
         if probs_np.shape != (len(names),) or len(cats) != len(names):
             raise RequiredCharacterComponentError("character correction output shape does not match release vocabulary")
     # cat 0 = general, cat 4 = character (skip), cat 9 = rating
     general = [names[i] for i in range(len(names)) if cats[i] == 0 and probs_np[i] >= GEN_TH]
+    if age_out is not None:
+        # #342 step 3: the age tags' scores above and below the threshold, before vetoes (keys preset by the caller)
+        index = {n: i for i, n in enumerate(names)} if age_out else {}
+        for name in list(age_out):
+            i = index.get(name)
+            if i is not None and cats[i] == 0:
+                age_out[name] = (float(probs_np[i]), GEN_TH)
     # Merge the base character proposal BEFORE authoritative corrections/veto.
     # A negative character patch must not be resurrected by a later PixAI append.
     general = list(dict.fromkeys([*general, *characters]))
@@ -329,6 +362,8 @@ def infer(model, names, cats, size, img, veto_heads=None, *, characters=(), patc
         idx = names.index(name)
         if not 0 <= probs_np[idx] <= 1:
             raise RequiredCharacterComponentError(f"invalid character patch probability for {name}")
+        if patched_out is not None:
+            patched_out[name] = float(probs_np[idx])   # #238: the candidate's score (character_candidate)
         general = [tag for tag in general if tag != name]
         # Same calibrated logit-patch operating point as the full pipeline.
         if probs_np[idx] >= WD14_FIXED_THRESH:
@@ -403,6 +438,46 @@ def _artifact_cache_dir():
            or (_P.home() / ".cache" / "kura-tagger" / "artifacts"))
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def prune_artifact_cache(policies: list[dict], *, now: float | None = None) -> list[str]:
+    """Delete cached artifacts the current head policies no longer name (kuralead 2026-12-05).
+
+    Only where the node opts in: KURA_ARTIFACT_CACHE_PRUNE_DAYS (tagger/deploy/nodes.json) — never on
+    the canonical node, whose artifacts directory IS Kura's artifact store (api/tagger_core/artifact_store.py).
+    A file goes when its name is a sha256 none of the policies mention and it is older than that many days;
+    a missing one is fetched again by _fetch_artifact. Each deletion is appended to
+    ~/.local/state/kura-tagger/artifact-cache-pruned.tsv. Fail-soft: tagging never waits on this.
+    """
+    import re
+    raw = os.environ.get("KURA_ARTIFACT_CACHE_PRUNE_DAYS", "")
+    if not (raw.isascii() and raw.isdecimal() and int(raw) >= 1):
+        return []
+    named = set(re.findall(r"[0-9a-f]{64}", json.dumps(policies)))
+    if not named:
+        return []          # an empty or unreadable policy set never empties the cache
+    cutoff = (time.time() if now is None else now) - int(raw) * 86400
+    removed = []
+    record = Path.home() / ".local" / "state" / "kura-tagger" / "artifact-cache-pruned.tsv"
+    try:
+        for path in _artifact_cache_dir().iterdir():
+            name = path.name
+            stale_partial = name.startswith(".partial-") and path.lstat().st_mtime < cutoff
+            unnamed = re.fullmatch(r"[0-9a-f]{64}", name) and name not in named
+            if path.is_symlink() or not path.is_file() or not (stale_partial or
+                                                                 (unnamed and path.lstat().st_mtime < cutoff)):
+                continue
+            size = path.lstat().st_size
+            path.unlink()
+            removed.append(name)
+            record.parent.mkdir(parents=True, exist_ok=True)
+            with record.open("a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')}\t{name}\t{size}\n")
+    except OSError as exc:
+        print(f"[kura-autotag] artifact cache prune stopped: {exc}", flush=True)
+    if removed:
+        print(f"[kura-autotag] artifact cache: removed {len(removed)} unreferenced", flush=True)
+    return removed
 
 
 def _fetch_artifact(sha: str, *, api_url=None, headers=None):
@@ -483,6 +558,7 @@ def refresh_content_heads() -> bool:
     CONTENT_HEADS = replacement
     _POLICY_FP = fp
     report_node_heads(policies)
+    prune_artifact_cache(policies)
     print(f"[kura-autotag] content-heads {'HOT-SWAPPED' if _POLICY_FP else 'loaded'} "
           f"({len(policies)} policy)", flush=True)
     return True
@@ -638,14 +714,31 @@ def _sha256_short(path) -> str:
     return h.hexdigest()[:12]
 
 
-def _content_head_prob(img, model) -> float:
-    """tagger/infer.py::_run_content_head と同一の前処理。"""
-    import torch
-    from .content_preprocessing import for_model, transform
+def _content_head_prob(img, model, features=None) -> float:
+    """tagger/infer.py::_run_content_head と同一の前処理。
 
-    x = transform(for_model(model))(img).unsqueeze(0).to(DEVICE)
+    ``features``: one image's cache of backbone outputs, keyed by (backbone object,
+    preprocessing). The deployed heads share one frozen backbone object
+    (content_head_model.load), so the resize and the backbone forward are done once per
+    image and each head is only its linear probe -- the same numbers as model(x), which is
+    head(backbone(x)). 2026-11-29: desk spent 35% of its wall time here, running the same
+    SwinV2 forward once per head (up to 11)."""
+    import torch
+    from .content_preprocessing import fingerprint, for_model, transform
+
+    preprocessing = for_model(model)
+    split = features is not None and hasattr(model, "backbone") and hasattr(model, "head")
+    key = (id(model.backbone), fingerprint(preprocessing)) if split else None
     with torch.no_grad():
-        return float(torch.sigmoid(model(x))[0].item())
+        if split and key in features:
+            feats = features[key][1]
+        else:
+            x = transform(preprocessing)(img).unsqueeze(0).to(DEVICE)
+            if not split:
+                return float(torch.sigmoid(model(x))[0].item())
+            feats = model.backbone(x)
+            features[key] = (model.backbone, feats)  # holds the backbone: id() stays unique
+        return float(torch.sigmoid(model.head(feats).squeeze(-1))[0].item())
 
 
 def apply_content_heads(general: list[str], img, heads: dict | None, *, scores=None, required=False, evaluated_tags=None, evaluated_scores=None) -> list[str]:
@@ -668,6 +761,7 @@ def apply_content_heads(general: list[str], img, heads: dict | None, *, scores=N
     require_character_heads(heads)
     out = list(general)
     present = set(out)
+    features = {}  # this image's backbone outputs, shared by the heads on one backbone
     for tag in sorted(t for t in heads if not t.startswith("__")):
         m = heads.get(tag)
         if m is None:
@@ -688,7 +782,7 @@ def apply_content_heads(general: list[str], img, heads: dict | None, *, scores=N
         if gates and not all(g in present for g in gates):
             continue
         try:
-            probability = _content_head_prob(img, m)
+            probability = _content_head_prob(img, m, features)
             if (required or pol.get("category") == "character") and not 0 <= probability <= 1:
                 raise ValueError("invalid character probability")
             fires = probability >= float(thr)
@@ -767,7 +861,7 @@ def refresh_pixai_chars(*, character_threshold=_UNSET_CHARACTER_THRESHOLD) -> No
               file=sys.stderr, flush=True)
 
 
-def apply_pixai_chars(img) -> list[str]:
+def apply_pixai_chars(img, scores_out=None) -> list[str]:
     """Return genuine predictions, including zero hits; never hide component failure."""
     global PIXAI_CHARS
     if PIXAI_CHARS is None:
@@ -776,8 +870,14 @@ def apply_pixai_chars(img) -> list[str]:
         from . import pixai_chars
         if PIXAI_CHARS.get('source', '').startswith('cl_tagger_v2='):
             from . import cl2_chars
-            return [n for n, _ in cl2_chars.char_tags(PIXAI_CHARS, img)]
-        return [n for n, _ in pixai_chars.char_tags(PIXAI_CHARS, img)]
+            found = cl2_chars.char_tags(PIXAI_CHARS, img)
+            if scores_out is not None:
+                scores_out.extend({"tag": n, "score": round(float(p), 5)} for n, p in found)
+            return [n for n, _ in found]
+        found = pixai_chars.char_tags(PIXAI_CHARS, img)
+        if scores_out is not None:
+            scores_out.extend({"tag": n, "score": round(float(p), 5)} for n, p in found)
+        return [n for n, _ in found]
     except Exception as exc:  # reload a broken session before another claim
         PIXAI_CHARS = None
         raise RequiredCharacterComponentError(f"Required character inference failed: {exc}") from exc
@@ -821,7 +921,8 @@ def build_tags(general, top_rating, chars=()):
 def fetch_image(H, content_url):
     url = content_url if content_url.startswith("http") else API + content_url
     try:
-        r = requests.get(url, headers=H, timeout=60, allow_redirects=True)
+        with CLOCK.stage("fetch"):
+            r = requests.get(url, headers=H, timeout=60, allow_redirects=True)
     except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError,
             requests.exceptions.ContentDecodingError) as exc:
         # A connection that drops before Content-Length is reached surfaces here as
@@ -833,8 +934,9 @@ def fetch_image(H, content_url):
     expected = r.headers.get("Content-Length")
     if expected is not None and expected.isdigit() and len(r.content) < int(expected):
         raise ContentUnavailable(f"short body: {len(r.content)} of {expected} bytes")
-    img = Image.open(io.BytesIO(r.content))
-    img.load()  # Decode failures belong to the image, not the required model.
+    with CLOCK.stage("decode"):
+        img = Image.open(io.BytesIO(r.content))
+        img.load()  # Decode failures belong to the image, not the required model.
     return img
 
 
@@ -911,12 +1013,35 @@ def claim(H, limit, lease, state: "ModelState"):
 POST_GONE = "tagging_post_gone"
 
 
+# ── age tags (#342 step 3) ──────────────────────────────────────────────
+# The age tags come from the server (GET /api/age/tags), not from the release: the owner's list changes without a new
+# release. Fetched at most every 10 minutes; on failure the last list stays (empty at start = no scores sent).
+_AGE = {"names": (), "at": float("-inf"), "headers": None}
+
+
+def set_age_headers(H):
+    _AGE["headers"] = H
+
+
+def age_tag_names():
+    import time
+    if _AGE["headers"] is not None and time.monotonic() - _AGE["at"] > 600:
+        _AGE["at"] = time.monotonic()
+        try:
+            r = requests.get(f"{API}/api/age/tags", headers=_AGE["headers"], timeout=10)
+            if r.status_code == 200:
+                _AGE["names"] = tuple(r.json().get("tags") or ())
+        except Exception as e:  # noqa: BLE001
+            print(f"[kura-autotag] age tags not fetched: {e}", flush=True)
+    return _AGE["names"]
+
+
 class PostGone(Exception):
     """The claimed post no longer exists; nothing to complete."""
 
 
 def complete(H, post_id, status, tags=None, error=None, release_id=None, veto_gates=None,
-             executed_content_heads=None):
+             executed_content_heads=None, age_scores=None, character_scores=None):
     # Claims bind this process once. Error completions may omit the release;
     # use that same snapshot, never construct a new receipt from an absent ID.
     packet = _CL_EXECUTION_RECEIPT
@@ -964,6 +1089,10 @@ def complete(H, post_id, status, tags=None, error=None, release_id=None, veto_ga
         body.update(worker_id=_CL_WORKER_ID, execution_receipt_sha256=packet['receipt_sha256'])
         if status == "ok" and executed_content_heads:
             body["executed_content_heads"] = executed_content_heads
+    if status == "ok" and age_scores:
+        body["age_scores"] = age_scores
+    if status == "ok" and character_scores:
+        body["character_scores"] = character_scores
     r = requests.post(f"{API}/api/internal/tagging/complete", headers=H, json=body, timeout=60)
     if r.status_code == 404 and _error_slug(r) == POST_GONE:
         raise PostGone(post_id)
@@ -980,26 +1109,51 @@ def _error_slug(r):
 
 
 def predict_image(model, names, cats, size, img, *, veto_heads=None,
-                  content_heads=None, patched_tags=(), notes=None, transform=None):
+                  content_heads=None, patched_tags=(), notes=None, transform=None, age_scores_out=None,
+                  character_scores_out=None):
     """Run the WD14 proposal path without fetching or completing work."""
-    chars = apply_pixai_chars(img)
+    with CLOCK.stage("characters"):
+        chars = apply_pixai_chars(img, character_scores_out)
     character_names = set(PIXAI_CHARS["chars"].values()) | {
         name for name, category in zip(names, cats) if category == 4}
     character_names.update(tag for tag in (content_heads or {})
                            if (content_heads.get(f"__policy__{tag}") or {}).get("category") == "character")
+    age = dict.fromkeys(age_tag_names(), None) if age_scores_out is not None else None
+    patched = {} if character_scores_out is not None else None
     candidates, top_rating, ratings = infer(
         model, names, cats, size, img, veto_heads=veto_heads, characters=chars,
-        patched_characters=set(patched_tags) & character_names, transform=transform)
+        patched_characters=set(patched_tags) & character_names, transform=transform, age_out=age,
+        patched_out=patched)
     from .content_head_policy import executed_heads
 
     evaluated = set()
-    observed = {} if notes is not None else None
-    candidates = apply_content_heads(candidates, img, content_heads,
-                                     evaluated_tags=evaluated, evaluated_scores=observed)
+    observed = {} if (notes is not None or age is not None or character_scores_out is not None) else None
+    with CLOCK.stage("content_heads"):
+        candidates = apply_content_heads(candidates, img, content_heads,
+                                         evaluated_tags=evaluated, evaluated_scores=observed)
     execution = executed_heads(content_heads or {}, evaluated)
-    candidates = apply_skin_model(candidates, img, SKIN_MODEL)
+    with CLOCK.stage("skin"):
+        candidates = apply_skin_model(candidates, img, SKIN_MODEL)
     tags = build_tags([tag for tag in candidates if tag not in character_names], top_rating,
                       [tag for tag in candidates if tag in character_names])
+    if age is not None:
+        for name in age:
+            # a content head decides its tag: its score and threshold replace the base model's
+            pol = (content_heads or {}).get(f"__policy__{name}") or {}
+            if observed and name in observed and pol.get("threshold") is not None:
+                age[name] = (float(observed[name]), float(pol["threshold"]))
+        age_scores_out.extend({"tag": n, "score": round(s, 5), "threshold": t}
+                              for n, v in age.items() if v is not None for s, t in [v])
+    if character_scores_out is not None:
+        # #238 (12-07): PixAI's head reported its own characters' scores; a character decided by a patch or by its
+        # content head had none (82% of the candidates arrived without a score). The deciding score is the score.
+        scored = {d["tag"] for d in character_scores_out}
+        for tag in candidates:
+            if tag in character_names and tag not in scored:
+                score = (observed or {}).get(tag, (patched or {}).get(tag))
+                if score is not None and 0 <= float(score) <= 1:
+                    character_scores_out.append({"tag": tag, "score": round(float(score), 5)})
+                    scored.add(tag)
     if notes is not None:
         notes["executed_content_heads"] = execution
         notes["executed_content_head_scores"] = observed
@@ -1012,14 +1166,17 @@ def process_item(H, model, names, cats, size, item, release_id=None, verbose=Fal
     pid = item["id"]
     try:
         img = fetch_image(H, item.get("content_url") or f"/api/post/{pid}/content")
+        age_scores, character_scores = [], []
         tags, top_rating, candidates, execution = predict_image(
             model, names, cats, size, img, veto_heads=veto_heads,
-            content_heads=content_heads, patched_tags=patched_tags, transform=transform)
+            content_heads=content_heads, patched_tags=patched_tags, transform=transform,
+            age_scores_out=age_scores, character_scores_out=character_scores)
         # reap_gates = correction-authoritative domain (patched ∪ veto), NOT just
         # veto heads — server reaps a stale corrected tag absent from this output.
-        res = complete(H, pid, "ok", tags=tags, release_id=release_id,
-                       veto_gates=reap_gates or [],
-                       **({"executed_content_heads": execution} if execution else {}))
+        with CLOCK.stage("complete"):
+            res = complete(H, pid, "ok", tags=tags, release_id=release_id,
+                           veto_gates=reap_gates or [], age_scores=age_scores, character_scores=character_scores,
+                           **({"executed_content_heads": execution} if execution else {}))
         if verbose:
             print(f"  post {pid}: applied={res.get('tags_applied')} rating={top_rating} "
                   f"tags[:8]={candidates[:8]}")
@@ -1050,9 +1207,17 @@ def process_batch(H, state, limit, lease, *, verbose=False):
     """A required-component failure aborts the batch without consuming image retries."""
     from .character_policy import require_release
     require_release(_CHARACTER_RELEASE_POLICY, state.release_id)
-    items = claim(H, limit, lease, state)
+    with CLOCK.stage("claim"):
+        items = claim(H, limit, lease, state)
     ok = 0
     for item in items:
+        why = gpu_yield.yield_reason()
+        if why == "thermal" and gpu_yield.ride_out_thermal():
+            why = gpu_yield.yield_reason()  # a short peak passed with the models loaded
+        if why:
+            # Unprocessed claims return to the queue when their lease runs out.
+            print(f"[kura-autotag] yielding: {gpu_yield.REASONS[why]} — stopping this round", flush=True)
+            break
         succeeded, _, _ = process_item(
             H, state.model, state.names, state.cats, state.img_size, item,
             release_id=state.release_id, verbose=verbose,
@@ -1060,7 +1225,14 @@ def process_batch(H, state, limit, lease, *, verbose=False):
             content_heads=CONTENT_HEADS, patched_tags=state.release_reap,
             transform=getattr(state, "transform", None))
         ok += succeeded
-        time.sleep(SLEEP_POST)
+        with CLOCK.stage("sleep"):
+            time.sleep(SLEEP_POST)
+        with CLOCK.stage("thermal"):
+            # owner 2026-12-04: hot means slower, not stopped (tagger/thermal_pace.py, shared by the node's work)
+            thermal_pace.pace(on_wait=lambda st: status_file.write(
+                "waiting" if st.get("paused") else "working", wait_reason="thermal",
+                wait_detail=thermal_pace.describe(st)))
+        CLOCK.image_done()
     return ok, len(items)
 
 
@@ -1074,6 +1246,12 @@ def main() -> int:
         print("ERROR: set KURA_URL or KURA_API before starting the worker", file=sys.stderr)
         return 2
     H, _ = auth_header()
+    set_age_headers(H)
+    # Before any model touches the GPU: wait while the owner's ComfyUI is generating
+    # (tagger/gpu_yield.py). In-process rather than ExecStartPre, so a deploy's restart
+    # returns at once instead of blocking for a whole generation session.
+    gpu_yield.wait_from_environment()
+    status_file.write("waiting", wait_reason="loading_models")
     _resolve_device()
     # content head は毎サイクル policy を見て積み直す (下の loop も同じ)。
     # 起動時に 1 度だけだと、新しいタグが昇格しても再起動まで適用されない。
@@ -1126,8 +1304,15 @@ def main() -> int:
         # がゲート再admit後に再起動する。ゲートに包まれていないノード(CPU
         # のみ、または未配線)では環境変数が空文字列 → 判定は常に False で
         # 従来通り動く。
-        if YIELD_FLAG and os.path.exists(YIELD_FLAG):
-            print(f"[kura-autotag] yield flag present ({YIELD_FLAG}) — graceful exit", flush=True)
+        # The owner's ComfyUI generations and this node's worker trials come first
+        # (tagger/gpu_yield.py: ComfyUI busy, or the trial dispatcher's yield flag raised):
+        # exit, which frees the VRAM; on restart the worker waits before loading any model.
+        why = gpu_yield.yield_reason()
+        if why == "thermal" and gpu_yield.ride_out_thermal():
+            why = gpu_yield.yield_reason()  # a short peak passed with the models loaded
+        if why:
+            print(f"[kura-autotag] yielding (graceful exit): {gpu_yield.REASONS[why]}", flush=True)
+            status_file.write("waiting", wait_reason=gpu_yield.WAIT_CODES[why], detail=gpu_yield.REASONS[why])
             return 0
         # **head を先に積み直してから** release を見る — reap_gates は
         # refresh_model が CONTENT_HEADS から組み立てるので、順序が逆だと
@@ -1145,6 +1330,7 @@ def main() -> int:
             print(f"[kura-autotag] content unavailable: {exc}; batch stopped, no completion "
                   f"sent; incomplete leases expire within {a.lease}s; retry in {DEFER_SECONDS}s",
                   flush=True)
+            status_file.write("waiting", wait_reason="content_unavailable", detail=str(exc), done=done)
             time.sleep(DEFER_SECONDS)
             continue
         except character_policy.CharacterReleaseChanged:
@@ -1156,14 +1342,17 @@ def main() -> int:
                   "retry model load in 30s", flush=True)
             state.model = None
             _POLICY_FP = None
+            status_file.write("error", detail=f"character component unavailable: {exc}", done=done)
             time.sleep(30)
             continue
         if not count:
+            status_file.write("idle", detail="no posts to tag", done=done)
             time.sleep(SLEEP_POST if SLEEP_POST >= 5 else 5)
             continue
         done += ok
         rate = done / max(1, (time.time() - t0) / 60)
         print(f"[kura-autotag] done={done} rate={rate:.1f}/min", flush=True)
+        status_file.write("working", done=done, rate_per_min=round(rate, 1))
 
 
 if __name__ == "__main__":

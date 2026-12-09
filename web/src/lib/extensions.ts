@@ -15,7 +15,10 @@ export interface PoolDecor {
 
 /** A page an extension adds: the header link, the Ops menu entry, the loading notice. */
 // icon: shown in the header instead of the label (which stays the link's name and tooltip).
-export interface ExtensionNav { href: string; label: string; icon?: IconName; menuLabel?: string; loadingLabel?: string }
+/** `board`: how the extension's page stands in the dashboards' index (#94): one line on what it shows, and whether it is
+ *  on the new build (SvelteKit + DataTable + the nav strip). Absent = an old screen with no line. */
+export interface ExtensionNav { href: string; label: string; icon?: IconName; menuLabel?: string; loadingLabel?: string;
+                                board?: { what: string; current: boolean; ops?: boolean } }
 
 const modules = import.meta.glob('/src/lib/extensions/*.ts', { eager: true }) as
   Record<string, { id?: string; pool?: PoolDecor; nav?: ExtensionNav }>;

@@ -190,9 +190,16 @@ def edge_violations(config, upstream):
             errors.append('a server needs location / passing to kura_web')
         for args, block in locations:
             passes = [a for n, a, _ in block if n == 'proxy_pass']
+            if args == MCP_LOCATION[0] and passes == [MCP_LOCATION[1]]:
+                continue        # the one published API path: the token-gated MCP (#179, the lead 12-07)
             if passes != [['http://kura_web']]:
                 errors.append(f'location {" ".join(args)}: must proxy_pass http://kura_web only, not {passes}')
     return errors
+
+
+# The API itself is never published, except its MCP for agents on the tailnet (#179, the lead 12-07): /mcp
+# refuses a request without a Kura user token, and its tools call the API with that same token.
+MCP_LOCATION = (['/mcp/'], ['http://127.0.0.1:8001'])
 
 
 def main():

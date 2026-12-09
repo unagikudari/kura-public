@@ -1,4 +1,5 @@
 import * as env from '$app/env/private';
+import { screenFetch } from '#lib/server/access.ts';
 import { parseNavigationLinks } from '#lib/navigationLinks.ts';
 import { readSession, SESSION_COOKIE } from '#lib/server/session.ts';
 import { readIdentityDisplay, IDENTITY_DISPLAY_COOKIE } from '#lib/identityDisplay.ts';
@@ -23,7 +24,7 @@ export const load: LayoutServerLoad = async ({ cookies, request }) => {
   const s = readSession(cookies.get(SESSION_COOKIE));
   let categoryColors: Record<string, string> | null = null;
   try {
-    const res = await fetch(`${INTERNAL_API}/api/tag-categories`, {
+    const res = await screenFetch(`${INTERNAL_API}/api/tag-categories`, {
       signal: AbortSignal.timeout(1500),
     });
     if (res.ok) {

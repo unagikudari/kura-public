@@ -1,0 +1,150 @@
+{
+ "outside_budget": {
+  "_doc": "Routes that hand out an original's bytes are outside the 40 ms / 200 ms budget: no list check and no slow screen-request count (#304, docs/notes/list-api-budget.md). The original may come slowly from the external disk or the second copy; viewing is the WebP. When it cannot be reached the answer says so (original_unavailable).",
+  "decided": {
+   "by": "owner",
+   "at": "2026-12-06",
+   "via": "lead_transcribed",
+   "said": "オリジナルへのアクセスについては kura 側で速度を保証する必要はない"
+  },
+  "routes": [
+   {
+    "path": "/data/posts/{name}",
+    "what": "one original file (the external disk, or fetched from the archive node)"
+   },
+   {
+    "path": "/api/pools/{pool_id_or_name}/png.zip",
+    "what": "a pool's originals as PNG, read from the external disk"
+   }
+  ]
+ },
+ "_doc": "Every list API (a GET route taking limit/page_size/per_page) and its budget (#172, docs/notes/list-api-budget.md). max_row_bytes: the most one row may weigh; with the route's limit cap (le) one page stays within 100KB. debt: a list over budget today — its cause, until when, and whose; an expired debt fails tests/test_list_budget.py. sample: fixed path values for the production probe (scripts/list_budget_probe.py) of a list with path parameters. extension: the composed extension (release/extension_sources.json) that serves the list; its entry is checked only where that extension is composed.",
+ "lists": [
+  {
+   "path": "/api/source-declarations/missing",
+   "max_row_bytes": 512
+  },
+  {
+   "path": "/api/age/queue",
+   "max_row_bytes": 512
+  },
+  {
+   "path": "/api/characters",
+   "max_row_bytes": 512
+  },
+  {
+   "path": "/api/censor/teacher-candidates",
+   "max_row_bytes": 256
+  },
+  {
+   "path": "/api/collector-next/collections",
+   "max_row_bytes": 512
+  },
+  {
+   "path": "/api/collector-next/collections/{collection}/entries",
+   "max_row_bytes": 512
+  },
+  {
+   "path": "/api/collector-next/imports/{key}/items",
+   "max_row_bytes": 512
+  },
+  {
+   "path": "/api/collector-next/legacy/pools/{pool_id}/entries",
+   "max_row_bytes": 512
+  },
+  {
+   "path": "/api/collector-next/media",
+   "max_row_bytes": 512
+  },
+  {
+   "path": "/api/collector-next/tags",
+   "max_row_bytes": 512
+  },
+  {
+   "path": "/api/lora-runs",
+   "extension": "lora",
+   "max_row_bytes": 2048
+  },
+  {
+   "path": "/api/loras",
+   "extension": "lora",
+   "max_row_bytes": 1024,
+   "debt": {
+    "cause": "limit に上限が無い",
+    "until": "2026-12-19",
+    "task": "#172",
+    "owner_lane": "primary-cc-2"
+   }
+  },
+  {
+   "path": "/api/pools",
+   "max_row_bytes": 1024,
+   "debt": {
+    "cause": "limit に上限が無い; 1,423ms (12-05 本番)",
+    "until": "2026-12-19",
+    "task": "#172",
+    "owner_lane": "trainer-cc-kura-web"
+   }
+  },
+  {
+   "path": "/api/posts",
+   "max_row_bytes": 1536,
+   "debt": {
+    "cause": "limit に上限が無い",
+    "until": "2026-12-19",
+    "task": "#172",
+    "owner_lane": "trainer-cc-kura-web"
+   }
+  },
+  {
+   "path": "/api/similar",
+   "max_row_bytes": 512,
+   "debt": {
+    "cause": "3,371ms (12-05 本番)",
+    "until": "2026-12-19",
+    "task": "#172",
+    "owner_lane": "trainer-cc-kura-web"
+   }
+  },
+  {
+   "path": "/api/tag-links",
+   "max_row_bytes": 1024,
+   "debt": {
+    "cause": "上限 1000 × 行 1KB",
+    "until": "2026-12-19",
+    "task": "#172",
+    "owner_lane": "trainer-cc-kura-web"
+   }
+  },
+  {
+   "path": "/api/tagger-dashboard/review-queues/history",
+   "max_row_bytes": 256,
+   "debt": {
+    "cause": "348ms (12-05 本番)",
+    "until": "2026-12-19",
+    "task": "#172",
+    "owner_lane": "trainer-cc-kura-web"
+   }
+  },
+  {
+   "path": "/api/tagger/measurements",
+   "max_row_bytes": 1024,
+   "debt": {
+    "cause": "limit に上限が無い",
+    "until": "2026-12-19",
+    "task": "#172",
+    "owner_lane": "trainer-cc-kura-web"
+   }
+  },
+  {
+   "path": "/api/tags",
+   "max_row_bytes": 512,
+   "debt": {
+    "cause": "代表サムネイルを頁ごとに探す (~0.3ms/tag、60 件で +20ms); tag_representative 表へ (docs/notes/tag-list-budget.md)",
+    "until": "2026-12-19",
+    "task": "#255",
+    "owner_lane": "trainer-cc-kura-web"
+   }
+  }
+ ]
+}

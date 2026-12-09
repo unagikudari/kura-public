@@ -204,6 +204,12 @@ class _Session:
 
             def first(self):
                 return row
+
+            def scalar_one(self):
+                return True   # require_visible_post: the post is visible (no pool hides it)
+
+            def scalar(self):
+                return row is not None   # the post exists
         return R()
 
 
@@ -347,7 +353,9 @@ def test_a_bad_range_and_a_cancelled_wait_release_the_lease(archive, tmp_path, m
     entry = originals._cache_path(loc, ident)
     entry.unlink()                                       # force a real fetch
     asyncio.run(scenario())
-    time.sleep(1.5)                                      # the fetch finishes after the cancel
+    deadline = time.monotonic() + 30                     # the fetch finishes after the cancel (≥1 s; later under
+    while not entry.exists() and time.monotonic() < deadline:   # load — #394: a fixed 1.5 s was red in parallel)
+        time.sleep(0.05)
     import fcntl
     fd = os.open(entry, os.O_RDONLY)                     # published by the late fetch …
     try:
@@ -426,3 +434,19 @@ def test_eviction_failing_does_not_fail_a_fetch_that_is_done(archive, tmp_path, 
     free = originals._admitted._value
     assert originals.original_bytes(originals.classify(cas), originals.Identity(SHA, None, len(BODY))) == BODY
     assert originals._admitted._value == free
+
+
+def test_a_link_to_a_detached_disk_is_unavailable_now_not_missing(tmp_path, monkeypatch):
+    """#307: on the node with the disk, a link whose disk is detached answers 503 original_unavailable when the post
+    exists, and 404 when it does not; a name with no link at all stays 404."""
+    from api import config
+    monkeypatch.setattr(config, "ARCHIVE_OBJECTS_URL", "")
+    (tmp_path / "posts").mkdir()
+    name = "12_0123456789abcdef.png"
+    (tmp_path / "posts" / name).symlink_to("/nonexistent-disk/posts/" + name)
+    client = _client(monkeypatch, tmp_path, {"sha256": None})
+    r = client.get(f"/data/posts/{name}")
+    assert r.status_code == 503 and r.json()["detail"]["error"] == "original_unavailable"
+    assert client.get("/data/posts/13_0123456789abcdef.png").status_code == 404
+    client = _client(monkeypatch, tmp_path, None)
+    assert client.get(f"/data/posts/{name}").status_code == 404

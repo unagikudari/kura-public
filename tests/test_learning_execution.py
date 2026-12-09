@@ -328,3 +328,81 @@ def test_parallel_worker_routing_keeps_assignment_and_lifecycle_lease(world, mon
             assert (await execution.read(db, event))["state"] == "retry_wait"
 
     asyncio.run(scenario())
+
+
+def test_interrupted_attempt_goes_back_to_candidate_instead_of_retrying(world, monkeypatch):
+    """2026-11-29 smegma: a remote attempt that ran out of time cannot be resumed in place,
+    so it is concluded — the event settles and the tag returns to candidate with the
+    progress in the reason; nothing waits in back-off for a retry that cannot finish."""
+    from tagger import learn
+    from test_tagger_learn_live import ARGS
+    ev = asyncio.run(_queue(world.sessions))
+    info = {"stage": "measure", "features_done": 9308, "features_total": 12499, "unit_result": "timeout"}
+    monkeypatch.setattr(learn, "run_child", lambda *args: {"outcome": "interrupted", "registration": None,
+                                                           "interruption": info})
+    assert asyncio.run(execution.run(TAG, ev, {}, None, ARGS)) == "settled"
+
+    async def observed():
+        async with world.sessions() as db:
+            row = await execution.read(db, ev)
+            last = (await db.execute(text(
+                "SELECT to_stage, reason FROM tagger_lifecycle_event WHERE tag_id=:t "
+                "ORDER BY occurred_at DESC, id DESC LIMIT 1"), {"t": row["tag_id"]})).mappings().one()
+            return row, dict(last)
+    row, last = asyncio.run(observed())
+    assert row["state"] == "settled" and row["failure_count"] == 0
+    assert last["to_stage"] == "candidate"
+    assert last["reason"] == ("interrupted: measure stopped at 9308/12499 features (timeout); "
+                              "a new training event resumes from these features")
+
+
+def test_an_unreachable_worker_is_tried_again_without_counting_a_failure(world, monkeypatch):
+    """2026-11-29: p52's controller lost ssh to its worker for ten seconds twice; each became a
+    failure with back-off. A node that does not answer is not a failed measurement."""
+    from tagger import learn
+    from test_tagger_learn_live import ARGS
+    ev = asyncio.run(_queue(world.sessions))
+    monkeypatch.setattr(learn, "run_child", lambda *args: {"outcome": "unreachable", "reason": "CalledProcessError",
+                                                          "detail": "ssh exit 255", "registration": None})
+    assert asyncio.run(execution.run(TAG, ev, {}, None, ARGS)) == "unreachable"
+
+    async def observed():
+        async with world.sessions() as db:
+            return await execution.read(db, ev)
+    row = asyncio.run(observed())
+    assert row["state"] == "measuring" and row["failure_count"] == 0 and row["retry_after"] is None
+
+
+def test_a_failure_kura_caused_can_be_forgiven_with_its_reason(world):
+    """0224 (renumbered from 0222 at merge; owner's superuser upgrade): 'forgive' lowers failure_count, lifts the backoff, keeps why."""
+    import importlib.util as iu
+    spec = iu.spec_from_file_location("m0222", Path(__file__).resolve().parents[1] / "api/alembic/versions/0224_learning_forgive.py")
+    m = iu.module_from_spec(spec); spec.loader.exec_module(m)
+    _psql(world.url, *["SET SESSION AUTHORIZATION kura_reconciler; " + sql for sql in (*m.UPGRADE, m.FUNCTION)])
+
+    async def scenario():
+        ev = await _queue(world.sessions)
+        async with world.sessions() as db:
+            lease = await acquire_lease(db, "lifecycle:" + TAG, lease_seconds=60)
+            r = await execution.step(db, tag=TAG, event_id=ev, lease=lease, previous=None, action="start")
+            r = await execution.step(db, tag=TAG, event_id=ev, lease=lease, previous=r, action="child_failed")
+            assert r["failure_count"] == 1 and r["retry_after"] is not None
+            with pytest.raises(Exception, match="learning_forgive_invalid"):
+                await execution.step(db, tag=TAG, event_id=ev, lease=lease, previous=r, action="forgive",
+                                     payload={"forgive": 1, "why": "x"})
+        async with world.sessions() as db:
+            await release_lease(db, lease)
+        async with world.sessions() as db:
+            lease = await acquire_lease(db, "lifecycle:" + TAG, lease_seconds=60)
+            r = await execution.read(db, ev)
+            r = await execution.step(db, tag=TAG, event_id=ev, lease=lease, previous=r, action="forgive",
+                                     payload={"forgive": 1, "why": "stale refusal copy (1.390.0)"})
+            assert r["failure_count"] == 0 and r["state"] == "retry_wait" and r["reason"] == "forgiven"
+            r = await execution.step(db, tag=TAG, event_id=ev, lease=lease, previous=r, action="start")
+            assert r["state"] == "measuring"
+            rows = (await db.execute(text("SELECT reason FROM tagger_learning_execution_event WHERE event_id=:e ORDER BY revision"),
+                                     {"e": ev})).scalars().all()
+            assert rows[1] == "child_failed" and rows[2] == "forgiven"
+            why = (await db.execute(text("SELECT forgiven, why FROM tagger_learning_forgiveness WHERE event_id=:e"), {"e": ev})).one()
+            assert tuple(why) == (1, "stale refusal copy (1.390.0)")
+    asyncio.run(scenario())

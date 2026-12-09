@@ -125,11 +125,11 @@
 </main>
 
 <style>
-  main { max-width: 1400px; margin: auto; padding: 24px; color: #eee; }
+  main { max-width: 87.5rem; margin: auto; padding: 24px; color: #eee; }
   a { color: #9bd1ff; } form, .paging { display: flex; gap: 12px; align-items: center; margin: 16px 0; }
   button, input { padding: 9px 12px; background: #242424; color: #eee; border: 1px solid #666; border-radius: 6px; }
   button { cursor: pointer; } button:disabled { opacity: .5; cursor: default; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 20px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(11.25rem, 1fr)); gap: 20px; }
   article { min-width: 0; overflow-wrap: anywhere; } article p { margin: 5px 0; } small { color: #aaa; }
   .image { width: 100%; padding: 0; height: 180px; background: #171717; border: 0; }
   .image img { width: 100%; height: 100%; object-fit: contain; }

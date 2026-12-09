@@ -695,12 +695,16 @@ def _run_smegma_tagger(image_bytes: bytes, model) -> tuple[str, float, float]:
     import torch
     from .smegma_model import SKIN_CLASSES
 
+    from . import torch_offload
+
     x = _preprocess_smegma(image_bytes)
-    with torch.no_grad():
-        skin_logits, smeg_logits, prec_logits = model(x)
-    skin_idx = int(skin_logits.argmax(1)[0])
-    smeg_prob = torch.sigmoid(smeg_logits)[0].item()
-    prec_prob = torch.sigmoid(prec_logits)[0].item()
+
+    def go(m, device):
+        with torch.no_grad():
+            skin_logits, smeg_logits, prec_logits = m(x.to(device))
+        return (int(skin_logits.argmax(1)[0]), float(torch.sigmoid(smeg_logits)[0].item()),
+                float(torch.sigmoid(prec_logits)[0].item()))
+    skin_idx, smeg_prob, prec_prob = torch_offload.run(model, go)
     return SKIN_CLASSES[skin_idx], smeg_prob, prec_prob
 
 
@@ -710,9 +714,35 @@ def _run_content_head(image_bytes: bytes, model) -> float:
     import torch
     from .content_preprocessing import for_model, transform
 
-    x = transform(for_model(model))(Image.open(io.BytesIO(image_bytes))).unsqueeze(0)
+    # The content heads share one frozen backbone (content_head_model: one module instance for every head of a
+    # backbone). Computing it once per image and preprocessing and applying each head's linear layer is the same
+    # arithmetic as model(x) — 11 backbone passes became one (kuralead 2026-12-04: 48 of primary's 90 s per image).
+    feats = _content_features(image_bytes, model)
     with torch.no_grad():
-        return float(torch.sigmoid(model(x))[0].item())
+        return float(torch.sigmoid(model.head(feats).squeeze(-1))[0].item())
+
+
+_FEATURES: dict = {"image": None, "by_backbone": {}}
+
+
+def _content_features(image_bytes: bytes, model):
+    """The backbone output for this image, computed once per (backbone instance, preprocessing)."""
+    import torch
+    from .content_preprocessing import fingerprint, for_model, transform
+
+    import hashlib
+    image_key = (len(image_bytes), hashlib.sha1(image_bytes).digest())   # by content: an id can be reused
+    if _FEATURES["image"] != image_key:
+        _FEATURES["image"], _FEATURES["by_backbone"] = image_key, {}
+    prep = for_model(model)
+    key = (id(model.backbone), fingerprint(prep))
+    feats = _FEATURES["by_backbone"].get(key)
+    if feats is None:
+        x = transform(prep)(Image.open(io.BytesIO(image_bytes))).unsqueeze(0)
+        with torch.no_grad():
+            feats = model.backbone(x)
+        _FEATURES["by_backbone"][key] = feats
+    return feats
 
 
 def _run_wd14_fixed(image_bytes: bytes, fixed: dict, want_pooled: bool = False):
@@ -736,22 +766,30 @@ def _run_wd14_fixed(image_bytes: bytes, fixed: dict, want_pooled: bool = False):
     else:
         from .base_preprocess import transform_for  # noqa: PLC0415
         x = transform_for(fixed["preprocessing"], size, fixed.get("mean"), fixed.get("std"))(img).unsqueeze(0)
+    from . import torch_offload
+
     model = fixed["model"]
-    pooled = None
-    with torch.no_grad():
-        if want_pooled and hasattr(model, "forward_features") and hasattr(model, "forward_head"):
-            # One backbone pass (the expensive part) → both the 1024-d pooled
-            # features the veto heads need AND the patched-row logits. Same
-            # feature space (Resize+ToTensor, no normalize) the veto probe was
-            # trained in — backbone is byte-identical to the release's (trainer
-            # verified 423/425 tensors identical, only head.fc differs).
-            feats = model.forward_features(x)
-            pooled = model.forward_head(feats, pre_logits=True)[0]
-            probs = torch.sigmoid(model.forward_head(feats)[0])
-        else:
-            probs = torch.sigmoid(model(x)[0])
-    scores = {tag: float(probs[idx]) for tag, idx in fixed["patched"].items()}
-    return scores, pooled
+    tags = list(fixed["patched"].items())
+    pooled_out = []
+
+    def go(m, device):
+        with torch.no_grad():
+            xin = x.to(device)
+            if want_pooled and hasattr(m, "forward_features") and hasattr(m, "forward_head"):
+                # One backbone pass (the expensive part) → both the 1024-d pooled
+                # features the veto heads need AND the patched-row logits. Same
+                # feature space (Resize+ToTensor, no normalize) the veto probe was
+                # trained in — backbone is byte-identical to the release's (trainer
+                # verified 423/425 tensors identical, only head.fc differs).
+                feats = m.forward_features(xin)
+                pooled_out.append(m.forward_head(feats, pre_logits=True)[0].cpu())
+                probs = torch.sigmoid(m.forward_head(feats)[0]).cpu()
+            else:
+                probs = torch.sigmoid(m(xin)[0]).cpu()
+        return tuple(float(probs[idx]) for _, idx in tags)
+    values = torch_offload.run(model, go)
+    scores = {tag: value for (tag, _), value in zip(tags, values)}
+    return scores, (pooled_out[0] if pooled_out else None)
 
 
 def _preprocess_wd14(image_bytes: bytes, size: int = INPUT_SIZE) -> np.ndarray:
@@ -774,7 +812,7 @@ def _sigmoid(x: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-x))
 
 
-def _run_pixai(image_bytes: bytes, sess: rt.InferenceSession, tag_defs: list) -> dict:
+def _run_pixai(image_bytes: bytes, sess: rt.InferenceSession, tag_defs: list, age_tags=(), age_out=None) -> dict:
     from .pixai_chars import prediction_vector
     scores = prediction_vector(sess, _preprocess_pixai(image_bytes), len(tag_defs))
 
@@ -786,6 +824,9 @@ def _run_pixai(image_bytes: bytes, sess: rt.InferenceSession, tag_defs: list) ->
                 thresh = PIXAI_LOW_THRESH[name]
             else:
                 thresh = PIXAI_HIGH_THRESH.get(name, PIXAI_THRESH_GENERAL)
+            if age_out is not None and name in age_tags:
+                # #342 step 3: the age tags' scores above and below their threshold
+                age_out.append({"tag": name, "score": round(float(score), 5), "threshold": float(thresh)})
             if score >= thresh:
                 result["general"].append((name, float(score)))
         elif cat == 4 and score >= PIXAI_THRESH_CHAR:
@@ -862,7 +903,11 @@ def tag_image(
     if (mime_type or "").lower().startswith("video/"):
         image_bytes = extract_video_frame(image_bytes)
 
-    pixai_result = _run_pixai(image_bytes, models["pixai_sess"], models["pixai_tags"])
+    age_tags = frozenset((notes or {}).get("age_tags") or ())
+    age_scores = [] if notes is not None and age_tags else None
+    pixai_result = _run_pixai(image_bytes, models["pixai_sess"], models["pixai_tags"], age_tags, age_scores)
+    if age_scores is not None:
+        notes["age_scores"] = age_scores
     pixai_gen_names = {n for n, _ in pixai_result["general"]}
     # Keep the existing base-model selection policy; merge identities before
     # corrections so a negative patch/veto cannot be bypassed by a late append.
@@ -1048,4 +1093,8 @@ def tag_image(
         {"name": name, "category": "character" if name in character_names else "general"}
         for name, score in sorted(all_scores.items(), key=lambda x: (x[0] not in character_names, -x[1]))
     ]
+    if notes is not None:
+        # #238: the score behind each character tag, sent with the completion (the candidates keep it)
+        notes["character_scores"] = [{"tag": t["name"], "score": round(float(all_scores[t["name"]]), 5)}
+                                     for t in tag_list if t["category"] == "character"]
     return tag_list

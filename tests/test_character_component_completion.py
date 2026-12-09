@@ -2,6 +2,8 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest  # noqa: E402
+pytest.importorskip("numpy")  # the tagger venv's inference runtime, absent from the API venv
 import numpy as np
 import pytest
 from tagger import nodec_autotag_worker as w, pixai_chars
@@ -89,8 +91,10 @@ def test_trial_missing_component_does_not_claim(monkeypatch):
 def test_resident_missing_component_backs_off_without_claim(monkeypatch):
     http = setup_main(monkeypatch, ['worker'])
     waits = []
-    monkeypatch.setattr(w, 'YIELD_FLAG', 'test-yield')
-    monkeypatch.setattr(w.os.path, 'exists', lambda path: bool(waits))
+    # The worker asks gpu_yield whether to step aside (the module's YIELD_FLAG is no longer read): after the back-off,
+    # a raised trial flag ends the loop. Patching YIELD_FLAG/os.path.exists left it spinning forever with sleep mocked,
+    # printing until /tmp filled (2026-12-04).
+    monkeypatch.setattr(w.gpu_yield, 'yield_reason', lambda *a, **kw: 'trial' if waits else None)
     monkeypatch.setattr(w.time, 'sleep', waits.append)
     assert w.main() == 0
     assert waits == [30]
@@ -133,8 +137,10 @@ def test_resident_policy_outage_backs_off_without_claim(monkeypatch):
     refresh = Mock(side_effect=[None, pixai_chars.RequiredCharacterComponentError('policy offline')])
     monkeypatch.setattr(w, 'refresh_content_heads', refresh)
     waits = []
-    monkeypatch.setattr(w, 'YIELD_FLAG', 'test-yield')
-    monkeypatch.setattr(w.os.path, 'exists', lambda path: bool(waits))
+    # The worker asks gpu_yield whether to step aside (the module's YIELD_FLAG is no longer read): after the back-off,
+    # a raised trial flag ends the loop. Patching YIELD_FLAG/os.path.exists left it spinning forever with sleep mocked,
+    # printing until /tmp filled (2026-12-04).
+    monkeypatch.setattr(w.gpu_yield, 'yield_reason', lambda *a, **kw: 'trial' if waits else None)
     monkeypatch.setattr(w.time, 'sleep', waits.append)
     assert w.main() == 0
     assert waits == [30]

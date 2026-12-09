@@ -104,7 +104,10 @@ def run(snapshot, media_dir, output, *, baseline=None, baseline_sha256=None,
         if report['state'] != state:
             raise p.ProtocolError('cycle qualification state inconsistent')
         production_binding = {}
-        if passed and getattr(dataset, "includes_production", False):
+        # A precision-only failure is decided on primary against the current tagger (registration_review.beats_incumbent,
+        # 2026-11-28), so its production scores are needed too — without them a passing candidate dead-ended.
+        comparable = report['parity']['passed'] and report['quality_floor'].get('reasons') == ['precision']
+        if (passed or comparable) and getattr(dataset, "includes_production", False):
             path = root / "production-scores.json"
             if not path.exists():
                 q.score_production(snapshot, result_path, media_dir, path, device=device)

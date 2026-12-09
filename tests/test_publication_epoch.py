@@ -85,3 +85,27 @@ def test_real_sweep_aborts_if_a_publication_moves_its_epoch(db,monkeypatch):
    sweep.release_lease.assert_awaited_once()
   finally:await engine.dispose()
  asyncio.run(run())
+
+
+def test_one_host_runs_a_worker_per_expected_profile(db,monkeypatch):
+ """0221 (kuralead 2026-11-29): primary's full pipeline and a second wd14 worker both claim;
+ a profile the host is not expected to run is still refused."""
+ c,admin,_=db;cl_predecessor(c,admin)
+ monkeypatch.setattr(tagging,'upsert_heartbeat',AsyncMock())
+ with admin.cursor() as q:
+  q.execute("INSERT INTO tagger_expected_worker VALUES ('primary','full'),('primary','wd14')")
+ async def run():
+  engine=engine_for(c)
+  try:
+   async with engine.connect() as conn:
+    release=(await conn.execute(text('SELECT release_id FROM tagger_release_active'))).scalar_one()
+    for profile in ('full','wd14'):
+     await tagging.enforce_claim_guard(conn,host='primary',worker_id=f'primary-{profile}',profile=profile,release_id=release,generation=6,provider='CPUExecutionProvider',model_sha256='model')
+    with pytest.raises(tagging.ClaimNotEligibleError,match=r"host 'primary' expects profile \['full', 'wd14'\], worker reported 'other'"):
+     await tagging.enforce_claim_guard(conn,host='primary',worker_id='primary-other',profile='other',release_id=release,generation=6,provider='CPUExecutionProvider',model_sha256='model')
+    with pytest.raises(tagging.ClaimNotEligibleError,match="host 'nodeb' expects profile 'wd14'"):
+     await tagging.enforce_claim_guard(conn,host='nodeb',worker_id='nodeb-full',profile='full',release_id=release,generation=6,provider='CPUExecutionProvider',model_sha256='model')
+    with pytest.raises(tagging.ClaimNotEligibleError,match='unknown host'):
+     await tagging.enforce_claim_guard(conn,host='nowhere',worker_id='x',profile='wd14',release_id=release,generation=6,provider='CPUExecutionProvider',model_sha256='model')
+  finally:await engine.dispose()
+ asyncio.run(run())

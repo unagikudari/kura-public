@@ -104,6 +104,16 @@ def sessions(database_url):
                     await conn.execute(sa.text("INSERT INTO post_tag (post_id, tag_id) VALUES (:i, :t)"),
                                        {"i": pid, "t": tag_id[t]})
             await conn.execute(sa.text("INSERT INTO pool_post (pool_id, post_id, ord) VALUES (:p, 60, 0)"), {"p": OTHER_POOL})
+            # The listing row and its visibility triggers, as production has them (0176 + 0218).
+            from api.read_models.post_listing import ARCHIVE_SCHEMA, SCHEMA, VISIBILITY_SCHEMA
+            for q in ('CREATE TABLE IF NOT EXISTS post_archive(post_id int PRIMARY KEY, always boolean NOT NULL DEFAULT false)', 'CREATE TABLE IF NOT EXISTS kura_switch(name text PRIMARY KEY, enabled boolean NOT NULL)'):
+                await conn.execute(sa.text(q))
+            await conn.execute(sa.text("CREATE TABLE IF NOT EXISTS tag (id integer PRIMARY KEY)"))
+            await conn.execute(sa.text("INSERT INTO tag SELECT DISTINCT tag_id FROM tag_name ON CONFLICT DO NOTHING"))
+            for schema in (SCHEMA, VISIBILITY_SCHEMA, ARCHIVE_SCHEMA):
+                for q in schema.read_text().split("-- statement-break"):
+                    if q.strip():
+                        await conn.execute(sa.text(q))
         return engine
     engine = asyncio.run(setup())
     yield async_sessionmaker(engine, expire_on_commit=False)
@@ -184,7 +194,7 @@ def test_list_posts_and_the_index_share_one_definition():
     import inspect
     src = inspect.getsource(P.list_posts), inspect.getsource(P.get_post_index)
     for s in src:
-        assert "_listing_set(" in s and "_listing_order(" in s
+        assert "_listing_parts(" in s and "_listing_order(" in s   # one set builder (with its page form) and one order
 
 
 def test_hidden_membership_does_not_hide_a_post_from_its_visible_pool(sessions):
@@ -199,4 +209,66 @@ def test_hidden_membership_does_not_hide_a_post_from_its_visible_pool(sessions):
                 result = await P.get_post_index(post, query=query, sort="", dir="desc", db=db, safe=False)
                 assert result["member"] is visible
             await db.rollback()
+    asyncio.run(go())
+
+
+def test_the_largest_tags_totals_are_warmed_before_anyone_searches(sessions, tmp_path):
+    """kuralead 2026-12-05: the first search of a large tag counted in the request (1girl ~0.9 s). The largest tags get
+    their search-totals snapshot ahead of time — with and without safe mode, by the tag's first name — once; a second
+    round keeps them; one worker warms at a time."""
+    import fcntl
+    from api.read_models import post_listing as L
+
+    async def go():
+        async with sessions.begin() as db:
+            await db.execute(sa.text("ALTER TABLE tag ADD COLUMN IF NOT EXISTS post_count integer"))
+            await db.execute(sa.text("UPDATE tag t SET post_count = CASE n.name WHEN 'night' THEN 5 ELSE 2 END "
+                                     "FROM tag_name n WHERE n.tag_id = t.id"))
+        d = tmp_path / "q"
+        assert await P.warm_search_totals(sessions, limit=1, directory=d) == {"counted": 2, "kept": 0, "skipped": False}
+        for safe, expected in ((False, 3), (True, 1)):        # night: 50, 51, 55 (52 is an advertisement, 53 a near_dup)
+            snap = L._read_totals(L._query_path(d, "night", safe))
+            async with sessions() as db:
+                base, _, _, _ = await P._listing_parts(db, "night", safe)
+                assert snap["n"] == (await P._total_counter(base)(db))[0] == expected
+        assert await P.warm_search_totals(sessions, limit=1, directory=d) == {"counted": 0, "kept": 2, "skipped": False}
+        with open(d / "warm.lock", "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert (await P.warm_search_totals(sessions, limit=1, directory=d))["skipped"] is True
+    asyncio.run(go())
+
+
+def test_a_character_with_its_candidates_pages_by_each_side_and_matches_the_set(sessions, monkeypatch):
+    """#403: `tag+cand:x` (the grid's 「候補も含める」) is the tag's listing joined with its candidates'. The grid page
+    takes each side's first rows and merges them; every page must be the slice of the whole set in id order, with the
+    listing's own filters (status, safe mode, advertisements) on both sides."""
+    async def go():
+        async with sessions.begin() as db:
+            await db.execute(sa.text("CREATE TABLE character_candidate(post_id int, tag_id int, score real, "
+                                     "release_id int, PRIMARY KEY(post_id, tag_id))"))
+            # night is on 50, 51, 52 (advertisement), 53 (near_dup), 55; candidates add 54 and 60 and repeat 50
+            await db.execute(sa.text("INSERT INTO character_candidate(post_id, tag_id) SELECT p, tag_id FROM tag_name, "
+                                     "(VALUES (50),(52),(53),(54),(60)) v(p) WHERE name = 'night'"))
+        monkeypatch.setattr(P, "_CAND_TABLE", None)
+        try:
+            for safe, whole in ((False, [60, 55, 54, 51, 50]), (True, [60, 54, 50])):
+                async with sessions() as db:
+                    base, pool, _, _ = await P._listing_parts(db, "tag+cand:night", safe)
+                    stmt, keys, asc = P._listing_order(base, pool, "", "desc")
+                    got = list((await db.execute(stmt.with_only_columns(Post.post_id).order_by(
+                        *(k.asc() if asc else k.desc() for k in keys)))).scalars())
+                    assert got == whole
+                    for offset in range(len(whole) + 1):
+                        page = await P._candidate_page_ids(db, "tag+cand:night", safe, "", "desc", None, offset, 2)
+                        assert page == whole[offset:offset + 2]
+                    assert await P._candidate_page_ids(db, "tag+cand:night", safe, "", "asc", None, 0, 2) == \
+                        sorted(whole)[:2]
+                    # other searches keep the set's own order
+                    assert await P._candidate_page_ids(db, "tag+cand:night", safe, "updated", "desc", None, 0, 2) is None
+                    assert await P._candidate_page_ids(db, "tag+cand:night night", safe, "", "desc", None, 0, 2) is None
+                    assert await P._candidate_page_ids(db, "night", safe, "", "desc", None, 0, 2) is None
+        finally:
+            async with sessions.begin() as db:
+                await db.execute(sa.text("DROP TABLE character_candidate"))
+            monkeypatch.setattr(P, "_CAND_TABLE", None)
     asyncio.run(go())

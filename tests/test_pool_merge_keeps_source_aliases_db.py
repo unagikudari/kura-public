@@ -44,11 +44,15 @@ def test_merge_moves_every_source_alias_and_drops_only_sentinels():
             cur.executemany('INSERT INTO pool_url VALUES (%s,%s,%s)', rows)
             cur.execute(sql, {'k': 1, 'f': 2})
             cur.execute('SELECT pool_id, url, is_primary FROM pool_url ORDER BY pool_id, url')
+            # ORDER BY pool_id, url above: 'provider:EXAMPLE/...' sorts before
+            # 'provider:SHARED/x.zip'. (This list previously had the two
+            # provider rows swapped, which failed on order alone — the row
+            # sets were always identical.)
             assert cur.fetchall() == [
                 (1, 'https://example.invalid/drop', False),
                 (1, 'https://example.invalid/keep', True),
-                (1, 'provider:SHARED/x.zip', False),
                 (1, 'provider:EXAMPLE/folder name/2#-JPEG.zip', False),
+                (1, 'provider:SHARED/x.zip', False),
                 (2, 'kura-merge:2', False),
                 (2, 'legacy:2', False),
                 (2, 'manual:pool/2', False),

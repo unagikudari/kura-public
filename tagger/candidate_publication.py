@@ -11,6 +11,16 @@ from .label_identity import label_identity, read_label_rows
 from .stratified_evaluation import require
 
 
+def training_labels_admissible(trained_on, current, metrics):
+    """A candidate publishes on the labels it was trained on — unless the owner's production check measured this very
+    model. Then newer labels (the owner keeps answering review sets for a tag under review: greyscale 1810, 2026-11-29,
+    49/50 on its production check) start the next training instead of voiding a model the owner has judged
+    (the same rule as review_current_registration, 1.361.1). require_publication_review still binds the answers."""
+    if trained_on is None:
+        return False
+    return trained_on == current or bool((metrics or {}).get("production_review"))
+
+
 async def require_candidate_publication(db, registration_id, *, expected_release_id,
                                         expected_predecessor, answers_sha256):
     """Bind admission to the current release, head, labels and review answers."""
@@ -48,9 +58,9 @@ async def require_candidate_publication(db, registration_id, *, expected_release
     """), {"id": row["tag_id"]})).mappings().one_or_none()
     require((dict(predecessor) if predecessor else None) == expected_predecessor,
             "publication_predecessor_changed")
-    label_sha = (row["gt"] or {}).get("label_sha256")
-    require(label_sha is not None and label_sha == label_identity(await read_label_rows(db, tag)),
-            "publication_training_labels_stale")
+    require(training_labels_admissible(
+        (row["gt"] or {}).get("label_sha256"), label_identity(await read_label_rows(db, tag)), row["metrics"]),
+        "publication_training_labels_stale")
     measurement = await require_publication_review(
         db, row, await load_config(db), answers_sha256=answers_sha256,
     )

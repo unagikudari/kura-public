@@ -1,14 +1,17 @@
 """Pools router — GET + write endpoints (Phase C: pool_url unified table)."""
 
+import time
 import re
 import os
 from datetime import datetime
 
-from fastapi import APIRouter, Body, Depends, Form, HTTPException, Query
+from typing import Optional
+from fastapi import APIRouter, Body, Depends, Form, HTTPException, Query, Request, Response
 from api.routers.posts import safe_mode
 from pydantic import BaseModel, Field
 from api.tagger_core.paired_review import is_paired_review
-from sqlalchemy import Text, and_, bindparam, func, literal_column, or_, select, text
+from sqlalchemy import Integer, Text, and_, bindparam, func, literal_column, or_, select, text
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.exc import IntegrityError, DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload, raiseload, load_only
@@ -55,16 +58,21 @@ async def reselect_reviews(body: ReselectReviews, db: AsyncSession = Depends(get
 @dashboard_router.get('/tagger-dashboard/review-queues/compact', include_in_schema=False)
 async def compact_review_queues(all_pending: bool = False, db: AsyncSession = Depends(get_db),
                                 auth_user: User = Depends(get_current_user)):
-    from api.services.dashboard_review_catalog import first_pending, population, project
+    from api.services.dashboard_review_catalog import first_pending, goal, population, project
     from api.services.review_set_registry import available
 
     if not await available(db):
         return {"state": "not_configured", "queues": [], "pending_total": 0}
     if all_pending:
-        queues, completed = project(await population(db))
-        return {"state": "available", "queues": queues, "pending_total": len(queues), "completed": completed}
-    rows = await first_pending(db)
-    queues, _ = project(rows)
+        from api.services.dashboard_learning import kept_blocked
+        blocked, shortfall = await kept_blocked(db)
+        queues, completed = project(await population(db), blocked, shortfall)
+        return {"state": "available", "queues": queues, "pending_total": len(queues), "completed": completed,
+                **goal(queues)}
+    from api.services.dashboard_learning import kept_blocked
+    blocked, shortfall = await kept_blocked(db)
+    rows = await first_pending(db, blocked)
+    queues, _ = project(rows, blocked, shortfall)
     return {"state": "available", "queues": queues, "pending_total": rows[0]["pending_total"] if rows else 0}
 
 
@@ -95,7 +103,10 @@ async def open_legacy_review(ref: str, db: AsyncSession = Depends(get_db),
 
 
 @dashboard_router.get('/tagger-dashboard/review-queues')
-async def review_queues(db: AsyncSession = Depends(get_db), auth_user: User = Depends(get_current_user)):
+async def review_queues(db: AsyncSession = Depends(get_db), auth_user: User = Depends(get_current_user),
+                        state: Optional[str] = Query(None, pattern='^open$')):
+    """All current review sets, or with state=open only those with something left to answer (incident #151: the
+    dashboard and the review screen ask for open work; finished sets are paged by /review-queues/history)."""
     import asyncio
     from api.errors import KuraError
     from api.services.review_queues import ReviewQueueRefused, read_legacy_lora_refs, review_lanes
@@ -146,6 +157,14 @@ async def review_queues(db: AsyncSession = Depends(get_db), auth_user: User = De
         queue for queue in queues
         if not queue.get('superseded_by') and queue['queue_sha256'] not in (retired or ())
     ]
+    if state == 'open':
+        # A set whose every member already has an answer has nothing left, whatever its members' eligibility.
+        from api.services.review_counts import sets_with_unanswered
+        explicit = [q for q in current_queues if q['schema'] in ('human-review-set/2', 'human-review-set/3')]
+        unanswered = await sets_with_unanswered(db, explicit)
+        current_queues = [q for q in current_queues
+                          if q['schema'] not in ('human-review-set/2', 'human-review-set/3')
+                          or q['queue_sha256'] in unanswered]
     # Resolve each frozen name once, maintaining the database's exact case
     # comparison and the canonical-name requirement.
     resolved_by_tag = {}
@@ -160,6 +179,27 @@ async def review_queues(db: AsyncSession = Depends(get_db), auth_user: User = De
         for requested, tag_id, canonical in rows:
             resolved_by_tag.setdefault(requested, []).append((tag_id, canonical))
     available, unavailable = [], []
+    # Every set's counts in one statement (incident #151: the loop below evaluated each set on its own, 4,391 queries).
+    counts, counts_reason = {}, None
+    explicit = [queue for queue in current_queues if queue['schema'] in ('human-review-set/2', 'human-review-set/3')]
+    if not explicit:
+        pass
+    elif os.environ.get('KURA_DB_ROLE', 'canonical').lower() != 'canonical':
+        counts_reason = 'human_review_canonical_required'
+    else:
+        from api.services.human_review import bounded_transaction
+        from api.services.review_counts import review_set_counts
+        try:
+            nested = await db.begin_nested()
+            try:
+                await bounded_transaction(db)
+                counts = await review_set_counts(db, explicit, is_adjudication)
+            finally:
+                await nested.rollback()  # Also restore SET LOCAL on a successful read.
+        except DBAPIError as exc:
+            if getattr(exc.orig, 'sqlstate', None) not in ('42P01', '55P03', '57014'):
+                raise
+            counts_reason = 'human_review_storage_unavailable'
     for queue in current_queues:
         resolved = resolved_by_tag.get(queue['tag'], ())
         if len(resolved) != 1 or resolved[0][1] != queue['tag']:
@@ -167,35 +207,17 @@ async def review_queues(db: AsyncSession = Depends(get_db), auth_user: User = De
                             fix='固定セットの正式なタグ名を確認してください。')
         tag_id = resolved[0][0]
         if queue['schema'] in ('human-review-set/2', 'human-review-set/3'):
-            reason = None
             paired_review = is_paired_review(queue)
-            events = []
-            if os.environ.get('KURA_DB_ROLE', 'canonical').lower() != 'canonical':
-                reason = 'human_review_canonical_required'
-            else:
-                from api.services.human_review import bounded_transaction, reviewable_post_ids
-                try:
-                    nested = await db.begin_nested()
-                    try:
-                        await bounded_transaction(db)
-                        queue['post_ids'] = await reviewable_post_ids(db, queue)
-                        events = (await db.execute(text(
-                            'SELECT DISTINCT ON(post_id) post_id,decision FROM tagger_human_review_event '
-                            'WHERE queue_sha256=:q AND post_id=ANY(:ids) ORDER BY post_id,id DESC'),
-                            {'q':queue['queue_sha256'],'ids':queue['post_ids']})).all()
-                    finally:
-                        await nested.rollback()  # Also restore SET LOCAL on a successful read.
-                except DBAPIError as exc:
-                    if getattr(exc.orig, 'sqlstate', None) not in ('42P01','55P03','57014'):
-                        raise
-                    reason = 'human_review_storage_unavailable'
+            reason = counts_reason
             if reason:
                 unavailable.append({'queue_sha256':queue['queue_sha256'], 'tag':queue['tag'],
                                     'total':len(queue['post_ids']), 'reason':reason})
                 continue
-            if not queue['post_ids']:
+            count = counts.get(queue['queue_sha256']) or {}
+            if not count.get('total'):
                 continue
-            queue['judged'] = {state:sum(s==state for _,s in events) for state in ('present','absent','uncertain')}
+            queue['judged'] = {state: count[state] for state in ('present','absent','uncertain')}
+            responses = count['responses']
             queue['adjudication'] = is_adjudication(queue)
             queue['reselectable'] = (retired is not None and not queue['adjudication']
                                      and queue['purpose'] == 'historical_label_recheck'
@@ -204,12 +226,13 @@ async def review_queues(db: AsyncSession = Depends(get_db), auth_user: User = De
                 queue['adjudication'] and not (queue['judged']['present'] or queue['judged']['absent'])
                 and not await awaiting_resolution(db, queue)
             )
-            queue['total'] = len(queue.pop('post_ids'))
-            queue['remaining'] = queue['total']-len(events)
+            queue.pop('post_ids')
+            queue['total'] = count['total']
+            queue['remaining'] = queue['total']-responses
             if queue['adjudication']:
                 queue['remaining'] = 0 if resolved_dispute else queue['remaining'] + queue['judged']['uncertain']
             queue['comparison'] = {'state':'explicit_recheck_not_quality','quality_granted':False}
-            queue['responses'] = len(events)
+            queue['responses'] = responses
             queue['decisive'] = queue['judged']['present'] + queue['judged']['absent']
             queue['review_state'] = ('awaiting_responses' if queue['remaining'] else
                 'review_completed_quality_unresolved' if queue['judged']['uncertain'] else 'review_completed_not_quality_approval')
@@ -258,9 +281,9 @@ LOAD_OPTS = [*METADATA_LOAD_OPTS, selectinload(Pool._posts)]
 # The JSON fields POST/PUT /api/pools take. Anything else is refused (422), so a
 # caller that still sends fields these routes used to store learns it.
 CREATE_FIELDS = frozenset({"names", "category", "description", "verify_status", "tagger_source",
-                           "primarySourceUrl", "posts"})
+                           "primarySourceUrl", "posts", "membershipCriteria"})
 UPDATE_FIELDS = frozenset({"version", "names", "posts", "description", "primarySourceUrl", "scope",
-                           "category"})
+                           "category", "membershipCriteria"})
 
 
 def _refuse_unknown_fields(body: dict, accepted: frozenset) -> None:
@@ -269,6 +292,18 @@ def _refuse_unknown_fields(body: dict, accepted: frozenset) -> None:
         from api.errors import KuraError
         raise KuraError(422, "unknown_pool_fields", context={"fields": unknown, "accepted": sorted(accepted)},
                         fix="send only the accepted fields; an extension's own pool state goes to that extension's route.")
+
+
+def _validated_membership_criteria(raw):
+    """Declared pool membership criteria (migration 0298): None omits/clears;
+    a dict must pass pool_criteria validation or the write is refused (422)."""
+    if raw is None:
+        return None
+    from api.services.pool_criteria import validate_criteria
+    try:
+        return validate_criteria(raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"invalid membershipCriteria: {exc}")
 
 
 def _serialize_pool(pool: Pool, *, include_posts: bool = True) -> dict:
@@ -287,6 +322,7 @@ def _serialize_pool(pool: Pool, *, include_posts: bool = True) -> dict:
         "lastEditTime": pool.last_edit_time,
         "verifyStatus": pool.verify_status,
         "taggerSource": pool.tagger_source,
+        "membershipCriteria": pool.membership_criteria,
         "primarySourceUrl": pu.url if pu else None,
         "scope": st.scope if st else None,
         "urlAliases": [u.url for u in (pool.urls or []) if not u.is_primary],
@@ -437,15 +473,27 @@ def _source_url_variants(url: str) -> list[str]:
     return [v for v in variants if v]
 
 
+def _added_by_value(user) -> str:
+    """pool_post.added_by stamp (migration 0298): the administrator login is
+    the owner ('owner'); everyone else is stamped with their user name so
+    the pool-criteria reconciler's owner protection (added_by == 'owner')
+    never fires for them. Only newly inserted rows are stamped (the bulk
+    INSERTs are ON CONFLICT DO NOTHING, so existing rows keep their stamp)."""
+    if user is not None and getattr(user, "rank", None) == "administrator":
+        return "owner"
+    return getattr(user, "name", None) or "unknown"
+
+
 _BULK_POOL_POST_SQL = text("""
-    INSERT INTO pool_post (pool_id, post_id, ord)
-    SELECT :pid, x.post_id, x.ord
+    INSERT INTO pool_post (pool_id, post_id, ord, added_by)
+    SELECT :pid, x.post_id, x.ord, :added_by
     FROM unnest(CAST(:post_ids AS int[]), CAST(:ords AS int[])) AS x(post_id, ord)
     ON CONFLICT (pool_id, post_id) DO NOTHING
 """)
 
 
-async def _bulk_insert_pool_posts(db: AsyncSession, pool_id: int, post_ids: list[int]) -> None:
+async def _bulk_insert_pool_posts(db: AsyncSession, pool_id: int, post_ids: list[int],
+                                  added_by: str | None = None) -> None:
     """Safe replacement for `for i, pid in enumerate(post_ids): db.add(PoolPost(...))`
     (2026-07-21 fix — both call sites in this file used that pattern, a plain
     per-row ORM insert with no conflict handling). A caller passing a
@@ -460,16 +508,18 @@ async def _bulk_insert_pool_posts(db: AsyncSession, pool_id: int, post_ids: list
     if not post_ids:
         return
     ords = list(range(len(post_ids)))
-    await db.execute(_BULK_POOL_POST_SQL, {"pid": pool_id, "post_ids": post_ids, "ords": ords})
+    await db.execute(_BULK_POOL_POST_SQL,
+                     {"pid": pool_id, "post_ids": post_ids, "ords": ords, "added_by": added_by})
 
 
 _ADOPT_POSTS_SQL = (
     text("""
-        INSERT INTO pool_post (pool_id, post_id, ord)
+        INSERT INTO pool_post (pool_id, post_id, ord, added_by)
         SELECT :pid,
                p.id,
                (SELECT COALESCE(MAX(ord), -1) FROM pool_post WHERE pool_id = :pid)
-                 + row_number() OVER (ORDER BY p.id)
+                 + row_number() OVER (ORDER BY p.id),
+               :added_by
         FROM post p
         WHERE p.source IN :variants
           AND NOT EXISTS (SELECT 1 FROM pool_post pp
@@ -489,7 +539,7 @@ _ADOPT_PRIMARY_SQL = (
 )
 
 
-async def adopt_posts_by_source(db, pool_id: int, url: str) -> int:
+async def adopt_posts_by_source(db, pool_id: int, url: str, added_by: str | None = None) -> int:
     """Pool-side counterpart of the attach_source_pool trigger (migration 0010).
 
     The trigger attaches a POST to any pool whose pool_url matches its source —
@@ -504,7 +554,8 @@ async def adopt_posts_by_source(db, pool_id: int, url: str) -> int:
     variants = _source_url_variants(url)
     if not variants:
         return 0
-    rows = await db.execute(_ADOPT_POSTS_SQL, {"pid": pool_id, "variants": variants})
+    rows = await db.execute(_ADOPT_POSTS_SQL,
+                            {"pid": pool_id, "variants": variants, "added_by": added_by})
     adopted = len(rows.fetchall())
     await db.execute(_ADOPT_PRIMARY_SQL, {"pid": pool_id, "variants": variants})
     return adopted
@@ -602,10 +653,31 @@ def _apply_pool_filters(stmt, free_terms: list[str], name_terms: list[str],
 POOL_SEARCH_CANDIDATE_LIMIT = 4096
 
 
+CANDIDATE_TTL_S = 300
+_candidate_memo: dict[tuple, tuple[float, list[int]]] = {}
+
+
+async def _remembered_candidates(db: AsyncSession, base_stmt, key: tuple) -> list[int] | None:
+    """A search's candidates kept 5 minutes per worker: how pools are tagged hardly moves in minutes, so the same search
+    again and its next pages skip the filter (0.66 s for query=censored). A table of each pool's tags would make every
+    post_tag write pay for a rare search (#254). The page still drops hidden pools itself."""
+    now = time.monotonic()
+    hit = _candidate_memo.get(key)
+    if hit and now - hit[0] < CANDIDATE_TTL_S:
+        return hit[1]
+    ids = await _pool_search_candidates(db, base_stmt)
+    if ids is not None:
+        if len(_candidate_memo) >= 64:
+            for k in sorted(_candidate_memo, key=lambda k: _candidate_memo[k][0])[:16]:
+                _candidate_memo.pop(k, None)
+        _candidate_memo[key] = (now, ids)
+    return ids
+
+
 async def _pool_search_candidates(db: AsyncSession, base_stmt) -> list[int] | None:
-    ids = (await db.execute(base_stmt.with_only_columns(Pool.pool_id)
-                           .limit(POOL_SEARCH_CANDIDATE_LIMIT + 1))).scalars().all()
-    return list(ids) if len(ids) <= POOL_SEARCH_CANDIDATE_LIMIT else None
+    """Every pool the search keeps, computed once: the total is its length and the page and the bytes read it, instead
+    of re-running the filter (a pool_name ILIKE or post_tag EXISTS) for each (query=censored: 4 times, 3.5 s; #254)."""
+    return list((await db.execute(base_stmt.with_only_columns(Pool.pool_id))).scalars().all())
 
 
 async def _load_pool(pool_id_or_name: str, db: AsyncSession, *, include_posts: bool = True) -> Pool:
@@ -638,11 +710,39 @@ async def _get_default_category(db: AsyncSession) -> PoolCategory:
     return cat
 
 
-async def _apply_pool_posts(pool: Pool, post_ids: list[int], db: AsyncSession) -> None:
-    for pp in list(pool._posts):
-        await db.delete(pp)
+_DROP_POOL_POSTS_SQL = text("""
+    DELETE FROM pool_post
+    WHERE pool_id = :pid AND NOT (post_id = ANY(CAST(:keep AS int[])))
+""")
+
+_REORDER_POOL_POSTS_SQL = text("""
+    UPDATE pool_post pp SET ord = x.ord
+    FROM unnest(CAST(:post_ids AS int[]), CAST(:ords AS int[])) AS x(post_id, ord)
+    WHERE pp.pool_id = :pid AND pp.post_id = x.post_id AND pp.ord <> x.ord
+""")
+
+
+async def _apply_pool_posts(pool: Pool, post_ids: list[int], db: AsyncSession,
+                            added_by: str | None = None) -> None:
+    """Make the pool hold exactly ``post_ids`` in that order, touching only what changed.
+
+    Until 2026-12-04 this deleted every row through the ORM (one DELETE statement per post, each firing pool_post's
+    statement-level learning-exclusion and listing triggers) and inserted them all again on every PUT: about 2,000
+    DELETEs a minute on primary, the top writer in pg_stat_statements (kuralead). Three statements now: drop the posts
+    that left, renumber the ones that stayed, insert the new ones. The end state is the same — the first occurrence
+    of a repeated id keeps its index as ``ord``, as the bulk insert's ON CONFLICT DO NOTHING did."""
+    first: dict[int, int] = {}
+    for i, pid in enumerate(post_ids):
+        first.setdefault(int(pid), i)
+    ids, ords = list(first), list(first.values())
     await db.flush()
-    await _bulk_insert_pool_posts(db, pool.pool_id, post_ids)
+    await db.execute(_DROP_POOL_POSTS_SQL, {"pid": pool.pool_id, "keep": ids})
+    if ids:
+        await db.execute(_REORDER_POOL_POSTS_SQL, {"pid": pool.pool_id, "post_ids": ids, "ords": ords})
+        await db.execute(_BULK_POOL_POST_SQL,
+                         {"pid": pool.pool_id, "post_ids": ids, "ords": ords, "added_by": added_by})
+    # The loaded collection no longer matches the table; the response reloads it (_load_pool's eager options).
+    db.expire(pool, ["_posts"])
 
 
 # ── GET ──────────────────────────────────────────────────────────────
@@ -930,6 +1030,29 @@ async def _dashboard_nodes(db: AsyncSession):
     return nodes, unexpected_nodes
 
 
+@dashboard_router.get("/tagger-dashboard/node-activity", include_in_schema=False)
+async def tagger_dashboard_node_activity(auth_user: User = Depends(get_current_user)):
+    """Each tagger node's images per minute over the last 24 h in 5-minute steps, and its state now (working / slow /
+    stopped / silent / missing) — owner 2026-12-03, a node that waits with nobody using its GPU must show (stage 1:
+    speed from post_tag_audit; GPU use and wait reasons come with tagger_node_sample). Cached ~1 min, never waits on
+    the scan after the first answer."""
+    from fastapi.encoders import jsonable_encoder
+    from fastapi.responses import JSONResponse
+    from api.db.session import async_session
+    from api.services.node_activity import cached
+    return JSONResponse(jsonable_encoder(await cached(async_session)), headers={"Cache-Control": "private, no-store"})
+
+
+@dashboard_router.get("/tagger-dashboard/learning/compact", include_in_schema=False)
+async def tagger_dashboard_learning_compact(db: AsyncSession = Depends(get_db),
+                                            auth_user: User = Depends(get_current_user)):
+    """What is learning now, the last result, and why each recent tag stopped."""
+    from fastapi.encoders import jsonable_encoder
+    from fastapi.responses import JSONResponse
+    from api.services.dashboard_learning import read
+    return JSONResponse(jsonable_encoder(await read(db)), headers={"Cache-Control": "private, no-store"})
+
+
 @dashboard_router.get("/tagger-dashboard/summary/compact", include_in_schema=False)
 async def tagger_dashboard_summary_compact(auth_user: User = Depends(get_current_user)):
     import asyncio
@@ -947,7 +1070,9 @@ async def tagger_dashboard_summary(auth_user: User = Depends(get_current_user), 
     from api.services.web_release_observation import dashboard_status
     from api.services.dashboard_human_support import read_human_support
     summary = await snapshot(db)
-    summary["human_support"] = await read_human_support(db)
+    from api.services import dashboard_stats
+    summary["human_support"], computed_at = await dashboard_stats.read(db, "human_support", [])
+    summary["human_support_computed_at"] = computed_at.isoformat() if computed_at else None
     from api.services.dashboard_base_comparison import read_comparison
     summary["base_comparison"] = await read_comparison(db)
     from api.services.dashboard_base_vocabulary import read_vocabulary
@@ -986,9 +1111,128 @@ async def tagger_dashboard_nodes(db: AsyncSession = Depends(get_db)):
     }), headers={"Cache-Control": "no-store"})
 
 
+# The frame's loader (part=frame): fetch the heavy parts after the page is shown, put each where its
+# placeholder is, run the tag table's filter once its rows are in, and tell the embedding page
+# (/tagger-dashboard) so it shows and hides the new panels by category like the rest.
+_PARTS_LOADER = """<script>(function(){
+var q=new URLSearchParams(location.search);
+function part(name){q.set('part',name);return fetch(location.pathname+'?'+q,{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.text();});}
+var nm=document.getElementById('no-matches'),vc=document.getElementById('visible-count');if(nm)nm.hidden=true;if(vc)vc.textContent='…';
+function arrived(){try{if(window.parent!==window)window.parent.postMessage({kind:'tagger-dashboard-part'},location.origin);}catch(e){}}
+function failed(sel,why){var el=document.querySelector(sel);if(el){el.removeAttribute('aria-busy');el.insertAdjacentHTML('beforeend','<p class=perf-bad>読み込めませんでした ('+String(why).replace(/[<>&]/g,'')+')。再読み込みしてください。</p>');}}
+part('lifecycle').then(function(h){var el=document.querySelector('[data-tagger-part=lifecycle]');if(el)el.outerHTML=h;arrived();}).catch(function(e){failed('[data-tagger-part=lifecycle]',e.message);});
+part('tags').then(function(h){var d=new DOMParser().parseFromString(h,'text/html');function t(n){var x=d.querySelector('template[data-part='+n+']');return x?x.innerHTML:'';}
+var ov=document.querySelector('[data-tagger-part=overview]');if(ov)ov.outerHTML=t('overview');
+document.getElementById('tb').innerHTML=t('rows');document.getElementById('tag-count').textContent=t('count');
+if(typeof ftag==='function')ftag();arrived();}).catch(function(e){failed('[data-tagger-part=overview]',e.message);var r=document.querySelector('#tb [data-tagger-loading] td');if(r)r.textContent='タグ状況を読み込めませんでした。再読み込みしてください。';});
+})();</script>"""
+
+
+# ── the tag table's JSON, kept as a file every worker reads (#108, 2026-12-05) ─────────────────────────────────────
+# Building it reads the registration ledger, the lifecycle events and the evidence for 542 tags: 160–215 ms, past the
+# 200 ms line. The table changes at the reconciler's pace (5 min), so it is served from a file — stale-while-
+# revalidate: older than TAGS_CACHE_FRESH_S, one worker (the one that takes the lock) rebuilds it in the background
+# while the file keeps answering. The file is named by the build, so new code never serves an old shape; ?fresh=1
+# builds it now. Missing (first request after a deploy): built in the request, as before.
+# 300 s, the reconciler's pace (#432, 12-07): at 60 s an open tab rebuilt it every minute through the night (~0.4 s of
+# database each time) for a table that cannot have changed.
+TAGS_CACHE_FRESH_S = 300
+
+
+def _experiment_html() -> str:
+    from api.tagger_core.experiment_status import read as read_experiment_progress
+    from api.tagger_core.dashboard_experiment import render as render_experiment_progress
+    return render_experiment_progress(read_experiment_progress())
+
+
+def _json_default(o):
+    """Dates as ISO text, database numerics (Decimal) as numbers — not str(), which writes 10000 as "1E+4"."""
+    from decimal import Decimal
+    if hasattr(o, "isoformat"):
+        return o.isoformat()
+    if isinstance(o, Decimal):
+        return int(o) if o == o.to_integral_value() else float(o)
+    return str(o)
+
+
+def _tags_cache_path():
+    """A cache, not a record (owner 2026-12-05: 残す用でなければ tmp で): kept in the runtime tmpfs ($XDG_RUNTIME_DIR,
+    /run/user/<uid>, gone at reboot), falling back to /tmp."""
+    from pathlib import Path as _P
+    from api import build_info
+    base = _P(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "kura" / "tagger-dashboard"
+    return base / f"tags-{build_info.COMMIT[:12]}.json"
+
+
+def _tags_cache_serve():
+    import time as _t
+    from fastapi.responses import Response as _Response
+    path = _tags_cache_path()
+    try:
+        body = path.read_bytes()
+        age = _t.time() - path.stat().st_mtime
+    except OSError:
+        return None
+    if age > TAGS_CACHE_FRESH_S:
+        _tags_cache_refresh_soon(path)
+    return _Response(body, media_type="application/json",
+                     headers={"Cache-Control": "no-store", "X-Kura-Cache-Age": str(int(age))})
+
+
+def _tags_cache_write(body: str) -> None:
+    path = _tags_cache_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(body, encoding="utf-8")
+        os.replace(tmp, path)
+        for other in path.parent.glob("tags-*.json"):     # the answers of earlier builds are never read again
+            if other != path:
+                other.unlink(missing_ok=True)
+    except OSError:
+        pass                      # a cache that cannot be written is only a slower answer
+
+
+_tags_refreshing = False
+_tags_tasks: set = set()     # a running rebuild is referenced until it ends
+
+
+def _tags_cache_refresh_soon(path) -> None:
+    """One background rebuild at a time per node: a non-blocking lock file, held for the rebuild."""
+    global _tags_refreshing
+    if _tags_refreshing:
+        return
+    import asyncio, fcntl
+    try:
+        fd = os.open(str(path.with_suffix(".lock")), os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return                    # another worker is rebuilding it
+    _tags_refreshing = True
+
+    async def rebuild():
+        global _tags_refreshing
+        try:
+            from api.db.session import async_session
+            async with async_session() as db:
+                await tagger_dashboard(raw=True, db=db, include_nodes=False, part="tags", format="json", fresh=True)
+        except Exception:         # noqa: BLE001 - the stale file keeps answering; the next request tries again
+            import logging
+            logging.getLogger(__name__).exception("tagger tag-table cache rebuild failed")
+        finally:
+            _tags_refreshing = False
+            os.close(fd)
+    task = asyncio.get_running_loop().create_task(rebuild())
+    _tags_tasks.add(task)
+    task.add_done_callback(_tags_tasks.discard)
+
+
 @dashboard_router.get("/tagger-dashboard", include_in_schema=False)
 async def tagger_dashboard(raw: bool = Query(False), db: AsyncSession = Depends(get_db),
-                           include_nodes: bool = Query(True)):
+                           include_nodes: bool = Query(True),
+                           part: str = Query("all", pattern="^(all|frame|tags|lifecycle|overview)$"),
+                           format: str = Query("html", pattern="^(html|json)$"),
+                           fresh: bool = Query(False)):
     """tagger ダッシュボード — **スキーマ直結の動的レンダー** (2026-07-20、静的HTML
     push を廃止)。毎リクエストで DB(tagger_release/active・tagger_node_state・
     tagger_expected_worker・post.tagging_status) と patches/*.json(head 詳細) を読み、
@@ -1005,7 +1249,41 @@ async def tagger_dashboard(raw: bool = Query(False), db: AsyncSession = Depends(
     # ブラウザ直アクセスは共通 Header 付き route へ誘導、iframe だけ ?raw=1 で生 HTML。
     if not raw:
         return RedirectResponse("/tagger-dashboard", status_code=307)
+    if part == "overview" and format == "json":
+        # 概要's 詳細 (#94): the overview and lifecycle panels out of the tag table's cached answer, without its rows
+        from fastapi.responses import Response as _Response
+        whole = await tagger_dashboard(raw=True, db=db, include_nodes=False, part="tags", format="json", fresh=False)
+        doc = _json.loads(whole.body)
+        return _Response(_json.dumps({k: doc.get(k) for k in ("overview_html", "lifecycle_html", "css")}, ensure_ascii=False),
+                         media_type="application/json", headers={"Cache-Control": "no-store"})
+    if part == "tags" and format == "json" and fresh is not True:
+        cached = _tags_cache_serve()
+        if cached is not None:
+            return cached
+    # Where the time goes, per section, as a Server-Timing header (#152: 290 ms on primary). Read it with
+    # curl -sI 'http://127.0.0.1:8001/api/tagger-dashboard?raw=1' | grep -i server-timing.
+    import time as _time
+    _marks: list[tuple[str, float]] = [("start", _time.perf_counter())]
+    def _mark(label: str) -> None:
+        _marks.append((label, _time.perf_counter()))
 
+    # #152 (owner: "googlemap だって時間がかかるがユーザーはストレスを感じない、非同期だから"): the page is a
+    # frame (part=frame) that answers at once, and the two heavy parts arrive after it — the lifecycle
+    # health panel (part=lifecycle) and the tag table with the overview built from it (part=tags). part=all
+    # is the whole page in one answer, as before (tests, the parent page's manual overview refresh).
+    if part == "lifecycle":
+        from api.services import lifecycle_health
+        _esc = lambda x: _h.escape(str(x)) if x is not None else "—"
+        try:
+            async with db.begin_nested():
+                body = lifecycle_health.render(await lifecycle_health.snapshot(db), _esc)
+        except Exception as exc:  # noqa: BLE001 - shown, never hidden
+            body = (f"<div class=panel data-tagger-category=overview><h1>ライフサイクルの健康状態</h1>"
+                    f"<p class=perf-bad>集計に失敗しました: {_esc(type(exc).__name__)}</p></div>")
+        _mark("lifecycle")
+        return HTMLResponse(body, headers={"Cache-Control": "no-store", "Server-Timing": f"lifecycle;dur={(_marks[-1][1] - _marks[0][1]) * 1000:.1f}"})
+
+    _mark("tagger_config")
     # ── tagger_config (0098): ML判断の閾値がダッシュボードから編集可能 (user
     # 指示「マジックナンバーにせず、変数としてダッシュボードからコントロール
     # できるようにしてくれ」/「その他の値についてもだ」)。移行前(テーブル
@@ -1025,6 +1303,7 @@ async def tagger_dashboard(raw: bool = Query(False), db: AsyncSession = Depends(
     cfg_map.setdefault("min_val_pos_support", 100)
     cfg_map.setdefault("min_gt_labels", 10)
 
+    _mark("schema")
     # ── schema 直結: 運用状態を DB から (BLOB 列 model_data/selected_tags_csv は触らない) ──
     rel = (await db.execute(text(
         "SELECT r.id, r.base_model_repo, r.n_stock, r.n_out, r.created_at, r.created_by, "
@@ -1034,6 +1313,7 @@ async def tagger_dashboard(raw: bool = Query(False), db: AsyncSession = Depends(
     if rel and rel["patched"]:
         pv = rel["patched"]
         live_heads = pv if isinstance(pv, dict) else _json.loads(pv)
+    _mark("content_head")
     # ── content-head 配備 (tagger_head_policy) — release patched とは**別の配備台帳**。
     # 2026-09-03 incident: dark_labia_minora は policy 経由で全 post に発火し
     # アーカイブの 45% に付いていたのに、このダッシュボードの「live」は
@@ -1050,6 +1330,7 @@ async def tagger_dashboard(raw: bool = Query(False), db: AsyncSession = Depends(
             policy_by_tag[_pr["tag"]] = {
                 "ver": _pr["patch_version"], "thr": float(_pr["threshold"]),
                 "mode": _pr["apply_mode"], "gates": sorted(_pr["gate_tags"] or [])}
+    _mark("curated_domain")
     # ── curated domain 宣言 (tagger_tag_rule → tagger_tag_condition) — 昇格が
     # gate_tags を導出する側の台帳 (v1.175.0 head_policy.domain_gate_tags)。
     # 宣言と配備の食い違い (= 今回の incident の signature) をここで検出して出す。
@@ -1081,6 +1362,7 @@ async def tagger_dashboard(raw: bool = Query(False), db: AsyncSession = Depends(
     _veto_dir = _Path(_os.environ.get("KURA_MODELS_DIR")
                       or (_Path.home() / ".cache" / "kura-tagger" / "models")) / "veto-heads"
     veto_gates = {p.stem for p in _veto_dir.glob("*.safetensors")} if _veto_dir.is_dir() else set()
+    _mark("evidence_gated_reap_auth")
     # ── evidence-gated reap authority (plan:kura-tagger-self-improvement-loop,
     # user 2026-07-22「現状の実装を反映」)。tagger/reap_authorized.json = サーバの
     # reap ゲートの唯一の入力(api/services/tagging.py::_reap_authorized)。worker が
@@ -1118,6 +1400,7 @@ async def tagger_dashboard(raw: bool = Query(False), db: AsyncSession = Depends(
     disposition = progress["tags"] if progress["current"] else {}
     disp_min_neg = progress["min_gt_negative"]
     disp_generated_at = progress["generated_at"]
+    _mark("automation")
     # ── 自動化の稼働状況(user 2026-07-22「全部はい」)。7日窓の増減列では sweep の
     # 短期活動が希釈されて見えないため、(1) sweep 進捗(稼働 release で処理済み /
     # backlog 残)、(2) 直近1h/24h の稼働・reap 数、(3) authorized reap タグの絶対数と
@@ -1130,41 +1413,29 @@ async def tagger_dashboard(raw: bool = Query(False), db: AsyncSession = Depends(
     # sweep が済んだ post を再 queue するので、post は分子に残ったまま分母から
     # 出る。母集団違いを clamp が隠す形だった。分母はアーカイブ全体にした。
     from api.services import tagger_situation as _situation
-    _sweep_cov = await _situation.sweep_coverage(db, _rel_id)
-    _queue = await _situation.queue_state(db)
-    _act = (await db.execute(text(
-        "SELECT "
-        "count(*) FILTER (WHERE created_at > now()-interval '1 hour') AS c1h, "
-        "coalesce(sum(cardinality(added_tags)) FILTER (WHERE created_at > now()-interval '1 hour'),0) AS a1h, "
-        "coalesce(sum(cardinality(removed_tags)) FILTER (WHERE created_at > now()-interval '1 hour'),0) AS r1h, "
-        "count(*) AS c24h, "
-        "coalesce(sum(cardinality(added_tags)),0) AS a24h, "
-        "coalesce(sum(cardinality(removed_tags)),0) AS r24h "
-        "FROM post_tag_audit WHERE source='auto_tag' AND created_at > now()-interval '24 hours'"
-    ))).mappings().one()
-    _reap_tag_rows = []
-    if reap_authorized:
-        _tags = sorted(reap_authorized)
-        # 現在数(tag_id index で高速)
-        _cur = {r["name"]: int(r["cur"]) for r in (await db.execute(text(
-            "SELECT tn.name, count(*) AS cur FROM post_tag pt JOIN tag_name tn ON tn.tag_id = pt.tag_id "
-            "WHERE tn.name = ANY(:tags) GROUP BY tn.name"
-        ), {"tags": _tags})).mappings().all()}
-        # 24h reap は unnest を1回だけ(タグごとの相関サブクエリだと 99k 行を毎回 seq scan
-        # して ~1.7s かかっていた — user 2026-07-22「読み込みに時間がかかる」の主因)。
-        _r24 = {r["tag"]: int(r["n"]) for r in (await db.execute(text(
-            "SELECT rt AS tag, count(*) AS n FROM post_tag_audit a, unnest(a.removed_tags) rt "
-            "WHERE a.source='auto_tag' AND a.created_at > now()-interval '24 hours' AND rt = ANY(:tags) "
-            "GROUP BY rt"
-        ), {"tags": _tags})).mappings().all()}
-        _reap_tag_rows = [{"tag": t, "cur": _cur.get(t, 0), "reaped_24h": _r24.get(t, 0)} for t in _tags]
+    # The aggregates over the large tables are statistics computed on a cadence (dashboard_stat, #153).
+    from api.services import dashboard_stats as _stats
+    _sweep_cov, _stats_at = await _stats.read(db, "sweep_coverage")
+    if not _sweep_cov or _sweep_cov.get("release_id") != _rel_id:
+        _sweep_cov = {"release_id": _rel_id, "processed": 0, "total_posts": 0, "remaining": 0, "pct": 0.0}
+    _by_status, _ = await _stats.read(db, "tagging_queue", {})
+    _gt_counts, _ = await _stats.read(db, "gt_counts", {})
+    _queue = _situation.queue_state_from(_by_status)
+    # Computed by the stats timer only (dashboard_stat "auto_activity"; #152, #432: it walks 24 h of the audit, up to
+    # 1.3 s cold) — the screen shows the stored row and never counts it itself.
+    _auto, _ = await _stats.read(db, "auto_activity")
+    _auto = _stats.auto_activity_shown(_auto, reap_authorized)
+    _act = _auto["activity"]
+    _reap_tag_rows = [{"tag": t, **v} for t, v in sorted(_auto["tags"].items())]
+    _mark("expected_worker_registry")
     # ── expected worker registry (0071) LEFT JOIN node_state: 一度も報告しない
     # worker を沈黙のまま見落とさない(primary の kura-tagger.service が1ヶ月
     # enable されず誰も気付かなかった事故の直接対策)。鮮度は SQL の now() で
     # 判定 (アプリ側時計に頼らない、フリート共通の "beat"/"stale" 慣習に合わせる)。
     nodes, unexpected_nodes = await _dashboard_nodes(db) if include_nodes else ([], [])
-    queue = await tagging_queue.by_status(db)
+    queue = _by_status
 
+    _mark("throughput")
     # ── throughput: 「いつどのタガーがどれだけ仕事したか」(post_tag_audit.host/
     # release_id, 0072 — この同日追加の provenance 列を直読)。actor_id を主キーに
     # するのは host/release_id が trainer head 群でまだ未報告(追従中)のため —
@@ -1182,18 +1453,7 @@ async def tagger_dashboard(raw: bool = Query(False), db: AsyncSession = Depends(
     #     だけで、窓の外の行は定義上それより古いので max は窓の中にある。
     #   ・HAVING は「7d 内に 1 行以上」— WHERE で切った時点で同じ集合になるので落とす。
     # 実測 1022ms → 144ms (ix_post_tag_audit_created_at の Parallel Index Scan)。──
-    throughput = (await db.execute(text(
-        "SELECT actor_id, host, release_id, "
-        "count(*) FILTER (WHERE created_at > now() - interval '24 hours') AS n24h, "
-        "count(*) AS n7d, "
-        "coalesce(sum(cardinality(added_tags)), 0) AS added_7d, "
-        "coalesce(sum(cardinality(removed_tags)), 0) AS removed_7d, "
-        "max(created_at) AS last_seen "
-        "FROM post_tag_audit "
-        "WHERE source = 'auto_tag' AND created_at > now() - interval '7 days' "
-        "GROUP BY actor_id, host, release_id "
-        "ORDER BY n7d DESC LIMIT 30"
-    ))).mappings().all()
+    throughput, _ = await _stats.read(db, "throughput", [])
     # タグ別内訳(全 actor 横断・直近7日): どのタグが最も追加/削除されているか。
     # 人間の操作は actor_type で判定。一括修正など source 名の追加に依存しない。
     # source を auto_tag に限定すると 削除(=ほぼ全て人間の補正 source='manual')が
@@ -1202,26 +1462,10 @@ async def tagger_dashboard(raw: bool = Query(False), db: AsyncSession = Depends(
     # 自動増=タガーが付与 / 手動減=人間の補正削除、の対比が veto 候補の信号
     # (例: anal_hair はタガーが付与し続け人間が大量削除 = veto すべきタグ)。
     # unnest+集計は post_tag_audit の行数に比例するため直近7日限定で軽量に保つ。
-    tag_churn = (await db.execute(text(
-        "WITH ev AS ("
-        "  SELECT source, actor_type, unnest(added_tags) AS tag, 1 AS is_add, 0 AS is_rm FROM post_tag_audit "
-        "    WHERE (source='auto_tag' OR actor_type='human') AND created_at > now() - interval '7 days' "
-        "  UNION ALL "
-        "  SELECT source, actor_type, unnest(removed_tags) AS tag, 0 AS is_add, 1 AS is_rm FROM post_tag_audit "
-        "    WHERE (source='auto_tag' OR actor_type='human') AND created_at > now() - interval '7 days'"
-        ") "
-        "SELECT tag, "
-        "  coalesce(sum(is_add) FILTER (WHERE source='auto_tag'), 0) AS auto_add, "
-        "  coalesce(sum(is_rm)  FILTER (WHERE source='auto_tag'), 0) AS auto_rm, "
-        "  coalesce(sum(is_add) FILTER (WHERE actor_type='human'),   0) AS man_add, "
-        "  coalesce(sum(is_rm)  FILTER (WHERE actor_type='human'),   0) AS man_rm "
-        "FROM ev GROUP BY tag"
-        # LIMIT なし: 総churn降順で切ると 1girl 等の汎用タグが上位を占め、補正対象の
-        # 稀少タグ(anilingus 等、総churn~250)が圏外に落ちて churn 全列が0表示になる
-        # (user 2026-07-22 指摘)。集計は既に7日境界で bounded、出力は distinct タグ
-        # (数千)で軽量。テーブルには「既に載っているタグだけ」を enrich する(下記)。
-    ))).mappings().all()
+    # The frame (part=frame) has no tag table: what only the table reads is not read for it.
+    tag_churn = (await _stats.read(db, "tag_churn", []))[0] if part != "frame" else []
 
+    _mark("correction_rounds")
     # ── 反復補正の推移: user指示 2026-07-21「正答率が低いanilingusの学習を
     # 繰り返して補正をしているんだけど、それを掌握するバーもほしい」。
     # tagger_head_candidateはtag×poolで1行(検証プールを回すたび追加)なので
@@ -1243,17 +1487,19 @@ async def tagger_dashboard(raw: bool = Query(False), db: AsyncSession = Depends(
         _rounds_by_tag.setdefault(r["tag"], []).append(r)
     iterative_tags = {t: rs for t, rs in _rounds_by_tag.items() if len(rs) >= 2}
 
+    _mark("head_candidate")
     # ── head candidate (0075): verify-status切替に相乗りして自動登録される
     # 「head化する価値がありそうな概念」の一覧。既にtagger_patchに行がある
     # ものはpromoted扱いとして除外表示(二重管理しない)。──
     head_candidates = (await db.execute(text(
         "SELECT hc.id, hc.tag, hc.source_pool_id, hc.reason, hc.added_at, "
-        "EXISTS(SELECT 1 FROM tagger_patch tp WHERE tp.tag = hc.tag) AS has_patch, "
-        "(SELECT count(*) FILTER (WHERE g.verdict = 'positive') FROM tagger_gt_label g WHERE g.tag = hc.tag) AS gt_pos, "
-        "(SELECT count(*) FILTER (WHERE g.verdict = 'negative') FROM tagger_gt_label g WHERE g.tag = hc.tag) AS gt_neg "
+        "EXISTS(SELECT 1 FROM tagger_patch tp WHERE tp.tag = hc.tag) AS has_patch "
         "FROM tagger_head_candidate hc WHERE hc.status = 'candidate' "
         "ORDER BY hc.tag, hc.added_at DESC"
     ))).mappings().all()
+    # GT counts per tag are a statistic (dashboard_stat "gt_counts"), not two counts per candidate row (#153).
+    head_candidates = [dict(c, gt_pos=_gt_counts.get(c["tag"], [0, 0])[0], gt_neg=_gt_counts.get(c["tag"], [0, 0])[1])
+                       for c in head_candidates]
     # user指示 2026-07-21「head candidateとのカード統合だ」-- tag単位に集約
     # (同じtagが複数poolラウンドで何行も出るため)、head状況テーブルへ直接
     # 合流させる。GT/has_patchはtag単位で既に同一値なので先頭行を代表に、
@@ -1269,10 +1515,12 @@ async def tagger_dashboard(raw: bool = Query(False), db: AsyncSession = Depends(
             }
         candidates_by_tag[t]["rounds"] += 1
 
+    _mark("quarantine")
     # ── quarantine: 0068 tag_quarantine が SoT (infer.py の frozenset でなく schema) ──
     from api.tagger_core.quality_hold import held_names
     quar = set(await held_names(db))
 
+    _mark("lifecycle_stage")
     # ── lifecycle_stage: tagger_lifecycle view (0078) 直読 -- 「approved patchは
     # あるが、今まさにv-next再学習が走っている」を可視化するため(user指示
     # 2026-07-21「段階が伝わるようにして」)。tagger_patch.statusだけだと既存
@@ -1284,19 +1532,19 @@ async def tagger_dashboard(raw: bool = Query(False), db: AsyncSession = Depends(
         for r in (await db.execute(text(
             "SELECT tag, lifecycle_stage FROM tagger_lifecycle"
         ))).mappings().all()
-    }
+    } if part != "frame" else {}
 
     # Human evidence is independent of archived review pools and model accuracy.
     from api.tagger_core.dashboard_evidence import EVIDENCE_SQL, evidence_counts
-    evidence_by_tag = {r["tag"]: dict(r) for r in
-                       (await db.execute(text(EVIDENCE_SQL))).mappings().all()}
+    evidence_by_tag = {r["tag"]: dict(r) for r in (await _stats.read(db, "evidence", []))[0]} if part != "frame" else {}
 
+    _mark("head")
     # ── head 詳細: tagger_patch を直読 (0070 で gt/head_type を専用列に昇格、band-aid 除去)。
     # 最新 version を DISTINCT ON で採る。head_type = 役割、gt = 教師、metrics = P/R/F1。──
     patch_rows = (await db.execute(text(
         "SELECT DISTINCT ON (tag) tag, version, status, head_type, logit_index, metrics, gt, "
         "why, created_by, updated_at FROM tagger_patch ORDER BY tag, version DESC"
-    ))).mappings().all()
+    ))).mappings().all() if part != "frame" else []
     seen = set()
     rows = []
     for d in patch_rows:
@@ -1390,480 +1638,543 @@ async def tagger_dashboard(raw: bool = Query(False), db: AsyncSession = Depends(
     # 列に吸収済み。
     _min_pos = cfg_map.get("min_gt_positive", 20)
 
+    _mark("unified_table")
     # ── 統合タグテーブル(user 2026-07-22:「タグ別増減・過検出ホットスポット・head状況
     # は tag が最左列の同一要素の側面。フィルタ/ソートで表現できる。文字が多すぎる、
     # 数値/割合バーだけでいい」)。3 panel を 1 テーブルに統合、client-side sort/filter。──
     _churn = {r["tag"]: (int(r["auto_add"]), int(r["auto_rm"]), int(r["man_add"]), int(r["man_rm"]))
               for r in tag_churn}
-    # ── 登録判定 (4 クラス) ────────────────────────────────────────────
-    # 判定器は 不要 / 配備可 / 掃除可 / 保留 の 4 つを出すが、2026-08-05 まで
-    # auto_review が not-needed と hold しか扱わず、残り 2 つは旧 floor gate へ
-    # 素通しして「検証内訳が無い」で却下されていた。**配備可 2 件と、
-    # smegma の「誤検出を 163,583 件減らす」判定がそこに埋もれていた。**
-    #
-    # 理由文に `hold:` / `cleanup-capable:` 前置を入れて機械判別可能にしたが、
-    # **owner が見る画面に出していなければ「一覧できる」ことにならない** —
-    # 記録に残すことと人が見られることは別。ここがその画面。
-    reg_rows = []
-    if (await db.execute(text(
-            "SELECT to_regclass('public.tagger_registration_request') IS NOT NULL"))).scalar():
-        reg_rows = (await db.execute(text(
-            "SELECT DISTINCT ON (tag) id, tag, status, requested_at, validated_at, "
-            "       metrics->>'disposition' AS disposition, "
-            "       coalesce(rejected_reason,'') AS reason, "
-            "       gt->>'positive' AS gt_pos, gt->>'negative' AS gt_neg, "
-            "       (metrics->'classification'->>'net_fp_removed_deploy')::float AS net, "
-            "       (metrics->'classification'->>'lift')::float AS lift, "
-            "       metrics->'classification'->>'at' AS op_at, "
-            "       metrics->'arms' AS arms, "
-            "       metrics->'support' AS support, metrics->>'reason' AS measurement_reason, "
-            "       metrics->'serving_qualification' AS serving_qualification "
-            "FROM tagger_registration_request "
-            "ORDER BY tag, id DESC"
-        ))).mappings().all()
+    if part != "frame":
+        _mark("registration")
+        # ── 登録判定 (4 クラス) ────────────────────────────────────────────
+        # 判定器は 不要 / 配備可 / 掃除可 / 保留 の 4 つを出すが、2026-08-05 まで
+        # auto_review が not-needed と hold しか扱わず、残り 2 つは旧 floor gate へ
+        # 素通しして「検証内訳が無い」で却下されていた。**配備可 2 件と、
+        # smegma の「誤検出を 163,583 件減らす」判定がそこに埋もれていた。**
+        #
+        # 理由文に `hold:` / `cleanup-capable:` 前置を入れて機械判別可能にしたが、
+        # **owner が見る画面に出していなければ「一覧できる」ことにならない** —
+        # 記録に残すことと人が見られることは別。ここがその画面。
+        reg_rows = []
+        if (await db.execute(text(
+                "SELECT to_regclass('public.tagger_registration_request') IS NOT NULL"))).scalar():
+            reg_rows = (await db.execute(text(
+                # the latest registration per tag is chosen on narrow columns first, so only those rows' metrics are read
+                "WITH latest AS (SELECT DISTINCT ON (tag) id FROM tagger_registration_request ORDER BY tag, id DESC) "
+                "SELECT DISTINCT ON (tag) id, tag, status, requested_at, validated_at, "
+                "       metrics->>'disposition' AS disposition, "
+                "       coalesce(rejected_reason,'') AS reason, "
+                "       gt->>'positive' AS gt_pos, gt->>'negative' AS gt_neg, "
+                "       (metrics->'classification'->>'net_fp_removed_deploy')::float AS net, "
+                "       (metrics->'classification'->>'lift')::float AS lift, "
+                "       metrics->'classification'->>'at' AS op_at, "
+                "       metrics->'arms' AS arms, "
+                "       metrics->'support' AS support, metrics->>'reason' AS measurement_reason, "
+                "       metrics->'serving_qualification' AS serving_qualification "
+                "FROM tagger_registration_request WHERE id IN (SELECT id FROM latest) "
+                "ORDER BY tag, id DESC"
+            ))).mappings().all()
 
-    def _reg_bucket(r) -> str:
-        """status と理由の前置から 4 クラスへ写す。**disposition が空の旧行**も
-        取りこぼさない — 旧形式は理由文しか手掛かりが無い。"""
-        if r.get("serving_qualification") is not None:
-            if r["status"] == "pending":
-                return "判定待ち"
-            if (r["reason"] or "").startswith("awaiting_production_precision"):
-                return "配備条件の確認待ち"
-            return "不採用"
-        d = (r["disposition"] or "").strip()
-        reason = r["reason"] or ""
-        if r["status"] == "validated":
-            return "配備可"
-        if d == "cleanup-capable" or reason.startswith("cleanup-capable:"):
-            return "掃除可"
-        if d == "hold" or reason.startswith("hold:"):
-            return "測定不能"
-        if d == "not-needed":
-            return "不要"
-        if "no val breakdown provided" in reason:
-            # 旧 gate が新形式を読めずに落とした行。**性能不足ではない**ので
-            # 「基準未達」に混ぜない — 混ぜると GT 待ちや owner 判断待ちが埋もれる。
-            return "旧gate誤却下"
-        return "基準未達"
+        def _reg_bucket(r) -> str:
+            """status と理由の前置から 4 クラスへ写す。**disposition が空の旧行**も
+            取りこぼさない — 旧形式は理由文しか手掛かりが無い。"""
+            if r.get("serving_qualification") is not None:
+                if r["status"] == "pending":
+                    return "判定待ち"
+                if (r["reason"] or "").startswith("awaiting_production_precision"):
+                    return "配備条件の確認待ち"
+                return "不採用"
+            d = (r["disposition"] or "").strip()
+            reason = r["reason"] or ""
+            if r["status"] == "validated":
+                return "配備可"
+            if d == "cleanup-capable" or reason.startswith("cleanup-capable:"):
+                return "掃除可"
+            if d == "hold" or reason.startswith("hold:"):
+                return "測定不能"
+            if d == "not-needed":
+                return "不要"
+            if "no val breakdown provided" in reason:
+                # 旧 gate が新形式を読めずに落とした行。**性能不足ではない**ので
+                # 「基準未達」に混ぜない — 混ぜると GT 待ちや owner 判断待ちが埋もれる。
+                return "旧gate誤却下"
+            return "基準未達"
 
 
-    # tag -> 登録判定。**別パネルにしない** (user 2026-08-05「タグ状況カードに
-    # 統合しろ」/ 既存の「head candidate とのカード統合だ」「特殊化するな」と同じ方針)。
-    # 統合テーブルの 1 列として出す — タグの状態は 1 箇所で見える方がよい。
-    from api.services.learning_execution import recent as read_learning_progress
-    learning_rows = await read_learning_progress(db)
-    learning_progress = learning_rows[0] if learning_rows else None
-    learning_by_tag = {row["tag"]: row for row in learning_rows}
-    from api.services.execution_receipts import published_candidate_coverage
-    candidate_coverage = await published_candidate_coverage(db) if include_nodes else {}
-    reg_by_tag: dict[str, dict] = {}
-    for r in reg_rows:
-        t = r["tag"]
-        if t in reg_by_tag:          # 最新 (id DESC 順) を代表にする
-            continue
-        # 現タガー vs 候補の乖離 (user 2026-08-05「現タガーとどれだけ乖離して
-        # いるかはどこで見える？」)。**A_deployed が比較の基準** — これが
-        # 無いと「候補が良い」しか分からず、現タガーがどれだけ外しているかが
-        # 見えない。0.5 は偶然、それ以下は逆相関 (付けるほど間違う)。
-        _arms = r["arms"] or {}
-        _a_node = _arms.get("A_deployed") or {}
-        _cur = _a_node.get("auc")
-        # **「基準が無い」には 2 種ある**。区別しないと「測れていない」と
-        # 「そもそも比較対象が無い」が同じに見える:
-        #   skipped = "no deployed row ..." → そのタグにまだ patch が無い新規候補。
-        #             比較対象が存在しないのが正常 (実測 2026-08-05: 11 件中 10 件)。
-        #   キー自体が無い → 測定が古く基準側を記録していない (2026-08-05 以前)。
-        _cur_skip = _a_node.get("skipped")
-        _best_k, _best_v = None, None
-        for _k, _v in _arms.items():
-            if _k in ("A_deployed", "E_stock_pixai") or not isinstance(_v, dict):
+        # tag -> 登録判定。**別パネルにしない** (user 2026-08-05「タグ状況カードに
+        # 統合しろ」/ 既存の「head candidate とのカード統合だ」「特殊化するな」と同じ方針)。
+        # 統合テーブルの 1 列として出す — タグの状態は 1 箇所で見える方がよい。
+        from api.services.learning_execution import recent as read_learning_progress
+        learning_rows = await read_learning_progress(db)
+        learning_progress = learning_rows[0] if learning_rows else None
+        learning_by_tag = {row["tag"]: row for row in learning_rows}
+        from api.services.execution_receipts import published_candidate_coverage
+        candidate_coverage = await published_candidate_coverage(db) if include_nodes else {}
+        reg_by_tag: dict[str, dict] = {}
+        for r in reg_rows:
+            t = r["tag"]
+            if t in reg_by_tag:          # 最新 (id DESC 順) を代表にする
                 continue
-            _a = _v.get("auc")
-            if _a is not None and (_best_v is None or _a > _best_v):
-                _best_k, _best_v = _k, _a
-        reg_by_tag[t] = {"bucket": _reg_bucket(r), "status": r["status"],
-                         "net": r["net"], "lift": r["lift"], "at": r["validated_at"] or r["op_at"], "requested_at": r["requested_at"], "request_id": r["id"],
-                         "reason": r["reason"], "gt_pos": r["gt_pos"], "gt_neg": r["gt_neg"],
-                         "cur_auc": _cur, "best_auc": _best_v, "best_arm": _best_k,
-                         # **描画側が参照するので必ず載せる** — 抽出しただけで
-                         # 辞書に入れ忘れ、乖離バッジが 1 件も出なかった (2026-08-05)。
-                         "cur_skip": _cur_skip, "serving_qualification": r.get("serving_qualification"),
-                         "support": r.get("support"), "measurement_reason": r.get("measurement_reason")}
+            # 現タガー vs 候補の乖離 (user 2026-08-05「現タガーとどれだけ乖離して
+            # いるかはどこで見える？」)。**A_deployed が比較の基準** — これが
+            # 無いと「候補が良い」しか分からず、現タガーがどれだけ外しているかが
+            # 見えない。0.5 は偶然、それ以下は逆相関 (付けるほど間違う)。
+            _arms = r["arms"] or {}
+            _a_node = _arms.get("A_deployed") or {}
+            _cur = _a_node.get("auc")
+            # **「基準が無い」には 2 種ある**。区別しないと「測れていない」と
+            # 「そもそも比較対象が無い」が同じに見える:
+            #   skipped = "no deployed row ..." → そのタグにまだ patch が無い新規候補。
+            #             比較対象が存在しないのが正常 (実測 2026-08-05: 11 件中 10 件)。
+            #   キー自体が無い → 測定が古く基準側を記録していない (2026-08-05 以前)。
+            _cur_skip = _a_node.get("skipped")
+            _best_k, _best_v = None, None
+            for _k, _v in _arms.items():
+                if _k in ("A_deployed", "E_stock_pixai") or not isinstance(_v, dict):
+                    continue
+                _a = _v.get("auc")
+                if _a is not None and (_best_v is None or _a > _best_v):
+                    _best_k, _best_v = _k, _a
+            reg_by_tag[t] = {"bucket": _reg_bucket(r), "status": r["status"],
+                             "net": r["net"], "lift": r["lift"], "at": r["validated_at"] or r["op_at"], "requested_at": r["requested_at"], "request_id": r["id"],
+                             "reason": r["reason"], "gt_pos": r["gt_pos"], "gt_neg": r["gt_neg"],
+                             "cur_auc": _cur, "best_auc": _best_v, "best_arm": _best_k,
+                             # **描画側が参照するので必ず載せる** — 抽出しただけで
+                             # 辞書に入れ忘れ、乖離バッジが 1 件も出なかった (2026-08-05)。
+                             "cur_skip": _cur_skip, "serving_qualification": r.get("serving_qualification"),
+                             "support": r.get("support"), "measurement_reason": r.get("measurement_reason")}
 
-    # ── 再学習の進捗 (user 2026-08-05「再学習の進捗も見たい」) ──────────
-    # candidate⇄training の往復と、いま training に入ってからの経過。
-    # **別 panel にしない** — タグ状況カードの 1 列として出す (「特殊化するな」)。
-    #
-    # 往復回数が意味を持つのは、この系が「GT が育つ → 再測定 → 良くなる」を
-    # 回す設計だから。回数だけ増えて結果が変わらないタグは、GT が育っていないか
-    # 測っても floor に届いていないかのどちらかで、**どちらかは登録判定の列**で
-    # 分かる (測定不能 = GT 待ち / 基準未達 = 性能)。
-    retrain: dict[str, dict] = {}
-    if (await db.execute(text(
-            "SELECT to_regclass('public.tagger_lifecycle_event') IS NOT NULL"))).scalar():
-        for r in (await db.execute(text(
-            "SELECT tag, "
-            "       count(*) FILTER (WHERE to_stage = 'training') AS rounds, "
-            "       max(occurred_at) FILTER (WHERE to_stage = 'training') AS last_train, "
-            "       max(occurred_at) AS last_any "
-            "FROM tagger_lifecycle_event GROUP BY tag"
-        ))).mappings().all():
-            retrain[r["tag"]] = {"rounds": r["rounds"] or 0,
-                                 "last_train": r["last_train"], "last_any": r["last_any"]}
+        _mark("retraining_rows")
+        # ── 再学習の進捗 (user 2026-08-05「再学習の進捗も見たい」) ──────────
+        # candidate⇄training の往復と、いま training に入ってからの経過。
+        # **別 panel にしない** — タグ状況カードの 1 列として出す (「特殊化するな」)。
+        #
+        # 往復回数が意味を持つのは、この系が「GT が育つ → 再測定 → 良くなる」を
+        # 回す設計だから。回数だけ増えて結果が変わらないタグは、GT が育っていないか
+        # 測っても floor に届いていないかのどちらかで、**どちらかは登録判定の列**で
+        # 分かる (測定不能 = GT 待ち / 基準未達 = 性能)。
+        retrain: dict[str, dict] = {}
+        if (await db.execute(text(
+                "SELECT to_regclass('public.tagger_lifecycle_event') IS NOT NULL"))).scalar():
+            for r in (await db.execute(text(
+                "SELECT tag, "
+                "       count(*) FILTER (WHERE to_stage = 'training') AS rounds, "
+                "       max(occurred_at) FILTER (WHERE to_stage = 'training') AS last_train, "
+                "       max(occurred_at) AS last_any "
+                "FROM tagger_lifecycle_event GROUP BY tag"
+            ))).mappings().all():
+                retrain[r["tag"]] = {"rounds": r["rounds"] or 0,
+                                     "last_train": r["last_train"], "last_any": r["last_any"]}
 
-    from datetime import datetime as _dt, timezone as _tz
-    _now_utc = _dt.now(_tz.utc)
-    _uni: dict[str, dict] = {}
+        from datetime import datetime as _dt, timezone as _tz
+        _now_utc = _dt.now(_tz.utc)
+        _uni: dict[str, dict] = {}
 
-    _reap_domain_seen = reap_authorized | set(reap_measured) | veto_gates
+        _reap_domain_seen = reap_authorized | set(reap_measured) | veto_gates
 
-    def _ut(tag: str) -> dict:
-        if tag not in _uni:
-            _uni[tag] = {"tag": tag, "type": None, "live": False, "veto": tag in veto_gates,
-                         "status": "", "stage": None, "perf": None,
-                         "auto_add": 0, "auto_rm": 0, "man_add": 0, "man_rm": 0,
-                         "cand": None, "quar": tag in quar, "rounds": None,
-                         "reap_auth": tag in reap_authorized, "reap_dom": tag in _reap_domain_seen,
-                         "reap_recall": reap_measured.get(tag),
-                         "promotable": tag in reap_promotable, "auc": reap_auc.get(tag),
-                         "disp": disposition.get(tag),
-                         "reg": reg_by_tag.get(tag),
-                         "retrain": retrain.get(tag),
-                         # content-head 配備 (policy 台帳) と curated domain 宣言。
-                         # has_decl と decl_gates を分けるのは「宣言が無い」と
-                         # 「宣言はあるが gate_tags で表現できない」が別物だから。
-                         "policy": policy_by_tag.get(tag),
-                         "has_decl": tag in declared_by_tag,
-                         "decl_gates": declared_by_tag.get(tag)}
-        return _uni[tag]
-    for r in rows:
-        u = _ut(r["tag"]); u["type"] = r.get("type"); u["live"] = r["live"]
-        u["status"] = r["status"] or ""; u["stage"] = r.get("lifecycle_stage")
-        u["perf"] = r.get("perf"); u["cand"] = r.get("candidate")
-    for row in learning_rows:
-        _ut(row["tag"])
-    for _t in reg_by_tag:
-        _ut(_t)  # Rejected first candidates have no deployed patch row.
-    for _t, _m in evidence_by_tag.items():
-        _ut(_t)["perf"] = _m
-    # Keep snapshot-only tags visible even when their decisions are historical.
-    # The per-row badge below reports pause/staleness instead of an action claim.
-    for _t in progress["tags"]:
-        _ut(_t)
-    for _t, _rs in iterative_tags.items():
-        _ut(_t)["rounds"] = _rs
-    # churn は最後に merge。既存タグ(head/gt/iterative)は必ず enrich し churn 全列を
-    # 反映する(user 2026-07-22: anilingus の自動増/手動減が0表示だった — 原クエリの
-    # LIMIT 80 総churn降順で汎用タグに押し出されていた)。churn だけに現れるタグは
-    # 「人間が大量に手動削除=veto 候補」だけ追加し、1girl 等の汎用高 auto_add タグで
-    # テーブルを膨張させない。閾値は min_gt_positive を流用(新マジックナンバーを作らない)。
-    for _t, (_aa, _ar, _ma, _mr) in _churn.items():
-        if _t not in _uni and _mr < int(_min_pos):
-            continue
-        u = _ut(_t); u["auto_add"] = _aa; u["auto_rm"] = _ar; u["man_add"] = _ma; u["man_rm"] = _mr
+        def _ut(tag: str) -> dict:
+            if tag not in _uni:
+                _uni[tag] = {"tag": tag, "type": None, "live": False, "veto": tag in veto_gates,
+                             "status": "", "stage": None, "perf": None,
+                             "auto_add": 0, "auto_rm": 0, "man_add": 0, "man_rm": 0,
+                             "cand": None, "quar": tag in quar, "rounds": None,
+                             "reap_auth": tag in reap_authorized, "reap_dom": tag in _reap_domain_seen,
+                             "reap_recall": reap_measured.get(tag),
+                             "promotable": tag in reap_promotable, "auc": reap_auc.get(tag),
+                             "disp": disposition.get(tag),
+                             "reg": reg_by_tag.get(tag),
+                             "retrain": retrain.get(tag),
+                             # content-head 配備 (policy 台帳) と curated domain 宣言。
+                             # has_decl と decl_gates を分けるのは「宣言が無い」と
+                             # 「宣言はあるが gate_tags で表現できない」が別物だから。
+                             "policy": policy_by_tag.get(tag),
+                             "has_decl": tag in declared_by_tag,
+                             "decl_gates": declared_by_tag.get(tag)}
+            return _uni[tag]
+        for r in rows:
+            u = _ut(r["tag"]); u["type"] = r.get("type"); u["live"] = r["live"]
+            u["status"] = r["status"] or ""; u["stage"] = r.get("lifecycle_stage")
+            u["perf"] = r.get("perf"); u["cand"] = r.get("candidate")
+        for row in learning_rows:
+            _ut(row["tag"])
+        for _t in reg_by_tag:
+            _ut(_t)  # Rejected first candidates have no deployed patch row.
+        for _t, _m in evidence_by_tag.items():
+            _ut(_t)["perf"] = _m
+        # Keep snapshot-only tags visible even when their decisions are historical.
+        # The per-row badge below reports pause/staleness instead of an action claim.
+        for _t in progress["tags"]:
+            _ut(_t)
+        for _t, _rs in iterative_tags.items():
+            _ut(_t)["rounds"] = _rs
+        # churn は最後に merge。既存タグ(head/gt/iterative)は必ず enrich し churn 全列を
+        # 反映する(user 2026-07-22: anilingus の自動増/手動減が0表示だった — 原クエリの
+        # LIMIT 80 総churn降順で汎用タグに押し出されていた)。churn だけに現れるタグは
+        # 「人間が大量に手動削除=veto 候補」だけ追加し、1girl 等の汎用高 auto_add タグで
+        # テーブルを膨張させない。閾値は min_gt_positive を流用(新マジックナンバーを作らない)。
+        for _t, (_aa, _ar, _ma, _mr) in _churn.items():
+            if _t not in _uni and _mr < int(_min_pos):
+                continue
+            u = _ut(_t); u["auto_add"] = _aa; u["auto_rm"] = _ar; u["man_add"] = _ma; u["man_rm"] = _mr
 
-    uni = sorted(_uni.values(),
-                 key=lambda x: (-evidence_counts(x["perf"])[1], -evidence_counts(x["perf"])[0],
-                                -(x["auto_add"] + x["auto_rm"] + x["man_add"] + x["man_rm"]), x["tag"]))
+        uni = sorted(_uni.values(),
+                     key=lambda x: (-evidence_counts(x["perf"])[1], -evidence_counts(x["perf"])[0],
+                                    -(x["auto_add"] + x["auto_rm"] + x["man_add"] + x["man_rm"]), x["tag"]))
 
-    from api.tagger_core import dashboard_visual as visual
+        from api.tagger_core import dashboard_visual as visual
 
-    def _uni_row(u: dict) -> str:
-        corrections, violations, pos, neg = evidence_counts(u["perf"])
-        tag = u["tag"]
-        # 状態は多値(live+veto+training が同時に立つ)。各要素を独立バッジに分割し、
-        # data-st トークンでフィルタのキーにする(user 2026-07-22:「状態カラムは
-        # 要素を分割してくれ。フィルタリングのカギだ」)。表示とフィルタ token を対に。
-        _pol = u.get("policy")
-        _STATES = [
-            (u["live"], "live", "🟢", "稼働 release に焼込済"),
-            # policy 台帳の配備も live と同格の「稼働」— 2026-09-03 incident では
-            # dark_labia_minora がこの経路で全 post に発火していたのに、release
-            # 台帳しか見ないこの画面では稼働に見えなかった。
-            (_pol is not None, "policy", "🧩",
-             (f"content-head policy 設定 (v{_pol['ver']} thr {_pol['thr']:g} "
-              f"{_pol['mode']}, gate={','.join(_pol['gates']) or '無'}) — worker の適用確認はノード欄"
-              if _pol else "")),
-            (u["veto"], "veto", "🛡", "gated-veto 稼働(推論で誤検出を打消)"),
-            (u["reap_auth"], "reap", "🎯", "reap 権限あり: GT-positive recall が閾値以上と実測 → サーバが実際にこのタグの stale FP を削除する"),
-            (u["promotable"], "promote", "⭐", "昇格候補: 現行タガーの recall は閾値未満だが、frozen 特徴の fresh linear probe が閾値に届く(head-fixable) → logit-patch を再学習すれば reap 権限に昇格できる"),
-            (u["stage"] == "training", "training", "🔄", "reconciler が再学習を dispatch 済・登録待ち"),
-            (u["cand"] is not None and not u["live"] and _pol is None,
-             "candidate", "◔", "head 候補(未稼働)"),
-            (u["quar"], "quar", "⚠", "quarantine(出力停止中)"),
-        ]
-        st_tokens = [tok for on, tok, _ic, _t in _STATES if on]
-        # gate/宣言の異常はフィルタキーにもする (行属性 data-st が filter の入力)。
-        if _pol is not None:
-            _gts0 = _pol.get("gates") or []
-            _dg0 = u.get("decl_gates")
-            if not u.get("has_decl") and not _gts0:
-                st_tokens.append("ungated")
-            elif u.get("has_decl") and _dg0 is not None and sorted(_gts0) != _dg0:
-                st_tokens.append("driftgate")
-        state = "".join(
-            f"<span class=sb data-st={tok} title='{e(tt)}'>{ic}</span>"
-            for on, tok, ic, tt in _STATES if on) or "<span class=mut>⚪</span>"
-        st_attr = " ".join(st_tokens)
-        # No version-bound independent predictions are stored by this dashboard.
-        # A past registration score or a corrected tag is not current accuracy.
-        p_cell = "<span class=mut title='現行版の独立した予測と固定正解の比較結果は未登録。訂正履歴から精度は計算しない'>未測定</span>"
-        # 増減は auto_tag(タガー)と manual(人間補正)を別カラムに分割
-        # (user 2026-07-22:「autotag とマニュアルのカラムは分割しろ」)。
-        aa, ar, ma, mr = u["auto_add"], u["auto_rm"], u["man_add"], u["man_rm"]
+        def _uni_row(u: dict, as_cells: bool = False):
+            corrections, violations, pos, neg = evidence_counts(u["perf"])
+            tag = u["tag"]
+            # 状態は多値(live+veto+training が同時に立つ)。各要素を独立バッジに分割し、
+            # data-st トークンでフィルタのキーにする(user 2026-07-22:「状態カラムは
+            # 要素を分割してくれ。フィルタリングのカギだ」)。表示とフィルタ token を対に。
+            _pol = u.get("policy")
+            _STATES = [
+                (u["live"], "live", "🟢", "稼働 release に焼込済"),
+                # policy 台帳の配備も live と同格の「稼働」— 2026-09-03 incident では
+                # dark_labia_minora がこの経路で全 post に発火していたのに、release
+                # 台帳しか見ないこの画面では稼働に見えなかった。
+                (_pol is not None, "policy", "🧩",
+                 (f"content-head policy 設定 (v{_pol['ver']} thr {_pol['thr']:g} "
+                  f"{_pol['mode']}, gate={','.join(_pol['gates']) or '無'}) — worker の適用確認はノード欄"
+                  if _pol else "")),
+                (u["veto"], "veto", "🛡", "gated-veto 稼働(推論で誤検出を打消)"),
+                (u["reap_auth"], "reap", "🎯", "reap 権限あり: GT-positive recall が閾値以上と実測 → サーバが実際にこのタグの stale FP を削除する"),
+                (u["promotable"], "promote", "⭐", "昇格候補: 現行タガーの recall は閾値未満だが、frozen 特徴の fresh linear probe が閾値に届く(head-fixable) → logit-patch を再学習すれば reap 権限に昇格できる"),
+                (u["stage"] == "training", "training", "🔄", "reconciler が再学習を dispatch 済・登録待ち"),
+                (u["cand"] is not None and not u["live"] and _pol is None,
+                 "candidate", "◔", "head 候補(未稼働)"),
+                (u["quar"], "quar", "⚠", "quarantine(出力停止中)"),
+            ]
+            st_tokens = [tok for on, tok, _ic, _t in _STATES if on]
+            # gate/宣言の異常はフィルタキーにもする (行属性 data-st が filter の入力)。
+            if _pol is not None:
+                _gts0 = _pol.get("gates") or []
+                _dg0 = u.get("decl_gates")
+                if not u.get("has_decl") and not _gts0:
+                    st_tokens.append("ungated")
+                elif u.get("has_decl") and _dg0 is not None and sorted(_gts0) != _dg0:
+                    st_tokens.append("driftgate")
+            state = "".join(
+                f"<span class=sb data-st={tok} title='{e(tt)}'>{ic}</span>"
+                for on, tok, ic, tt in _STATES if on) or "<span class=mut>⚪</span>"
+            st_attr = " ".join(st_tokens)
+            # No version-bound independent predictions are stored by this dashboard.
+            # A past registration score or a corrected tag is not current accuracy.
+            p_cell = "<span class=mut title='現行版の独立した予測と固定正解の比較結果は未登録。訂正履歴から精度は計算しない'>未測定</span>"
+            # 増減は auto_tag(タガー)と manual(人間補正)を別カラムに分割
+            # (user 2026-07-22:「autotag とマニュアルのカラムは分割しろ」)。
+            aa, ar, ma, mr = u["auto_add"], u["auto_rm"], u["man_add"], u["man_rm"]
 
-        def _num(v, cls):
-            return f"<span class={cls}>{v}</span>" if v else "<span class=mut>—</span>"
-        need = int(_min_pos) - pos
-        # 自動処理 disposition(reconciler_disposition.json)。reconciler が実際に
-        # どう判定したかを表示する — established 過検出タグは corpus 正例で自動
-        # precision 再学習されるので「＋正例 あとN(=正例が要る/blocked)」は誤り。
-        _d = u.get("disp") or {}
-        _dd = _d.get("disposition")
-        auto_badge = ""
-        # **`reg_badge` を別に持つ。** この下の reconciler 判定は auto_badge に
-        # `=` で代入するので、同じ変数に += で積むと **静かに上書きされて消える**
-        # (2026-08-05 実測: 乖離・登録判定・再学習のバッジが 1 件も出なかった)。
-        # 最後に連結する。
-        reg_badge = ""
-        # ── domain 宣言 vs 配備 gate の突合 (2026-09-03 incident の signature 検出) ──
-        # 「宣言はあるのに配備が読んでいない」「宣言そのものが無いのに無条件配備」
-        # は、起きたら即この列に赤で出る。緑 (一致) は小さく事実だけ出す。
-        if _pol is not None:
-            _gts = _pol.get("gates") or []
-            _dg = u.get("decl_gates")
-            if not u.get("has_decl") and not _gts:
+            def _num(v, cls):
+                return f"<span class={cls}>{v}</span>" if v else "<span class=mut>—</span>"
+            need = int(_min_pos) - pos
+            # 自動処理 disposition(reconciler_disposition.json)。reconciler が実際に
+            # どう判定したかを表示する — established 過検出タグは corpus 正例で自動
+            # precision 再学習されるので「＋正例 あとN(=正例が要る/blocked)」は誤り。
+            _d = u.get("disp") or {}
+            _dd = _d.get("disposition")
+            auto_badge = ""
+            # **`reg_badge` を別に持つ。** この下の reconciler 判定は auto_badge に
+            # `=` で代入するので、同じ変数に += で積むと **静かに上書きされて消える**
+            # (2026-08-05 実測: 乖離・登録判定・再学習のバッジが 1 件も出なかった)。
+            # 最後に連結する。
+            reg_badge = ""
+            # ── domain 宣言 vs 配備 gate の突合 (2026-09-03 incident の signature 検出) ──
+            # 「宣言はあるのに配備が読んでいない」「宣言そのものが無いのに無条件配備」
+            # は、起きたら即この列に赤で出る。緑 (一致) は小さく事実だけ出す。
+            if _pol is not None:
+                _gts = _pol.get("gates") or []
+                _dg = u.get("decl_gates")
+                if not u.get("has_decl") and not _gts:
+                    reg_badge += (
+                        "<span class='sb perf-fp' data-st=ungated title='配備中 (policy) なのに gate 無し + domain 未宣言。"
+                        "dark_labia_minora が校正域外の全 post に発火した 2026-09-03 incident と同じ形。"
+                        "tagger_tag_rule に condition (always か in_*_domain) を evidence 付きで宣言すること "
+                        "— 次の昇格は宣言が無いと BLOCK される (v1.175.0)'>⛔ 無gate・未宣言</span> ")
+                elif not u.get("has_decl"):
+                    reg_badge += (
+                        f"<span class=perf-warn title='配備 gate={','.join(_gts)} だが curated 宣言 (tagger_tag_rule) が無い。"
+                        f"次の昇格は宣言が無いと BLOCK される (v1.175.0) — 現 gate を condition として宣言すること'>"
+                        f"🚪{e(','.join(_gts))} (未宣言)</span> ")
+                elif _dg is None:
+                    reg_badge += (
+                        "<span class=perf-warn title='宣言条件が any/none を含み gate_tags で表現できない — "
+                        "配備との突合不能。all_tags 条件へ書き直すか、この head の配備意図を確認'>⚠ 宣言比較不能</span> ")
+                elif sorted(_gts) != _dg:
+                    reg_badge += (
+                        f"<span class='sb perf-fp' data-st=driftgate title='宣言 (tagger_tag_rule: {e(','.join(_dg) or 'always')}) と"
+                        f"配備 (policy gate_tags: {e(','.join(_gts) or '無')}) が食い違っている — 別帳簿 drift。"
+                        f"昇格し直すか policy を宣言に合わせること'>⚠ 宣言≠配備</span> ")
+                elif _gts:
+                    reg_badge += (
+                        f"<span class=mut title='domain gate 一致: 宣言どおり {e(','.join(_gts))} が"
+                        f"付いている画像でのみ発火'>🚪{e(','.join(_gts))}</span> ")
+            # 配備可 (validated) なのに domain 未宣言 = 昇格がBLOCKされ続ける状態。
+            # validated 表示だけ出すと「もうすぐ配備される」に見えて永久に待つ。
+            _rg_pre = u.get("reg") or {}
+            if _rg_pre.get("bucket") == "配備可" and not u.get("has_decl"):
                 reg_badge += (
-                    "<span class='sb perf-fp' data-st=ungated title='配備中 (policy) なのに gate 無し + domain 未宣言。"
-                    "dark_labia_minora が校正域外の全 post に発火した 2026-09-03 incident と同じ形。"
-                    "tagger_tag_rule に condition (always か in_*_domain) を evidence 付きで宣言すること "
-                    "— 次の昇格は宣言が無いと BLOCK される (v1.175.0)'>⛔ 無gate・未宣言</span> ")
-            elif not u.get("has_decl"):
-                reg_badge += (
-                    f"<span class=perf-warn title='配備 gate={','.join(_gts)} だが curated 宣言 (tagger_tag_rule) が無い。"
-                    f"次の昇格は宣言が無いと BLOCK される (v1.175.0) — 現 gate を condition として宣言すること'>"
-                    f"🚪{e(','.join(_gts))} (未宣言)</span> ")
-            elif _dg is None:
-                reg_badge += (
-                    "<span class=perf-warn title='宣言条件が any/none を含み gate_tags で表現できない — "
-                    "配備との突合不能。all_tags 条件へ書き直すか、この head の配備意図を確認'>⚠ 宣言比較不能</span> ")
-            elif sorted(_gts) != _dg:
-                reg_badge += (
-                    f"<span class='sb perf-fp' data-st=driftgate title='宣言 (tagger_tag_rule: {e(','.join(_dg) or 'always')}) と"
-                    f"配備 (policy gate_tags: {e(','.join(_gts) or '無')}) が食い違っている — 別帳簿 drift。"
-                    f"昇格し直すか policy を宣言に合わせること'>⚠ 宣言≠配備</span> ")
-            elif _gts:
-                reg_badge += (
-                    f"<span class=mut title='domain gate 一致: 宣言どおり {e(','.join(_gts))} が"
-                    f"付いている画像でのみ発火'>🚪{e(','.join(_gts))}</span> ")
-        # 配備可 (validated) なのに domain 未宣言 = 昇格がBLOCKされ続ける状態。
-        # validated 表示だけ出すと「もうすぐ配備される」に見えて永久に待つ。
-        _rg_pre = u.get("reg") or {}
-        if _rg_pre.get("bucket") == "配備可" and not u.get("has_decl"):
-            reg_badge += (
-                "<span class=perf-warn title='測定は配備可 (validated) だが domain 未宣言のため"
-                "昇格が毎サイクル BLOCK される (v1.175.0 fail-closed)。tagger_tag_rule に宣言を足せば"
-                "次サイクルで自動昇格する'>🚧 宣言待ち(昇格BLOCK中)</span> ")
-        # ── 登録判定 (4 クラス) ── **別 panel にしない** (user 2026-08-05
-        # 「タグ状況カードに統合しろ」/ 既存の「特殊化するな」)。タグの状態は
-        # 1 箇所で見えるほうがよいので、ここのバッジ列に合流させる。
-        if coverage := candidate_coverage.get(u["tag"]):
-            workers = coverage["workers"]
-            checked = sum(worker["confirmed"] for worker in workers)
-            label = "公開済み・推論確認済み" if coverage["complete"] else "公開済み・推論確認待ち"
-            reg_badge += "<span class=mut>" + e(f"{label} {checked}/{len(workers)}") + "</span> "
-        tag_learning = learning_by_tag.get(u["tag"])
-        if tag_learning:
-            reg_badge += "<span class=mut>" + e(tag_learning["label"]) + "</span> "
-        _rg = u.get("reg") or {}
-        if _rg:
-            _b = _rg.get("bucket")
-            # **`_num` という名前は使わない** — 同じスコープに _num(v, cls) 関数が
-            # あり、文字列で潰すと後続の {_num(aa,'perf-ok')} が
-            # "'str' object is not callable" で 500 になる (2026-08-05 実測)。
-            _rg_num = ""
-            if _rg.get("net") is not None:
-                _rg_num = f" 差引{_rg['net']:,.0f}件"
-                if _rg.get("lift") is not None:
-                    _rg_num += f"/{_rg['lift']:.1f}x"
-            elif _rg.get("gt_pos") is not None:
-                _rg_num = f" GT正{_rg['gt_pos']}/負{_rg['gt_neg']}"
-            _RG = {
-                "配備可": ("auto-go", "✅", "絶対 floor (率 OR 規模) を満たし validated"),
-                "掃除可": ("auto-go", "🧹", "差し引き改善するが率の floor 未達 — 2026-08-05 以降は配備可へ倒す"),
-                "測定不能": ("mut", "⏳", "GT が足りず CV が組めない。**性能不足ではない** — 正例を足せば解ける"),
-                "旧gate誤却下": ("mut", "⚠", "新形式を旧 gate が読めず落とした行 (2026-08-05 修正済・再測定で解消)"),
-                "不要": ("mut", "🚫", "測った上で配備しない判断 (差し引き純減 or 改善が無いに等しい)"),
-                "基準未達": ("mut", "📉", "測れていて性能が floor に届かない"),
-            }
-            _cls, _ico, _tip = _RG.get(_b, ("mut", "·", ""))
-            reg_badge += (f"<span class={_cls} title='{e(_tip)}｜{e((_rg.get('reason') or '')[:200])}'>"
-                           f"{_ico} {e(_b)}{e(_rg_num)}</span> ")
-        if _rg.get("serving_qualification") is not None:
-            from api.tagger_core.learning_evidence import serving_summary
-            reg_badge += "<span class=mut>" + e(serving_summary(_rg["serving_qualification"])) + "</span> "
-        # 再学習の往復。**回数だけ出しても意味が薄い**ので、最後に training へ
-        # 入った時刻を添える — 「回っているのに進まない」と「そもそも回って
-        # いない」を区別できるようにする。
-        # 現タガーとの乖離。**基準 (現タガー) を必ず併記する** — 候補の AUC
-        # だけ出すと「良い候補がある」で終わり、いま何が起きているかが見えない。
-        if _rg.get("cur_auc") is not None or _rg.get("best_auc") is not None:
-            _ca, _ba = _rg.get("cur_auc"), _rg.get("best_auc")
-            if _ca is not None and _ba is not None:
-                _gap = _ba - _ca
-                _cls2 = "perf-fp" if _ca < 0.5 else ("perf-warn" if _gap >= 0.15 else "mut")
-                _note = ("**現タガーは偶然以下 (逆相関: 付けるほど外す)**" if _ca < 0.5
-                         else "現タガーと候補の判別力の差")
-                reg_badge += (
-                    f"<span class={_cls2} title='現タガー(A_deployed) AUC {_ca:.3f} / "
-                    f"最良候補 {e(_rg.get("best_arm") or "")} AUC {_ba:.3f}。"
-                    f"0.5 が偶然、下回れば逆相関。{_note}'>"
-                    f"👥 乖離 {_ca:.2f}→{_ba:.2f} (+{_gap:.2f})</span> ")
-            elif _ba is not None:
-                _cs = _rg.get("cur_skip")
-                if _cs and "no deployed row" in str(_cs):
-                    _t2 = ("このタグにはまだ patch が無いので比較対象が存在しない"
-                           "(新規候補として正常)。配備後は現行 patch との乖離が出る")
-                    _l2 = f"👥 新規 (比較対象なし) · 候補 AUC {_ba:.2f}"
-                else:
-                    _t2 = ("測定に現タガーの腕が記録されていない。2026-08-05 以前の測定は "
-                           "_arms_of が auc_in_gate_keep_vs_remove を拾えず基準側が落ちていた "
-                           "— 再測定で入る")
-                    _l2 = f"👥 基準未記録 · 候補 AUC {_ba:.2f}"
-                reg_badge += f"<span class=mut title='{e(_t2)}'>{_l2}</span> "
-        _rt = u.get("retrain") or {}
-        if _rt.get("rounds"):
-            _lt = _rt.get("last_train")
-            _ago = ""
-            if _lt is not None:
-                _mins = (_now_utc - _lt).total_seconds() / 60 if _now_utc else None
-                if _mins is not None:
-                    _ago = (f"{_mins/60:.0f}h前" if _mins >= 120
-                            else f"{_mins:.0f}分前" if _mins >= 1 else "たった今")
-            reg_badge += (f"<span class=mut title='candidate⇄training の往復回数。"
-                           f"GT が育つたび reconciler が再 dispatch する。最後に training へ入ったのは "
-                           f"{e(_lt)}'>🔁 再学習{_rt['rounds']}回{(' · ' + _ago) if _ago else ''}</span> ")
-        if _dd == "dispatch":
-            _trig = _d.get("trigger", "") or ""
-            _kind = ("recall+precision" if _trig.startswith("recall+precision")
-                     else "precision" if _trig.startswith("precision")
-                     else "recall" if _trig.startswith("recall") else "再")
-            _cp = _d.get("corpus_pos")
-            _cpt = f"、正例源=corpus {_cp}件" if _cp else ""
-            auto_badge = (f"<span class=auto-go title='reconciler が {e(_trig)} を dispatch 済"
-                          f"(gt_pos={_d.get('gt_pos')}/gt_neg={_d.get('gt_neg')}{_cpt})'>🔧 {_kind}再学習 dispatch済</span>")
-        elif _dd == "in_flight":
-            auto_badge = "<span class=auto-wait title='依頼後の段階を示す。学習プロセスの実行開始は未確認'>学習依頼済・実行未確認</span>"
-        elif _dd == "hold" and _d.get("reason") == "no_growth" and _d.get("established"):
-            _nn, _np = _d.get("need_neg", 0), _d.get("need_pos", 0)
-            _parts = []
-            if _nn:
-                _parts.append(f"FP+{_nn}で精度再学習")
-            if _np:
-                _parts.append(f"正例+{_np}で recall 再学習")
-            auto_badge = (f"<span class=auto-wait title='メインタガー組込済の過検出タグ。"
-                          f"gt_neg={_d.get('gt_neg')}。補正が閾値分たまれば reconciler が自動再学習(手動プール不要)'>"
-                          f"⏳ {' / '.join(_parts or ['補正待ち'])}</span>")
-        elif _dd == "hold" and _d.get("reason") == "quarantined_output_discarded":
-            # This is the reconciler's training restriction, not proof that every
-            # inference path discards repaired-head output identically.
-            auto_badge = ("<span class=auto-wait title='隔離の設定により自動学習の依頼を停止。"
-                          "修復学習と配備の可否は別途確認が必要'>隔離中・自動学習停止</span>")
-        if not progress["current"]:
-            _freshness = {"missing": "未取得", "invalid": "読取失敗", "stale": "更新が古い"}
-            _why = (f"自動処理停止: {progress['halt_reason'] or '理由未記録'}" if progress["paused"]
-                    else f"自動学習の状態: {_freshness.get(progress['observation_state'], '未確認')}")
-            auto_badge = f"<span class=auto-wait>{e(_why)}</span>"
-        elif _dd and not auto_badge:
-            auto_badge = f"<span class=auto-wait>{e(_progress.describe_decision(_d))}</span>"
-        auto_badge = (auto_badge + (" " if auto_badge and reg_badge else "") + reg_badge)
-        from api.tagger_core.dashboard_actions import task, task_html
-        auto_badge = task_html(task(u, tag_learning, progress)) + "<details><summary>過去の候補・自動判定の記録</summary>" + auto_badge + "</details>"
-        drive = (auto_badge + "<details><summary>画像で訂正する（任意）</summary>"
-                 + f"<a href='/?q={_q(tag)}' target=_blank rel=noopener "
-                   "title='通常の画像でタグを追加・削除・確認すると正解データに反映されます'>付与済み画像の誤タグを訂正</a>"
-                 + f" · <a href='/?q={_q('-'+tag)}' target=_blank rel=noopener>未付与画像から不足を探す</a></details>")
-        # 補正R: 検証プールを回した反復補正の推移(バーは古→新の補正率、右へ下がる=改善)。
-        # 別 panel でなく1列に畳む(user 2026-07-22:「反復補正の推移も統合。特殊化するな」)。
-        rounds = u.get("rounds")
-        if rounds:
-            n_r, first_pct, latest_pct = len(rounds), rounds[0]["pct"], rounds[-1]["pct"]
-            _bar_cells = []
-            for i, rr in enumerate(rounds):
-                rp = rr["pct"]
-                rcolor = "#f85149" if rp >= 70 else "#e0a52e" if rp >= 30 else "#3fb950"
-                rtitle = f"#{i + 1} pool#{rr['source_pool_id']} {rr['added_at']}: 補正率{rp}%"
-                _bar_cells.append(
-                    f"<span class=rbar title='{e(rtitle)}' style='height:{max(15, rp)}%;background:{rcolor}'></span>")
-            bars = "".join(_bar_cells)
-            trend = ("perf-ok", "↓") if latest_pct < first_pct else (
-                ("perf-bad", "↑") if latest_pct > first_pct else ("mut", "→"))
-            rounds_cell = (
-                f"<span class=mono>{n_r}R</span>"
-                f"<span class=rbar-row style='height:16px;width:auto;display:inline-flex;vertical-align:middle;margin:0 4px'>{bars}</span>"
-                f"<span class={trend[0]} title='初回{first_pct}%→直近{latest_pct}%'>{trend[1]}{latest_pct}%</span>")
-            r_sort, rp_sort = n_r, latest_pct
-        else:
-            rounds_cell, r_sort, rp_sort = "<span class=mut>—</span>", 0, -1
-        # reap 権限: サーバの証拠ゲート(reap_authorized.json)の状態を反映。
-        # GT-positive recall が実測され閾値以上なら 🎯 = 実際に reap 稼働、未達なら
-        # 保留(recall < 閾値)、reap ドメインだが未測定なら未測定、対象外なら —。
-        rr_val = u.get("reap_recall")
-        if rr_val is not None:
-            if u["reap_auth"]:
-                reap_cell = (f"<span class=perf-ok>🎯</span> "
-                             + _pbar(rr_val * 100, f'GT-positive recall {rr_val:.0%} ≥ {reap_min:.0%} → reap 権限あり(サーバが stale FP を実削除)'))
-            elif u["promotable"]:
-                _auc = u.get("auc")
-                _at = f" AUC{_auc:.2f}" if _auc is not None else ""
-                reap_cell = (f"<span class=perf-warn>{rr_val:.0%}</span> "
-                             f"<span class=promote title='現行 recall は閾値未満だが frozen 特徴の fresh linear probe が分離する(head-fixable)→ logit-patch 再学習で reap 権限に昇格できる'>⭐昇格候補{_at}</span>")
+                    "<span class=perf-warn title='測定は配備可 (validated) だが domain 未宣言のため"
+                    "昇格が毎サイクル BLOCK される (v1.175.0 fail-closed)。tagger_tag_rule に宣言を足せば"
+                    "次サイクルで自動昇格する'>🚧 宣言待ち(昇格BLOCK中)</span> ")
+            # ── 登録判定 (4 クラス) ── **別 panel にしない** (user 2026-08-05
+            # 「タグ状況カードに統合しろ」/ 既存の「特殊化するな」)。タグの状態は
+            # 1 箇所で見えるほうがよいので、ここのバッジ列に合流させる。
+            if coverage := candidate_coverage.get(u["tag"]):
+                workers = coverage["workers"]
+                checked = sum(worker["confirmed"] for worker in workers)
+                label = "公開済み・推論確認済み" if coverage["complete"] else "公開済み・推論確認待ち"
+                reg_badge += "<span class=mut>" + e(f"{label} {checked}/{len(workers)}") + "</span> "
+            tag_learning = learning_by_tag.get(u["tag"])
+            if tag_learning:
+                reg_badge += "<span class=mut>" + e(tag_learning["label"]) + "</span> "
+            _rg = u.get("reg") or {}
+            if _rg:
+                _b = _rg.get("bucket")
+                # **`_num` という名前は使わない** — 同じスコープに _num(v, cls) 関数が
+                # あり、文字列で潰すと後続の {_num(aa,'perf-ok')} が
+                # "'str' object is not callable" で 500 になる (2026-08-05 実測)。
+                _rg_num = ""
+                if _rg.get("net") is not None:
+                    _rg_num = f" 差引{_rg['net']:,.0f}件"
+                    if _rg.get("lift") is not None:
+                        _rg_num += f"/{_rg['lift']:.1f}x"
+                elif _rg.get("gt_pos") is not None:
+                    _rg_num = f" GT正{_rg['gt_pos']}/負{_rg['gt_neg']}"
+                _RG = {
+                    "配備可": ("auto-go", "✅", "絶対 floor (率 OR 規模) を満たし validated"),
+                    "掃除可": ("auto-go", "🧹", "差し引き改善するが率の floor 未達 — 2026-08-05 以降は配備可へ倒す"),
+                    "測定不能": ("mut", "⏳", "GT が足りず CV が組めない。**性能不足ではない** — 正例を足せば解ける"),
+                    "旧gate誤却下": ("mut", "⚠", "新形式を旧 gate が読めず落とした行 (2026-08-05 修正済・再測定で解消)"),
+                    "不要": ("mut", "🚫", "測った上で配備しない判断 (差し引き純減 or 改善が無いに等しい)"),
+                    "基準未達": ("mut", "📉", "測れていて性能が floor に届かない"),
+                }
+                _cls, _ico, _tip = _RG.get(_b, ("mut", "·", ""))
+                reg_badge += (f"<span class={_cls} title='{e(_tip)}｜{e((_rg.get('reason') or '')[:200])}'>"
+                               f"{_ico} {e(_b)}{e(_rg_num)}</span> ")
+            if _rg.get("serving_qualification") is not None:
+                from api.tagger_core.learning_evidence import serving_summary
+                reg_badge += "<span class=mut>" + e(serving_summary(_rg["serving_qualification"])) + "</span> "
+            # 再学習の往復。**回数だけ出しても意味が薄い**ので、最後に training へ
+            # 入った時刻を添える — 「回っているのに進まない」と「そもそも回って
+            # いない」を区別できるようにする。
+            # 現タガーとの乖離。**基準 (現タガー) を必ず併記する** — 候補の AUC
+            # だけ出すと「良い候補がある」で終わり、いま何が起きているかが見えない。
+            if _rg.get("cur_auc") is not None or _rg.get("best_auc") is not None:
+                _ca, _ba = _rg.get("cur_auc"), _rg.get("best_auc")
+                if _ca is not None and _ba is not None:
+                    _gap = _ba - _ca
+                    _cls2 = "perf-fp" if _ca < 0.5 else ("perf-warn" if _gap >= 0.15 else "mut")
+                    _note = ("**現タガーは偶然以下 (逆相関: 付けるほど外す)**" if _ca < 0.5
+                             else "現タガーと候補の判別力の差")
+                    reg_badge += (
+                        f"<span class={_cls2} title='現タガー(A_deployed) AUC {_ca:.3f} / "
+                        f"最良候補 {e(_rg.get("best_arm") or "")} AUC {_ba:.3f}。"
+                        f"0.5 が偶然、下回れば逆相関。{_note}'>"
+                        f"👥 乖離 {_ca:.2f}→{_ba:.2f} (+{_gap:.2f})</span> ")
+                elif _ba is not None:
+                    _cs = _rg.get("cur_skip")
+                    if _cs and "no deployed row" in str(_cs):
+                        _t2 = ("このタグにはまだ patch が無いので比較対象が存在しない"
+                               "(新規候補として正常)。配備後は現行 patch との乖離が出る")
+                        _l2 = f"👥 新規 (比較対象なし) · 候補 AUC {_ba:.2f}"
+                    else:
+                        _t2 = ("測定に現タガーの腕が記録されていない。2026-08-05 以前の測定は "
+                               "_arms_of が auc_in_gate_keep_vs_remove を拾えず基準側が落ちていた "
+                               "— 再測定で入る")
+                        _l2 = f"👥 基準未記録 · 候補 AUC {_ba:.2f}"
+                    reg_badge += f"<span class=mut title='{e(_t2)}'>{_l2}</span> "
+            _rt = u.get("retrain") or {}
+            if _rt.get("rounds"):
+                _lt = _rt.get("last_train")
+                _ago = ""
+                if _lt is not None:
+                    _mins = (_now_utc - _lt).total_seconds() / 60 if _now_utc else None
+                    if _mins is not None:
+                        _ago = (f"{_mins/60:.0f}h前" if _mins >= 120
+                                else f"{_mins:.0f}分前" if _mins >= 1 else "たった今")
+                reg_badge += (f"<span class=mut title='candidate⇄training の往復回数。"
+                               f"GT が育つたび reconciler が再 dispatch する。最後に training へ入ったのは "
+                               f"{e(_lt)}'>🔁 再学習{_rt['rounds']}回{(' · ' + _ago) if _ago else ''}</span> ")
+            if _dd == "dispatch":
+                _trig = _d.get("trigger", "") or ""
+                _kind = ("recall+precision" if _trig.startswith("recall+precision")
+                         else "precision" if _trig.startswith("precision")
+                         else "recall" if _trig.startswith("recall") else "再")
+                _cp = _d.get("corpus_pos")
+                _cpt = f"、正例源=corpus {_cp}件" if _cp else ""
+                auto_badge = (f"<span class=auto-go title='reconciler が {e(_trig)} を dispatch 済"
+                              f"(gt_pos={_d.get('gt_pos')}/gt_neg={_d.get('gt_neg')}{_cpt})'>🔧 {_kind}再学習 dispatch済</span>")
+            elif _dd == "in_flight":
+                auto_badge = "<span class=auto-wait title='依頼後の段階を示す。学習プロセスの実行開始は未確認'>学習依頼済・実行未確認</span>"
+            elif _dd == "hold" and _d.get("reason") == "no_growth" and _d.get("established"):
+                _nn, _np = _d.get("need_neg", 0), _d.get("need_pos", 0)
+                _parts = []
+                if _nn:
+                    _parts.append(f"FP+{_nn}で精度再学習")
+                if _np:
+                    _parts.append(f"正例+{_np}で recall 再学習")
+                auto_badge = (f"<span class=auto-wait title='メインタガー組込済の過検出タグ。"
+                              f"gt_neg={_d.get('gt_neg')}。補正が閾値分たまれば reconciler が自動再学習(手動プール不要)'>"
+                              f"⏳ {' / '.join(_parts or ['補正待ち'])}</span>")
+            elif _dd == "hold" and _d.get("reason") == "quarantined_output_discarded":
+                # This is the reconciler's training restriction, not proof that every
+                # inference path discards repaired-head output identically.
+                auto_badge = ("<span class=auto-wait title='隔離の設定により自動学習の依頼を停止。"
+                              "修復学習と配備の可否は別途確認が必要'>隔離中・自動学習停止</span>")
+            if not progress["current"]:
+                _freshness = {"missing": "未取得", "invalid": "読取失敗", "stale": "更新が古い"}
+                _why = (f"自動処理停止: {progress['halt_reason'] or '理由未記録'}" if progress["paused"]
+                        else f"自動学習の状態: {_freshness.get(progress['observation_state'], '未確認')}")
+                auto_badge = f"<span class=auto-wait>{e(_why)}</span>"
+            elif _dd and not auto_badge:
+                auto_badge = f"<span class=auto-wait>{e(_progress.describe_decision(_d))}</span>"
+            auto_badge = (auto_badge + (" " if auto_badge and reg_badge else "") + reg_badge)
+            from api.tagger_core.dashboard_actions import task, task_html
+            auto_badge = task_html(task(u, tag_learning, progress)) + "<details><summary>過去の候補・自動判定の記録</summary>" + auto_badge + "</details>"
+            drive = (auto_badge + "<details><summary>画像で訂正する（任意）</summary>"
+                     + f"<a href='/?q={_q(tag)}' target=_blank rel=noopener "
+                       "title='通常の画像でタグを追加・削除・確認すると正解データに反映されます'>付与済み画像の誤タグを訂正</a>"
+                     + f" · <a href='/?q={_q('-'+tag)}' target=_blank rel=noopener>未付与画像から不足を探す</a></details>")
+            # 補正R: 検証プールを回した反復補正の推移(バーは古→新の補正率、右へ下がる=改善)。
+            # 別 panel でなく1列に畳む(user 2026-07-22:「反復補正の推移も統合。特殊化するな」)。
+            rounds = u.get("rounds")
+            if rounds:
+                n_r, first_pct, latest_pct = len(rounds), rounds[0]["pct"], rounds[-1]["pct"]
+                _bar_cells = []
+                for i, rr in enumerate(rounds):
+                    rp = rr["pct"]
+                    rcolor = "#f85149" if rp >= 70 else "#e0a52e" if rp >= 30 else "#3fb950"
+                    rtitle = f"#{i + 1} pool#{rr['source_pool_id']} {rr['added_at']}: 補正率{rp}%"
+                    _bar_cells.append(
+                        f"<span class=rbar title='{e(rtitle)}' style='height:{max(15, rp)}%;background:{rcolor}'></span>")
+                bars = "".join(_bar_cells)
+                trend = ("perf-ok", "↓") if latest_pct < first_pct else (
+                    ("perf-bad", "↑") if latest_pct > first_pct else ("mut", "→"))
+                rounds_cell = (
+                    f"<span class=mono>{n_r}R</span>"
+                    f"<span class=rbar-row style='height:16px;width:auto;display:inline-flex;vertical-align:middle;margin:0 4px'>{bars}</span>"
+                    f"<span class={trend[0]} title='初回{first_pct}%→直近{latest_pct}%'>{trend[1]}{latest_pct}%</span>")
+                r_sort, rp_sort = n_r, latest_pct
             else:
-                _auc = u.get("auc")
-                _at = f" · AUC{_auc:.2f}" if _auc is not None else ""
-                reap_cell = (f"<span class=perf-warn>{rr_val:.0%}</span>"
-                             f"<span class=mut title='recall 未達。fresh probe も分離しない=特徴が足りない(base 改善待ち=backbone-bound)'> &lt;{reap_min:.0%} 保留{_at}</span>")
-            reap_sort = rr_val
-        elif u["reap_dom"]:
-            reap_cell, reap_sort = "<span class=mut title='reap ドメイン(patched∪veto)だが recall 未測定'>未測定</span>", -0.5
-        else:
-            reap_cell, reap_sort = "<span class=mut>—</span>", -1.0
-        role = _ROLE.get(u.get("type"), u.get("type") or "")
-        visual_group = visual.group(u, tag_learning, progress)
-        visual_label = dict((k, label) for k, label, _, _ in visual.GROUPS)[visual_group]
-        measured = visual.metrics(_rg.get("serving_qualification"))
-        precision_sort = measured["precision"] if measured and measured["precision"] is not None else ""
-        candidate_chart = visual.metric_cell(measured, _rg)
-        p_cell = visual.comparison_chart(_rg.get("serving_qualification")) + "<details><summary>候補の評価根拠</summary>" + candidate_chart + "</details>" + "<details class=model-detail><summary>配備モデルの保存済み測定</summary>" + p_cell + "</details>"
-        state = (visual.write_state(u) + f"<span class=group-label>{e(visual_label)}</span><span class=serving-label>配備設定: {'あり（実行確認はノード欄）' if visual.serving(u) else 'なし'}</span>"
-                 + "<details><summary>構成</summary>" + state + "</details>")
-        return (
-            f"<tr data-group='{visual_group}' data-serving='{"yes" if visual.serving(u) else "no"}' data-precision='{precision_sort}' data-tag='{e(tag)}' data-st='{st_attr}' data-corrections='{corrections}' data-violations='{violations}' data-pos='{pos}' "
-            f"data-aadd='{aa}' data-arm='{ar}' data-madd='{ma}' data-mrm='{mr}' "
-            f"data-rounds='{r_sort}' data-roundpct='{rp_sort}' data-reap='{reap_sort:.4f}'>"
-            f"<td data-label='タグ'><a href='/?q={_q(tag)}' target=_blank rel='noopener noreferrer'><b>{e(tag)}</b></a>"
-            f"{('<br><span class=mut style=font-size:10px>' + e(role) + '</span>') if role else ''}</td>"
-            f"<td data-label='次工程・配備設定' title='🟢live(release焼込) 🧩policy設定(content-head) 🛡veto設定 🎯reap権限 ⭐昇格候補 🔄学習依頼済 ◔候補 ⚠quar'>{state}</td>"
-            f"<td>{reap_cell}</td>"
-            f"<td data-label=評価>{p_cell}</td>"
-            f"<td class=mono data-label=保存済み訂正>{corrections}</td>"
-            f"<td class=mono data-label=現在タグとの不一致 title='人の負例なのにタグあり / 人の正例なのにタグなし'>{violations} "
-            f"<span class=mut>({(u['perf'] or {}).get('unwanted_present', 0)} / {(u['perf'] or {}).get('wanted_missing', 0)})</span></td>"
-            f"<td class=mono title='全GTと未同期pinを統合した正例 / 負例。専用プールの有無を問わない'>{pos} / {neg}</td>"
-            f"<td class=mono>{_num(aa, 'perf-ok')}</td>"
-            f"<td class=mono>{_num(ar, 'perf-fp')}</td>"
-            f"<td class=mono>{_num(ma, 'perf-ok')}</td>"
-            f"<td class=mono>{_num(mr, 'perf-fp')}</td>"
-            f"<td>{rounds_cell}</td>"
-            f"<td data-label=次にすること>{drive}</td></tr>")
+                rounds_cell, r_sort, rp_sort = "<span class=mut>—</span>", 0, -1
+            # reap 権限: サーバの証拠ゲート(reap_authorized.json)の状態を反映。
+            # GT-positive recall が実測され閾値以上なら 🎯 = 実際に reap 稼働、未達なら
+            # 保留(recall < 閾値)、reap ドメインだが未測定なら未測定、対象外なら —。
+            rr_val = u.get("reap_recall")
+            if rr_val is not None:
+                if u["reap_auth"]:
+                    reap_cell = (f"<span class=perf-ok>🎯</span> "
+                                 + _pbar(rr_val * 100, f'GT-positive recall {rr_val:.0%} ≥ {reap_min:.0%} → reap 権限あり(サーバが stale FP を実削除)'))
+                elif u["promotable"]:
+                    _auc = u.get("auc")
+                    _at = f" AUC{_auc:.2f}" if _auc is not None else ""
+                    reap_cell = (f"<span class=perf-warn>{rr_val:.0%}</span> "
+                                 f"<span class=promote title='現行 recall は閾値未満だが frozen 特徴の fresh linear probe が分離する(head-fixable)→ logit-patch 再学習で reap 権限に昇格できる'>⭐昇格候補{_at}</span>")
+                else:
+                    _auc = u.get("auc")
+                    _at = f" · AUC{_auc:.2f}" if _auc is not None else ""
+                    reap_cell = (f"<span class=perf-warn>{rr_val:.0%}</span>"
+                                 f"<span class=mut title='recall 未達。fresh probe も分離しない=特徴が足りない(base 改善待ち=backbone-bound)'> &lt;{reap_min:.0%} 保留{_at}</span>")
+                reap_sort = rr_val
+            elif u["reap_dom"]:
+                reap_cell, reap_sort = "<span class=mut title='reap ドメイン(patched∪veto)だが recall 未測定'>未測定</span>", -0.5
+            else:
+                reap_cell, reap_sort = "<span class=mut>—</span>", -1.0
+            role = _ROLE.get(u.get("type"), u.get("type") or "")
+            visual_group = visual.group(u, tag_learning, progress)
+            visual_label = dict((k, label) for k, label, _, _ in visual.GROUPS)[visual_group]
+            measured = visual.metrics(_rg.get("serving_qualification"))
+            precision_sort = measured["precision"] if measured and measured["precision"] is not None else ""
+            candidate_chart = visual.metric_cell(measured, _rg)
+            p_cell = visual.comparison_chart(_rg.get("serving_qualification")) + "<details><summary>候補の評価根拠</summary>" + candidate_chart + "</details>" + "<details class=model-detail><summary>配備モデルの保存済み測定</summary>" + p_cell + "</details>"
+            state = (visual.write_state(u) + f"<span class=group-label>{e(visual_label)}</span><span class=serving-label>配備設定: {'あり（実行確認はノード欄）' if visual.serving(u) else 'なし'}</span>"
+                     + "<details><summary>構成</summary>" + state + "</details>")
+            if as_cells:
+                # the same row for the dashboards' DataTable (#94, /tagger-dashboard#tags): the values it sorts and
+                # filters on, and the cells this function already renders, so the two views cannot say different things
+                _perf = u["perf"] or {}
+                return {"tag": tag, "role": role, "group": visual_group, "group_label": visual_label,
+                        "serving": visual.serving(u), "st": st_tokens,
+                        "precision": measured["precision"] if measured else None,
+                        "corrections": corrections, "violations": violations,
+                        "unwanted_present": _perf.get("unwanted_present", 0), "wanted_missing": _perf.get("wanted_missing", 0),
+                        "pos": pos, "neg": neg, "auto_add": aa, "auto_rm": ar, "man_add": ma, "man_rm": mr,
+                        "rounds": r_sort, "round_pct": rp_sort, "reap": reap_sort,
+                        "task": task(u, tag_learning, progress),
+                        "html": {"state": state, "reap": reap_cell, "eval": p_cell, "rounds": rounds_cell, "drive": drive}}
+            return (
+                f"<tr data-group='{visual_group}' data-serving=''{"yes" if visual.serving(u) else "no"}' data-precision='{precision_sort}' data-tag='{e(tag)}' data-st='{st_attr}' data-corrections='{corrections}' data-violations='{violations}' data-pos='{pos}' "
+                f"data-aadd='{aa}' data-arm='{ar}' data-madd='{ma}' data-mrm='{mr}' "
+                f"data-rounds='{r_sort}' data-roundpct='{rp_sort}' data-reap='{reap_sort:.4f}'>"
+                f"<td data-label='タグ'><a href='/?q={_q(tag)}' target=_blank rel='noopener noreferrer'><b>{e(tag)}</b></a>"
+                f"{('<br><span class=mut style=font-size:10px>' + e(role) + '</span>') if role else ''}</td>"
+                f"<td data-label='次工程・配備設定' title='🟢live(release焼込) 🧩policy設定(content-head) 🛡veto設定 🎯reap権限 ⭐昇格候補 🔄学習依頼済 ◔候補 ⚠quar'>{state}</td>"
+                f"<td>{reap_cell}</td>"
+                f"<td data-label=評価>{p_cell}</td>"
+                f"<td class=mono data-label=保存済み訂正>{corrections}</td>"
+                f"<td class=mono data-label=現在タグとの不一致 title='人の負例なのにタグあり / 人の正例なのにタグなし'>{violations} "
+                f"<span class=mut>({(u['perf'] or {}).get('unwanted_present', 0)} / {(u['perf'] or {}).get('wanted_missing', 0)})</span></td>"
+                f"<td class=mono title='全GTと未同期pinを統合した正例 / 負例。専用プールの有無を問わない'>{pos} / {neg}</td>"
+                f"<td class=mono>{_num(aa, 'perf-ok')}</td>"
+                f"<td class=mono>{_num(ar, 'perf-fp')}</td>"
+                f"<td class=mono>{_num(ma, 'perf-ok')}</td>"
+                f"<td class=mono>{_num(mr, 'perf-fp')}</td>"
+                f"<td>{rounds_cell}</td>"
+                f"<td data-label=次にすること>{drive}</td></tr>")
 
-    action_overview = visual.overview(uni, learning_progress, rel["id"] if rel else None, progress,
-                                      learning_by_tag=learning_by_tag)
-    from api.tagger_core.experiment_status import read as read_experiment_progress
-    from api.tagger_core.dashboard_experiment import render as render_experiment_progress
-    action_overview += render_experiment_progress(read_experiment_progress())
-    unified_html = "".join(_uni_row(u) for u in uni)
+        _json_rows = part == "tags" and format == "json"   # the JSON rows need no HTML rows (the overview they do: #94)
+        action_overview = visual.overview(uni, learning_progress, rel["id"] if rel else None,
+                                          progress, learning_by_tag=learning_by_tag)
+        from api.tagger_core.experiment_status import read as read_experiment_progress
+        from api.tagger_core.dashboard_experiment import render as render_experiment_progress
+        _overview_only = action_overview
+        action_overview += render_experiment_progress(read_experiment_progress())
+        unified_html = "" if _json_rows else "".join(_uni_row(u) for u in uni)
+    else:
+        # The frame: the overview and the tag rows arrive with part=tags (the loader at the end of the page).
+        from api.tagger_core import dashboard_visual as visual
+        uni = []
+        unified_html = "<tr data-tagger-loading><td colspan=13 class=mut>タグ状況を読み込み中…</td></tr>"
+        action_overview = ("<section class=panel data-tagger-category=overview data-tagger-part=overview aria-busy=true>"
+                           "<p class=mut>タガーの状況を読み込み中…</p></section>")
+        from api.tagger_core.experiment_status import read as read_experiment_progress
+        from api.tagger_core.dashboard_experiment import render as render_experiment_progress
+        action_overview += render_experiment_progress(read_experiment_progress())
+    if part == "tags" and format == "json":
+        from fastapi.responses import Response as _Response
+        rows_json = [_uni_row(u, as_cells=True) for u in uni]
+        _mark("rows_json")
+        # the overview's lifecycle panel rides in the same cached answer (#94: 133–196 ms on its own)
+        try:
+            from api.services import lifecycle_health
+            async with db.begin_nested():
+                _lifecycle_json = lifecycle_health.render(await lifecycle_health.snapshot(db), e)
+        except Exception as exc:  # noqa: BLE001 - shown, never hidden
+            _lifecycle_json = (f"<div class=panel><h1>ライフサイクルの健康状態</h1>"
+                               f"<p class=perf-bad>集計に失敗しました: {e(type(exc).__name__)}</p></div>")
+        _mark("lifecycle_json")
+        # json.dumps, not jsonable_encoder: walking 542 nested rows through the encoder cost ~60 ms (primary, 12-05)
+        body = _json.dumps({
+            "count": len(uni), "css": visual.CSS,
+            "groups": [{"key": k, "label": label, "color": color, "next": nxt} for k, label, color, nxt in visual.GROUPS],
+            "min_gt_positive": int(_min_pos), "reap_min": reap_min, "rows": rows_json,
+            "overview_html": _overview_only,
+            "lifecycle_html": _lifecycle_json,
+        }, ensure_ascii=False, default=_json_default)
+        _mark("end")
+        _tags_cache_write(body)
+        return _Response(body, media_type="application/json", headers={"Cache-Control": "no-store", "Server-Timing": ", ".join(
+            f"{x[0]};dur={(y[1] - x[1]) * 1000:.1f}" for x, y in zip(_marks, _marks[1:]))})
+    if part == "tags":
+        _mark("end")
+        return HTMLResponse(f"<template data-part=overview>{_overview_only}</template>"
+                            f"<template data-part=rows>{unified_html}</template>"
+                            f"<template data-part=count>{len(uni)}</template>",
+                            headers={"Cache-Control": "no-store", "Server-Timing": ", ".join(
+                                f"{x[0]};dur={(y[1] - x[1]) * 1000:.1f}" for x, y in zip(_marks, _marks[1:]))})
 
     _tp_rows = []
     for t in throughput:
@@ -1899,6 +2210,7 @@ async def tagger_dashboard(raw: bool = Query(False), db: AsyncSession = Depends(
         "<tr><td colspan=4 class=mut>tagger_config 未マイグレーション(0098 未適用)</td></tr>"
     )
 
+    _mark("character")
     # ── character 判定の稼働状況 (2026-09-04, user「dashboardから状況はわかる？」) ──
     # pixai char 配線 (v1.179.0) の進捗は sweep % だけでは見えない: 見たいのは
     # 「キャラ付き post が増えているか」「primary 以外の host も付けているか」(30日間
@@ -1907,7 +2219,9 @@ async def tagger_dashboard(raw: bool = Query(False), db: AsyncSession = Depends(
     # に移した。category_id を 40 と直書きしていた箇所が 3 つあり、採番が変われば
     # 例外ではなく **0 件** を返す — 「キャラタグが 1 つも無い」は実際に起こりうる
     # 文なので、そのまま信じられてしまう。カテゴリは名前で引く。
-    _char = await _situation.character_coverage(db)
+    _char, _ = await _stats.read(db, "character_coverage", {
+        "covered": 0, "total_posts": 0, "pct": 0.0, "applied_24h": {}, "applied_24h_total": 0,
+        "pixai_hosts": [], "pixai_hosts_loaded": 0, "pixai_hosts_seen": 0})
     _char_cov = {"covered": _char["covered"], "total": _char["total_posts"]}
     _char_adds = [{"host": h, "n": n} for h, n in _char["applied_24h"].items()]
     _pixai_hosts = _char["pixai_hosts"]
@@ -1927,9 +2241,10 @@ async def tagger_dashboard(raw: bool = Query(False), db: AsyncSession = Depends(
         f"<b>{sum(int(r['n']) for r in _char_adds)}</b>キャラ付与/24h ({e(_adds_txt)})</div>"
         f"<div class=kv title='直近6h の completion actor に pixai sha が刻まれている host。"
         f"⚠ = pixai 無しで走っている (fail-soft でキャラを付けない)'>"
-        f"<b>{sum(1 for r in _pixai_hosts if r['has_pixai'])}/{len(_pixai_hosts)}</b>pixai 稼働 host ({_pix_txt})</div>"
+        f"<b>{sum(1 for r in _pixai_hosts if r['has_pixai'])}/{len(_pixai_hosts)}</b>キャラ判定 稼働 host ({_pix_txt})</div>"
         "</div>")
 
+    _mark("automation_panel")
     # ── 自動化の稼働状況パネル(user 2026-07-22「全部はい」)──
     _sw_proc, _sw_total = _sweep_cov["processed"], _sweep_cov["total_posts"]
     _sw_pending = _queue["queued"]
@@ -1943,8 +2258,12 @@ async def tagger_dashboard(raw: bool = Query(False), db: AsyncSession = Depends(
     # 集計の失敗で dashboard 全体を落とさない — 失敗はそのまま表示する。
     try:
         from api.services import lifecycle_health
-        async with db.begin_nested():
-            lifecycle_html = lifecycle_health.render(await lifecycle_health.snapshot(db), e)
+        if part == "frame":
+            lifecycle_html = ("<div class=panel data-tagger-category=overview data-tagger-part=lifecycle aria-busy=true>"
+                              "<h1>ライフサイクルの健康状態</h1><p class=mut>読み込み中…</p></div>")
+        else:
+            async with db.begin_nested():
+                lifecycle_html = lifecycle_health.render(await lifecycle_health.snapshot(db), e)
     except Exception as exc:  # noqa: BLE001 - shown, never hidden
         lifecycle_html = (f"<div class=panel data-tagger-category=overview><h1>ライフサイクルの健康状態</h1>"
                           f"<p class=perf-bad>集計に失敗しました: {e(type(exc).__name__)}</p></div>")
@@ -1970,6 +2289,7 @@ async def tagger_dashboard(raw: bool = Query(False), db: AsyncSession = Depends(
         f"{char_status_html}"
         "</div>")
 
+    _mark("held")
     # ── held (Phase 0 §held, plan kura-tagger-self-improvement-loop): reconciler が
     # 頭打ち(prevalence_ceiling 等)と判定して status='held' に落とした候補。candidate
     # 一覧(status='candidate')からは外れるので、消えたように見せず「なぜ held か」の
@@ -1982,12 +2302,12 @@ async def tagger_dashboard(raw: bool = Query(False), db: AsyncSession = Depends(
         "hc.hold_evidence->'history'->-1->'metrics'->>'P_deploy' AS pdep, "
         "(hc.hold_evidence->'history'->-1->>'gt_pos') AS ehp, "
         "(hc.hold_evidence->'history'->-1->>'gt_neg') AS ehn, "
-        "COALESCE(jsonb_array_length(hc.hold_evidence->'history'),0) AS nhist, "
-        "(SELECT count(*) FILTER (WHERE g.verdict='positive') FROM tagger_gt_label g WHERE g.tag=hc.tag) AS gp_now, "
-        "(SELECT count(*) FILTER (WHERE g.verdict='negative') FROM tagger_gt_label g WHERE g.tag=hc.tag) AS gn_now "
+        "COALESCE(jsonb_array_length(hc.hold_evidence->'history'),0) AS nhist "
         "FROM tagger_head_candidate hc WHERE hc.status='held' "
         "ORDER BY hc.tag, hc.added_at DESC"
     ))).mappings().all()
+    held_rows = [dict(r, gp_now=_gt_counts.get(r["tag"], [0, 0])[0], gn_now=_gt_counts.get(r["tag"], [0, 0])[1])
+                 for r in held_rows]
     _rc_label = {
         "prevalence_ceiling": "頭打ち(prevalence ceiling)",
         "label_definition_conflict": "ラベル定義の矛盾",
@@ -1996,18 +2316,18 @@ async def tagger_dashboard(raw: bool = Query(False), db: AsyncSession = Depends(
         "insufficient_gt": "GT 不足",
         "migration_quarantine": "移行 quarantine",
     }
-    # Auto-release is per-CLASS, not universal (api/tagger_core/transitions.py
-    # GT_GROWTH_RELEASABLE, plan rev2 F3). Read the policy from that one constant
-    # instead of restating it here: this panel used to tell every held row "GT が
+    # Auto-release is per-CLASS, not universal (tagger_hold_rule, 0265 — read
+    # from the table instead of restating it here): this panel used to tell every held row "GT が
     # 伸びれば自動 release", which is false for the INV-D classes -- a
     # vocab_absent_routing hold (cum_in_cup) waits for a human no matter how much
     # GT arrives, and showing "+GT" next to it promised a release that never comes.
-    from api.tagger_core.transitions import GT_GROWTH_RELEASABLE
+    from api.tagger_core.transitions import gt_releasable
+    releasable = set(await gt_releasable(db))
     if held_rows:
         _hh = []
         for h in held_rows:
             _ehp, _ehn = int(h["ehp"] or 0), int(h["ehn"] or 0)
-            _auto = h["rc"] in GT_GROWTH_RELEASABLE
+            _auto = h["rc"] in releasable
             _grow = (h["gp_now"] > _ehp or h["gn_now"] > _ehn) and _auto
             _rc_title = ("reconciler が自動 hold。GT が hold 時を超えたら自動 release" if _auto
                          else "reconciler が自動 hold。このクラスは GT では解けないため自動 release されない(人手 release/dismiss 待ち)")
@@ -2036,7 +2356,55 @@ async def tagger_dashboard(raw: bool = Query(False), db: AsyncSession = Depends(
                      "<div class=mut>reconciler が prevalence ceiling 等で自動 held にした候補がhere に出る(Phase 0 §held)。"
                      "旧来は candidate⇄training を永久 respawn していたものを止める機構。</div></div>")
 
+    # the deployment breakdown, shared by the frame and the overview on the dashboards' build (#94)
+    deploy_html = f"""<details class=panel data-tagger-category=overview><summary>配備構成の内訳と処理件数</summary><p class=mut>構成ごとの数は重複を含みます。ノードでの実行成功・モデル精度を表す数ではありません。</p>
+<div class=grid>
+<div class=kv><b>{e(rel['base_model_repo'].split('/')[-1]) if rel else '—'}</b>base model</div>
+<div class=kv><b>rel {e(rel['id']) if rel else '—'}</b>選択 release · {e(rel['created_at']) if rel else ''}</div>
+<div class=kv><b>{e(rel['n_out']) if rel else '—'}</b>出力タグ (stock {e(rel['n_stock']) if rel else '—'})</div>
+<div class=kv><b>{n_live}</b>releaseに組み込んだ補正</div>
+<div class=kv title='content-head policy 配備 (release とは別の配備台帳・worker の適用確認はノード欄)。「未宣言無gate」= gate 無し配備なのに tagger_tag_rule の domain 宣言も無い head — 校正域外で発火し得る 2026-09-03 incident の形。0 が健全'><b>{len(policy_by_tag)}</b>別途配備を設定した補正 (未宣言無gate {sum(1 for _t, _p in policy_by_tag.items() if not _p["gates"] and _t not in declared_by_tag)})</div>
+<div class=kv><b>{e(queue.get('done','0'))}</b>done</div>
+<div class=kv><b>{e(queue.get('pending','0'))}</b>pending</div>
+<div class=kv><b>{e(queue.get('failed','0'))}</b>failed</div>
+</div>
+{node_panel}
+</details>"""
 
+    if part == "frame" and format == "json":
+        # 自動化・保留中・処理実績 for the dashboards' build (#94 step 3): the values the panels above are made of
+        from fastapi.responses import Response as _Response
+        _held_json = []
+        for h in held_rows:
+            _ehp, _ehn = int(h["ehp"] or 0), int(h["ehn"] or 0)
+            _auto = h["rc"] in releasable
+            _held_json.append({"tag": h["tag"], "reason_class": h["rc"], "reason": _rc_label.get(h["rc"], h["rc"] or "—"),
+                               "auto_release": _auto, "p_deploy": h["pdep"], "gt_hold": [_ehp, _ehn],
+                               "gt_now": [h["gp_now"], h["gn_now"]],
+                               "grew": (h["gp_now"] > _ehp or h["gn_now"] > _ehn) and _auto,
+                               "measurements": h["nhist"], "reject": h["rej"] or ""})
+        body = _json.dumps({
+            "automation": {
+                "release_id": _rel_id, "sweep_pct": _sw_pct, "remaining": _sw_remain, "pending": _sw_pending,
+                "processed": _sw_proc, "total": _sw_total,
+                "done_1h": int(_act["c1h"]), "reap_1h": int(_act["r1h"]),
+                "done_24h": int(_act["c24h"]), "reap_24h": int(_act["r24h"]),
+                "reap_min": reap_min, "reap_authorized": sorted(reap_authorized),
+                "reap_tags": [{"tag": r["tag"], "current": int(r["cur"]), "reaped_24h": int(r["reaped_24h"])}
+                              for r in _reap_tag_rows],
+                "character": {"covered": _char_cov["covered"], "total": _char_cov["total"], "pct": _cov_pct,
+                              "applied_24h": _char_adds, "pixai_hosts": _pixai_hosts},
+            },
+            "held": _held_json,
+            "activity": [dict(t) for t in throughput],
+            "settings": [dict(c) for c in cfg_rows],
+            "deploy_html": deploy_html,
+            "experiment_html": _experiment_html(),
+        }, ensure_ascii=False, default=_json_default)
+        _mark("end")
+        return _Response(body, media_type="application/json", headers={"Cache-Control": "no-store"})
+
+    _mark("html")
     html = f"""<!doctype html><html lang=ja><head><meta charset=utf-8>
 <meta name=viewport content='width=device-width,initial-scale=1'>
 <title>kura tagger — メイン & head 状況</title>
@@ -2092,25 +2460,13 @@ body.embedded{{background:var(--embed-background);color:var(--embed-text);paddin
 {lifecycle_html}
 
 {action_overview}
-<details class=panel data-tagger-category=overview><summary>配備構成の内訳と処理件数</summary><p class=mut>構成ごとの数は重複を含みます。ノードでの実行成功・モデル精度を表す数ではありません。</p>
-<div class=grid>
-<div class=kv><b>{e(rel['base_model_repo'].split('/')[-1]) if rel else '—'}</b>base model</div>
-<div class=kv><b>rel {e(rel['id']) if rel else '—'}</b>選択 release · {e(rel['created_at']) if rel else ''}</div>
-<div class=kv><b>{e(rel['n_out']) if rel else '—'}</b>出力タグ (stock {e(rel['n_stock']) if rel else '—'})</div>
-<div class=kv><b>{n_live}</b>releaseに組み込んだ補正</div>
-<div class=kv title='content-head policy 配備 (release とは別の配備台帳・worker の適用確認はノード欄)。「未宣言無gate」= gate 無し配備なのに tagger_tag_rule の domain 宣言も無い head — 校正域外で発火し得る 2026-09-03 incident の形。0 が健全'><b>{len(policy_by_tag)}</b>別途配備を設定した補正 (未宣言無gate {sum(1 for _t, _p in policy_by_tag.items() if not _p["gates"] and _t not in declared_by_tag)})</div>
-<div class=kv><b>{e(queue.get('done','0'))}</b>done</div>
-<div class=kv><b>{e(queue.get('pending','0'))}</b>pending</div>
-<div class=kv><b>{e(queue.get('failed','0'))}</b>failed</div>
-</div>
-{node_panel}
-</details>
+{deploy_html}
 
 {automation_html}
 
 {held_html}
 
-<div class=panel data-tagger-category=tags><h1>タグ状況 <span class=mut>({len(uni)} タグ · 統合ビュー — 列見出しでソート / 絞込)</span></h1>
+<div class=panel data-tagger-category=tags><h1>タグ状況 <span class=mut>(<span id=tag-count>{len(uni) if part != "frame" else "…"}</span> タグ · 統合ビュー — 列見出しでソート / 絞込)</span></h1>
 <p class=snapshot-note>表示生成: {e(datetime.now().astimezone().isoformat(timespec="seconds"))}。候補・タグ集計は順次取得した記録で、同時刻のDB snapshotではありません。最新にするには上部の「再読み込み」。実験観測とノードは30秒ごとに更新します。</p>
 <div class=filter-controls>
 <label for=tf>タグ名</label><input id=tf placeholder='タグ絞込…' oninput='ftag()' style='width:180px'>
@@ -2133,6 +2489,7 @@ body.embedded{{background:var(--embed-background);color:var(--embed-text);paddin
 <details><summary>指標・構成の詳しい説明</summary><div class=mut style='margin-top:6px'>状態: 🟢live(稼働release に焼込) · 🛡veto設定(推論で誤検出を打消) · 🎯reap権限 · 🔄学習依頼済 · ◔候補 · ⚠quarantine。<b>reap権限</b>=証拠ゲート(reap_authorized.json)の反映: worker は reap ドメイン(patched∪veto)を提案するが、サーバは <b>GT-positive recall が {int(reap_min*100)}% 以上と実測されたタグだけ</b>を実際に reap(stale FP を削除)。未達タグは保留(recall が低い=タガーが TP を見逃す→非再現が FP でなく TP の巻き込みになる=削除しない)。recall が上がれば自動評価器 reap_authorization_eval.py が再測定して権限拡大。<b>⭐昇格候補</b>=recall 未達だが frozen 特徴の fresh linear probe が閾値に届く(head-fixable)タグ — logit-patch を再学習すれば reap 権限に昇格できる(強調表示)。逆に fresh probe も届かないタグは backbone-bound で base 改善待ち。現状: reap 稼働={'・'.join(sorted(reap_authorized)) or '(なし)'}、昇格候補={'・'.join(sorted(reap_promotable)) or '(評価中)'}。<b>モデル精度</b>=現行版の予測と独立した固定正解の比較。記録がないときは未測定。<b>訂正記録</b>=保存中の人手負例数（同一画像・タグは1件、訂正済みも含む）。削除イベントの累計や現行モデルの誤検出数ではない。<b>未解決の不一致</b>=人が不要としたタグが残る数＋人が必要としたタグがない数。タグ編集・同期などの影響も含み、モデル精度ではない。<b>GT 正 / 負</b>=通常の訂正を含む全GTと未同期pinの件数（pin優先）。旧検証プールに限定しない。既定は不一致数、次に訂正記録数の降順。<b>自動増/自動減</b>=タガー(auto_tag)の付与/削除、<b>手動増/手動減</b>=人間（一括操作を含む）の付与/削除(直近7日, post_tag_audit)。<b>手動減</b>こそ人間の補正削除の実信号(自動増が高く手動減も高い=タガーが付け続け人間が消し続ける=veto 候補)。<b>補正R</b>=検証プールを反復した補正ラウンド、バーは補正率(緑≦30/黄30-70/赤≥70%)を古→新、右へ下がれば改善。<b>次にすることの詳細</b>=reconciler の自動処理 disposition(reconciler_disposition.json、tick 毎)を反映: <span class=auto-go>🔧 …再学習 dispatch済</span>=学習を投入済、<span class=auto-go>学習依頼済・実行未確認</span>=依頼後の段階（実行開始の証拠ではない）、<span class=auto-wait>⏳ FP+N で精度再学習</span>=established 過検出タグ(メインタガー組込済)で補正があと N 件たまれば自動で precision 再学習が発火(手動プール不要、正例源は corpus 全体)。<b>＋正例 あとN</b> はメインタガー未組込の候補=確認済みの正例が不足しているタグにだけ出る。通常の画像でタグを訂正し、正しいタグは固定して確認する。専用の検証プール運用は廃止済み。min_gt_negative={disp_min_neg if disp_min_neg is not None else int(_min_pos)}。SoT: tagger_patch/tagger_release/post_tag_audit/reconciler_disposition.json 直読{(' · disp ' + disp_generated_at[:19]) if disp_generated_at else ''}。</div></details>
 </div>
 <script>{visual.JS}</script>
+{_PARTS_LOADER if part == "frame" else ""}
 
 <div class=panel data-tagger-category=activity><h1>タガー稼働量 <span class=mut>(post_tag_audit 直読 · actor 単位 · 直近7日で1件以上あるもののみ上位30)</span></h1>
 <div class=wrap><table>
@@ -2148,11 +2505,14 @@ body.embedded{{background:var(--embed-background);color:var(--embed-text);paddin
 <div class=mut style='margin-top:8px'>reconciler.py/health.py/transitions.pyが起動ごとに読む(api/tagger_core/config.py::load_config)。書込は`tagger_governed_set_config`経由のみ、既知keyのみ更新可(新規key作成不可)。このpanelはiframe埋め込みのため無認証 — ML閾値のみを扱いpost/tagデータ本体には触れないため許容。</div>
 </div>
 </body></html>"""
-    return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+    _mark("end")
+    timing = ", ".join(f"{a[0]};dur={(b[1] - a[1]) * 1000:.1f}" for a, b in zip(_marks, _marks[1:]))
+    return HTMLResponse(html, headers={"Cache-Control": "no-store", "Server-Timing": timing})
 
 
 @dashboard_router.post("/tagger-config", include_in_schema=False)
 async def set_tagger_config(
+    request: Request,
     key: str = Form(...),
     value: float = Form(...),
     db: AsyncSession = Depends(get_db),
@@ -2171,11 +2531,21 @@ async def set_tagger_config(
 
     if key not in DEFAULTS:
         raise HTTPException(status_code=400, detail=f"unknown tagger_config key: {key}")
+    # who changed it (#94: the settings moved to the dashboards' build, which sends the signed-in user's token)
+    who = getattr(request.state, "kura_authenticated_user", None)
+    if who is None and request.headers.get("authorization"):
+        try:
+            who = await get_current_user(request, db)
+        except Exception:  # noqa: BLE001 - an unreadable token only loses the name, the command gate already passed
+            who = None
+    by = f"{who.name} (tagger-dashboard)" if who is not None else "tagger-dashboard"
     try:
-        await set_config(db, key, value, updated_by="tagger-dashboard")
+        await set_config(db, key, value, updated_by=by)
     except Exception as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
-    return RedirectResponse("/api/tagger-dashboard?raw=1", status_code=303)
+    if "application/json" in (request.headers.get("accept") or ""):
+        return {"key": key, "value": value, "updated_by": by}
+    return RedirectResponse("/api/tagger-dashboard?raw=1&include_nodes=false&part=frame", status_code=303)
 
 
 @dashboard_router.post("/tagger-dashboard/verify-pools/cleanup", include_in_schema=False)
@@ -2210,7 +2580,10 @@ async def list_pools(
     dir: str = Query("desc", pattern="^(asc|desc)$"),
     db: AsyncSession = Depends(get_db),
     safe: bool = Depends(safe_mode),
+    response: Response = None,  # type: ignore[assignment]  # FastAPI injects it; direct callers (tests) pass none
 ) -> PagedResult[PoolSummary]:
+    from api.server_timing import Stages, sql_counter
+    stage = Stages(sql=sql_counter(db))     # #276: where the list's time goes, before changing anything
     limit = min(limit, 200)
     free_terms, name_terms, tag_terms = _parse_pool_query(query)
 
@@ -2256,12 +2629,17 @@ async def list_pools(
     # whereas a live censor_annotation marks the few pools actually worked/flagged
     # for decensoring. Indexed (censor_annotation.post_id); correlated to Pool so
     # it's one scalar column per row, no extra round trip.
+    # Per member, does a live annotation exist — with OFFSET 0, so the planner probes only the page's pools: the join
+    # form became a hashed SubPlan reading every live annotation (5,865) × its pool_post rows on every page,
+    # 19–21 ms of the rows stage; this form is 3 ms with the same answers (#276, EXPLAIN 12-06).
     has_censored_sq = (
         select(text("1"))
         .select_from(PoolPost)
-        .join(CensorAnnotation, CensorAnnotation.post_id == PoolPost.post_id)
         .where(PoolPost.pool_id == Pool.pool_id)
-        .where(CensorAnnotation.deleted_at.is_(None))
+        .where(select(text("1")).select_from(CensorAnnotation)
+               .where(CensorAnnotation.post_id == PoolPost.post_id, CensorAnnotation.deleted_at.is_(None))
+               .correlate(PoolPost).exists())
+        .offset(0)
         .correlate(Pool)
         .exists()
     )
@@ -2278,6 +2656,10 @@ async def list_pools(
             .join(TagName, TagName.tag_id == TagImplication.child_id)
             .where(TagName.name.in_(_censor_names)))
     )).scalars().all()))
+    stage("censor_ids")
+    # (SELECT 1 … LIMIT 1) IS NOT NULL, not EXISTS: the planner turned the EXISTS into a hashed subplan that joined
+    # all 1.8 M pool_post rows with every censored post_tag row once per page (1,158 ms of a 1,075 ms page, temp
+    # files; #254). A LIMIT 1 scalar stays a per-pool index lookup (~10 ms for 40).
     has_censored_tag_sq = (
         select(text("1"))
         .select_from(PoolPost)
@@ -2285,22 +2667,27 @@ async def list_pools(
         .where(PoolPost.pool_id == Pool.pool_id)
         .where(PostTag.tag_id.in_([literal_column(str(int(i))) for i in _censor_ids] or [literal_column("NULL")]))
         .correlate(Pool)
-        .exists()
+        .limit(1)
+        .scalar_subquery()
+        .is_not(None)
     )
 
     resolved = await _resolve_pool_query_tags(db, [*free_terms, *tag_terms])
+    stage("resolve")
     visible_pools = select(Pool).where(Pool.hidden.is_(False))
     base_stmt = _apply_pool_filters(visible_pools, free_terms, name_terms, tag_terms, hide_verify, resolved)
     if not include_empty:
         base_stmt = base_stmt.where(Pool.cover_post_id.isnot(None))
     base_stmt = _safe_pool(base_stmt)
     filtered = bool(free_terms or name_terms or tag_terms)
-    candidate_ids = await _pool_search_candidates(db, base_stmt) if filtered else None
+    candidate_ids = (await _remembered_candidates(db, base_stmt, (query.strip(), safe, hide_verify, include_empty))
+                     if filtered else None)
     if candidate_ids is not None:
         total = len(candidate_ids)
     else:
         count_stmt = select(func.count()).select_from(base_stmt.subquery())
         total = (await db.execute(count_stmt)).scalar() or 0
+    stage("total")
 
     # Total storage of member pages — only for a filtered query (絞り込み); a
     # full-library sum over every pool's members is an expensive scan we skip.
@@ -2308,18 +2695,21 @@ async def list_pools(
     if filtered:
         # A small resolved set exposes actual selectivity to the planner, rather
         # than re-running the tag/name subplans inside a full-post aggregate.
-        if candidate_ids is not None:
+        if candidate_ids is not None and len(candidate_ids) > POOL_SEARCH_CANDIDATE_LIMIT:
+            membership = None    # a search that keeps most pools: their total size is no use in a list (1.4 s; #254)
+        elif candidate_ids is not None:
             membership = PoolPost.pool_id.in_(candidate_ids)
         else:
             pid_sq = base_stmt.with_only_columns(Pool.pool_id.label("pid")).subquery()
             membership = PoolPost.pool_id.in_(select(pid_sq.c.pid))
-        total_bytes = int((await db.execute(
+        total_bytes = 0 if membership is None else int((await db.execute(
             select(func.coalesce(func.sum(Post.file_size), 0))
             .select_from(PoolPost)
             .join(Post, Post.post_id == PoolPost.post_id)
             .where(membership)
             .where(Post.status == "ok")
         )).scalar() or 0)
+    stage("bytes")
 
     list_opts = pool_list_options()
     def _dir(col): return col.asc() if dir == "asc" else col.desc()
@@ -2327,6 +2717,19 @@ async def list_pools(
         order_exprs = [_dir(func.coalesce(Pool.last_edit_time, Pool.creation_time)), _dir(Pool.pool_id)]
     else:
         order_exprs = [_dir(Pool.pool_id)]
+    # The page's pools first, then their three answers: computed in the select list of the paged query, the
+    # subqueries also ran for every row OFFSET skips (offset 2000: 1.3 s, 8000: 2.3 s; 36/40/8 ms this way — #254).
+    page_stmt = select(Pool.pool_id).where(Pool.hidden.is_(False)).order_by(*order_exprs).offset(offset).limit(limit)
+    if candidate_ids is not None:
+        # Candidates already enforce safety, visibility and include_empty.
+        page_stmt = page_stmt.where(Pool.pool_id == func.any(bindparam("candidates", candidate_ids, type_=ARRAY(Integer))))
+    else:
+        page_stmt = _apply_pool_filters(page_stmt, free_terms, name_terms, tag_terms, hide_verify, resolved)
+        if not include_empty:
+            page_stmt = page_stmt.where(Pool.cover_post_id.isnot(None))
+        page_stmt = _safe_pool(page_stmt)
+    page_ids = list((await db.execute(page_stmt)).scalars().all())
+    stage("page_ids")
     stmt = (
         select(
             Pool,
@@ -2334,26 +2737,22 @@ async def list_pools(
             has_censored_sq.label("has_censored"),
             has_censored_tag_sq.label("has_censored_tag"),
         )
-        .where(Pool.hidden.is_(False))
+        .where(Pool.pool_id.in_(page_ids or [-1]))
         .options(*list_opts)
-        .order_by(*order_exprs)
-        .offset(offset)
-        .limit(limit)
     )
-    if candidate_ids is not None:
-        # Candidates already enforce safety, visibility and include_empty.
-        stmt = stmt.where(Pool.pool_id.in_(candidate_ids))
-    else:
-        stmt = _apply_pool_filters(stmt, free_terms, name_terms, tag_terms, hide_verify, resolved)
-        if not include_empty:
-            stmt = stmt.where(Pool.cover_post_id.isnot(None))
-        stmt = _safe_pool(stmt)
-    rows = (await db.execute(stmt)).unique().all()
+    # 40 pools × per-member subqueries cost past jit_above_cost, and compiling took 27–60 ms of a 12–22 ms query
+    # (#276, EXPLAIN 12-06): no JIT for the rest of this read-only request's transaction.
+    await db.execute(text("SET LOCAL jit = off"))
+    by_id = {row[0].pool_id: row for row in (await db.execute(stmt)).unique().all()}
+    rows = [by_id[i] for i in page_ids if i in by_id]
+    stage("rows")
 
     from api import extension_hooks
     pool_ids = [row[0].pool_id for row in rows]
     covers = await pool_covers(db, pool_ids, safe=safe)
+    stage("covers")
     annotations = await extension_hooks.annotate_pools(db, pool_ids)
+    stage("annotations")
     results: list[PoolSummary] = []
     for pool, post_count, has_censored, has_censored_tag in rows:
         sorted_names = sorted(pool.names, key=lambda n: n.order)
@@ -2383,6 +2782,9 @@ async def list_pools(
             hasCensored=bool(has_censored),
             hasCensoredTag=bool(has_censored_tag),
         ))
+    stage("serialize")
+    if response is not None:
+        response.headers["Server-Timing"] = stage.header()
     return PagedResult(query=query, offset=offset, limit=limit, total=total,
                        totalBytes=total_bytes, results=results)
 
@@ -2746,6 +3148,7 @@ async def create_pool(
         # Legacy verification metadata is rejected above; new pools are ordinary groups.
         verify_status=body.get("verify_status"),
         tagger_source=body.get("tagger_source"),
+        membership_criteria=_validated_membership_criteria(body.get("membershipCriteria")),
     )
     db.add(pool)
     await db.flush()
@@ -2781,7 +3184,7 @@ async def create_pool(
 
     post_ids = body.get("posts", [])
     await _flush_or_name_conflict(db, names)
-    await _bulk_insert_pool_posts(db, pool.pool_id, post_ids)
+    await _bulk_insert_pool_posts(db, pool.pool_id, post_ids, _added_by_value(auth_user))
 
     await db.commit()
     return _serialize_pool(await _load_pool(str(pool.pool_id), db))
@@ -2833,7 +3236,10 @@ async def update_pool(
             db.add(PoolName(pool_id=pool.pool_id, name=name, order=i))
 
     if "posts" in body:
-        await _apply_pool_posts(pool, body["posts"], db)
+        await _apply_pool_posts(pool, body["posts"], db, _added_by_value(auth_user))
+
+    if "membershipCriteria" in body:
+        pool.membership_criteria = _validated_membership_criteria(body["membershipCriteria"])
 
     if "description" in body:
         pool.description = body["description"]
@@ -3046,8 +3452,15 @@ async def set_pool_visibility(pool_id: int, body: dict = Body(...), db: AsyncSes
     if pool.hidden != body["hidden"]:
         pool.hidden = body["hidden"]
         pool.version += 1
+        # Its posts' media URLs carry ?v=version and a thumbnail may be cached 5 minutes (#432): hiding or showing
+        # gives every post of the pool a new version, so no cached copy answers under the old visibility.
+        await db.execute(text("UPDATE post SET version = version + 1 "
+                              "WHERE id IN (SELECT post_id FROM pool_post WHERE pool_id = :p)"), {"p": pool_id})
     await db.commit()
     return {"poolId": pool_id, "hidden": body["hidden"]}
+
+
+EXCLUSION_REASONS = ("not_useful", "quality", "ai_generated", "other")   # migration 0261 (#292)
 
 
 @router.get("/pool/{pool_id}/tagger-exclude")
@@ -3055,9 +3468,11 @@ async def get_tagger_exclude(pool_id: int, db: AsyncSession = Depends(get_db)) -
     """migration 0099。ペア探索スコープ (censor_pair_search_scope) と同じ
     sidecar-table 流儀 -- 行が無ければ未設定(除外していない)。"""
     row = (await db.execute(text(
-        "SELECT excluded FROM tagger_auto_exclude_pool WHERE pool_id = :p"
+        "SELECT excluded, reason, reason_text, decided_by FROM tagger_auto_exclude_pool WHERE pool_id = :p"
     ), {"p": pool_id})).first()
-    return {"poolId": pool_id, "excluded": bool(row[0]) if row else False}
+    if not row:
+        return {"poolId": pool_id, "excluded": False, "reason": None, "reasonText": None, "decidedBy": None}
+    return {"poolId": pool_id, "excluded": bool(row[0]), "reason": row[1], "reasonText": row[2], "decidedBy": row[3]}
 
 
 @router.put("/pool/{pool_id}/tagger-exclude")
@@ -3073,14 +3488,28 @@ async def put_tagger_exclude(
     除外する(0097のverify_status='pending'除外とは別 -- あちらは検証中
     のみの一時的な除外、こちらはpool単位で恒久的)。除外はtagger_governed_
     claim_auto_tagが直読(migration 0099)。"""
+    # #292 (owner 12-06): an exclusion says why — "not useful" by default, or quality / ai_generated / other (with a
+    # text). Age is never a reason (age_question / age_state hold it). Every toggle is kept in the event table.
     excluded = bool(body.get("excluded", True))
+    reason = (body.get("reason") or "not_useful") if excluded else None
+    reason_text = (str(body.get("reasonText") or "").strip() or None)
+    if reason not in (None, *EXCLUSION_REASONS):
+        raise HTTPException(422, f"reason is one of {', '.join(EXCLUSION_REASONS)}")
+    if reason == "other" and not reason_text:
+        raise HTTPException(422, "reason 'other' needs reasonText")
+    by = auth_user.name if auth_user else "unknown"
     await db.execute(text(
-        """INSERT INTO tagger_auto_exclude_pool (pool_id, excluded, updated_at, updated_by)
-           VALUES (:p, :e, now(), :by)
-           ON CONFLICT (pool_id) DO UPDATE SET excluded = :e, updated_at = now(), updated_by = :by"""
-    ), {"p": pool_id, "e": excluded, "by": auth_user.name if auth_user else None})
+        """INSERT INTO tagger_auto_exclude_pool (pool_id, excluded, updated_at, updated_by, reason, reason_text, decided_by)
+           VALUES (:p, :e, now(), :by, :r, :rt, :by)
+           ON CONFLICT (pool_id) DO UPDATE SET excluded = :e, updated_at = now(), updated_by = :by,
+               reason = :r, reason_text = :rt, decided_by = :by"""
+    ), {"p": pool_id, "e": excluded, "by": by, "r": reason, "rt": reason_text})
+    await db.execute(text(
+        """INSERT INTO tagger_auto_exclude_pool_event (pool_id, excluded, reason, reason_text, decided_by)
+           VALUES (:p, :e, :r, :rt, :by)"""
+    ), {"p": pool_id, "e": excluded, "r": reason, "rt": reason_text, "by": by})
     await db.commit()
-    return {"poolId": pool_id, "excluded": excluded}
+    return {"poolId": pool_id, "excluded": excluded, "reason": reason, "reasonText": reason_text, "decidedBy": by}
 
 
 @router.post("/pools/{keep_id_or_name}/merge", status_code=200)
@@ -3119,15 +3548,15 @@ async def merge_pools(
         if not (await db.execute(text("SELECT 1 FROM pool WHERE id = :f"), {"f": fid})).scalar():
             continue
         r = await db.execute(text(
-            "INSERT INTO pool_post (pool_id, post_id, ord) "
+            "INSERT INTO pool_post (pool_id, post_id, ord, added_by) "
             "SELECT :k, dp.post_id, "
             "       (SELECT COALESCE(max(ord), -1) FROM pool_post WHERE pool_id = :k) "
-            "       + row_number() OVER (ORDER BY dp.ord) "
+            "       + row_number() OVER (ORDER BY dp.ord), :added_by "
             "FROM pool_post dp "
             "WHERE dp.pool_id = :f "
             "  AND NOT EXISTS (SELECT 1 FROM pool_post kp WHERE kp.pool_id = :k AND kp.post_id = dp.post_id) "
             "ON CONFLICT DO NOTHING"
-        ), {"k": keep.pool_id, "f": fid})
+        ), {"k": keep.pool_id, "f": fid, "added_by": _added_by_value(auth_user)})
         moved_posts += r.rowcount or 0
         # reassign the dropped pool's source urls to keep as non-primary aliases
         # (url is globally UNIQUE so we move, not copy; skip ones keep already owns).
